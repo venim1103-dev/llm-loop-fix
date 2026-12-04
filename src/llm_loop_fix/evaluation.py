@@ -12,7 +12,7 @@ from types import MappingProxyType
 from typing import Callable, Mapping, Protocol, Sequence
 
 from .detector import observe_generation_health
-from .records import EvaluationItem, EvaluationProfile, EvaluationRunIdentity, GenerationHealth, GenerationRecord, QualityObservation
+from .records import BatchLimits, EvaluationItem, EvaluationProfile, EvaluationRunIdentity, GenerationHealth, GenerationRecord, QualityObservation
 
 
 class InstructionChecker(Protocol):
@@ -100,9 +100,14 @@ def _tokenize_prepared_chat_input(
 def capture_run_prompt_contexts(
     run_identity: EvaluationRunIdentity, *, chat_template_sha256: str,
     thinking_open_from_prompt: dict[str, bool], apply_chat_template: Callable[..., object],
+    limits: BatchLimits | None = None,
 ) -> dict[str, tuple[tuple[int, ...], bool]]:
-    if type(run_identity) is not EvaluationRunIdentity or len(run_identity.expected_keys) > 16:
-        raise ValueError("Run prompt capture requires a frozen run with at most 16 planned samples")
+    if limits is not None and type(limits) is not BatchLimits:
+        raise ValueError("Run prompt capture limits must be a BatchLimits instance")
+    max_samples = 16 if limits is None else limits.max_samples
+    max_tokens = 262144 if limits is None else limits.max_total_tokens
+    if type(run_identity) is not EvaluationRunIdentity or len(run_identity.expected_keys) > max_samples:
+        raise ValueError(f"Run prompt capture requires a frozen run with at most {max_samples} planned samples")
     if (type(thinking_open_from_prompt) is not dict
             or any(type(item_id) is not str for item_id in thinking_open_from_prompt)
             or set(thinking_open_from_prompt) != {item.item_id for item in run_identity.dataset.items}
@@ -118,10 +123,10 @@ def capture_run_prompt_contexts(
     for item_id, template_input in prepared:
         token_ids = _tokenize_prepared_chat_input(template_input, limit, apply_chat_template)
         total_tokens += len(token_ids) * run_identity.profile.samples_per_item
-        if total_tokens > 262144:
+        if total_tokens > max_tokens:
             raise ValueError("Run prompt capture exceeds the aggregate planned prompt token envelope")
         result[item_id] = (token_ids, contexts[item_id])
-    run_identity.snapshot_prompt_contexts(result)
+    run_identity.snapshot_prompt_contexts(result, limits=limits)
     return result
 
 
@@ -174,25 +179,47 @@ def _grading_health(generation: GenerationRecord, profile: EvaluationProfile) ->
     return generation.health
 
 
+def _evaluator_matches_profile(
+    item: EvaluationItem, profile: EvaluationProfile, *, allow_gsm8k_projection_bridge: bool,
+) -> bool:
+    if item.evaluator_id is None or item.evaluator_id == profile.grader:
+        return True
+    return (
+        allow_gsm8k_projection_bridge
+        and profile.task == "gsm8k"
+        and profile.grader == "math-verify"
+        and item.evaluator_id == "source-mathqa-is-correct"
+    )
+
+
 def _validate_grading_batch(
     run_identity: EvaluationRunIdentity, generations: Sequence[GenerationRecord], *,
     candidate_id: str, registry: InstructionRegistry | None = None,
+    limits: BatchLimits | None = None,
+    allow_gsm8k_projection_bridge: bool = False,
 ) -> tuple[GenerationRecord, ...]:
+    if limits is not None and type(limits) is not BatchLimits:
+        raise ValueError("Batch grading limits must be a BatchLimits instance")
+    if type(allow_gsm8k_projection_bridge) is not bool:
+        raise ValueError("allow_gsm8k_projection_bridge must be a boolean")
     if not isinstance(run_identity, EvaluationRunIdentity):
         raise ValueError("Batch grading requires a frozen run declaration")
-    if type(generations) not in (tuple, list) or not 0 < len(generations) <= 16:
-        raise ValueError("Batch grading requires at most 16 plain records")
+    max_samples = 16 if limits is None else limits.max_samples
+    if type(generations) not in (tuple, list) or not 0 < len(generations) <= max_samples:
+        raise ValueError(f"Batch grading requires at most {max_samples} plain records")
     profile = run_identity.profile
     if profile.task == "ifeval":
         if not isinstance(registry, InstructionRegistry) or profile.grader != "ifeval-strict":
             raise ValueError("Batch IFEval requires a strict declared instruction registry")
     elif registry is not None or profile.grader != "math-verify" or profile.grader_version != "0.9.0":
         raise ValueError("Batch math grading requires the pinned math grader without an instruction registry")
-    records = run_identity.validate_generations(generations, candidate_id=candidate_id)
+    records = run_identity.validate_generations(generations, candidate_id=candidate_id, limits=limits)
     items = {item.item_id: item for item in run_identity.dataset.items}
     for record in records:
         item = items[record.key.item_id]
-        if (profile.task != "ifeval" and item.instructions) or (item.evaluator_id is not None and item.evaluator_id != profile.grader):
+        if (profile.task != "ifeval" and item.instructions) or not _evaluator_matches_profile(
+            item, profile, allow_gsm8k_projection_bridge=allow_gsm8k_projection_bridge,
+        ):
             raise ValueError("Batch item does not match the declared evaluator")
         _grading_health(record, profile)
     return records
@@ -201,25 +228,38 @@ def _validate_grading_batch(
 def evaluate_generation_batch(
     run_identity: EvaluationRunIdentity, generations: Sequence[GenerationRecord], *,
     candidate_id: str, registry: InstructionRegistry | None = None,
+    limits: BatchLimits | None = None,
+    allow_gsm8k_projection_bridge: bool = False,
 ) -> tuple[GenerationRecord, ...]:
-    records = _validate_grading_batch(run_identity, generations, candidate_id=candidate_id, registry=registry)
+    records = _validate_grading_batch(
+        run_identity, generations, candidate_id=candidate_id, registry=registry,
+        limits=limits, allow_gsm8k_projection_bridge=allow_gsm8k_projection_bridge,
+    )
     profile = run_identity.profile
     items = {item.item_id: item for item in run_identity.dataset.items}
-    results = tuple(evaluate_ifeval_generation(items[record.key.item_id], record, profile, registry=registry, run_identity=run_identity)
-                    if profile.task == "ifeval" else evaluate_math_generation(items[record.key.item_id], record, profile, run_identity=run_identity)
-                    for record in records)
+    results = tuple(
+        evaluate_ifeval_generation(items[record.key.item_id], record, profile, registry=registry, run_identity=run_identity)
+        if profile.task == "ifeval" else evaluate_math_generation(
+            items[record.key.item_id], record, profile, run_identity=run_identity,
+            allow_gsm8k_projection_bridge=allow_gsm8k_projection_bridge,
+        )
+        for record in records
+    )
     for original, result in zip(records, results):
         if not isinstance(result, GenerationRecord) or result.quality is None or result.health is None or replace(result, quality=original.quality, health=original.health) != original or (original.health is not None and result.health != original.health):
             raise ValueError("Invalid grading result transformation or missing observations")
         _grading_health(result, profile)
-    return run_identity.validate_generations(results, candidate_id=candidate_id)
+    return run_identity.validate_generations(results, candidate_id=candidate_id, limits=limits)
 
 
 def evaluate_math_generation(
     item: EvaluationItem, generation: GenerationRecord, profile: EvaluationProfile,
-    *, run_identity: EvaluationRunIdentity | None = None
+    *, run_identity: EvaluationRunIdentity | None = None,
+    allow_gsm8k_projection_bridge: bool = False,
 ) -> GenerationRecord:
     """Grade a matched response without turning infrastructure failure into wrongness."""
+    if type(allow_gsm8k_projection_bridge) is not bool:
+        raise ValueError("allow_gsm8k_projection_bridge must be a boolean")
     if profile.task not in ("math500", "gsm8k"):
         raise ValueError("a math task profile is required")
     if item.instructions:
@@ -230,7 +270,7 @@ def evaluate_math_generation(
         if not isinstance(run_identity, EvaluationRunIdentity):
             raise ValueError("a frozen evaluation run identity is required")
         run_identity.validate_generation(item, generation)
-    if item.evaluator_id is not None and item.evaluator_id != profile.grader:
+    if not _evaluator_matches_profile(item, profile, allow_gsm8k_projection_bridge=allow_gsm8k_projection_bridge):
         raise ValueError("item evaluator does not match the profile")
     if profile.grader != "math-verify" or profile.grader_version != "0.9.0":
         raise ValueError("only the pinned math-verify grader is implemented")

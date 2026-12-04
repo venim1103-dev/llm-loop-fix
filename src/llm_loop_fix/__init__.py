@@ -4,7 +4,7 @@ from importlib import import_module as _import_module
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from . import detector as detector, localize as localize, manifest as manifest, patch as patch, probe as probe, verify as verify
+    from . import detector as detector, localize as localize, manifest as manifest, patch as patch, probe as probe, records as records, runner as runner, verify as verify
     from .detector import LoopAnalysis, detect_loop_onset
     from .localize import CulpritMatrix, LocalizationReport, localize_loop_culprits
     from .manifest import (
@@ -30,6 +30,13 @@ if TYPE_CHECKING:
         restore_weights,
     )
     from .probe import TrajectoryActivations, collect_contrastive_activations
+    from .records import BatchLimits, iter_generation_records_jsonl, load_generation_records_jsonl
+    from .runner import (
+        ResumableGenerationSummary,
+        RuntimeAdmissionReceipt,
+        admit_ngc_runtime,
+        run_resumable_generation,
+    )
     from .verify import SweepCandidate, SweepResult, patch_trial, run_alpha_sweep
 
 __all__ = [
@@ -62,6 +69,13 @@ __all__ = [
     "write_edit_manifest",
     "load_and_validate_manifest",
     "validate_edit_manifest",
+    "BatchLimits",
+    "iter_generation_records_jsonl",
+    "load_generation_records_jsonl",
+    "RuntimeAdmissionReceipt",
+    "ResumableGenerationSummary",
+    "admit_ngc_runtime",
+    "run_resumable_generation",
 ]
 
 _EXPORT_MODULES = {
@@ -94,6 +108,13 @@ _EXPORT_MODULES = {
     "write_edit_manifest": "manifest",
     "load_and_validate_manifest": "manifest",
     "validate_edit_manifest": "manifest",
+    "BatchLimits": "records",
+    "iter_generation_records_jsonl": "records",
+    "load_generation_records_jsonl": "records",
+    "RuntimeAdmissionReceipt": "runner",
+    "ResumableGenerationSummary": "runner",
+    "admit_ngc_runtime": "runner",
+    "run_resumable_generation": "runner",
 }
 _SUBMODULES = frozenset(_EXPORT_MODULES.values())
 

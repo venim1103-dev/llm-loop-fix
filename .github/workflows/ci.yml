@@ -50,10 +50,74 @@ jobs:
           python -m pip install --no-deps -e '.[dev]'
           python -m pip check
       - name: Ruff
-        run: ruff check src tests .devcontainer/smoke.py
+        run: ruff check src tests .devcontainer/smoke.py .devcontainer/gpu-ngc/smoke.py .github/hooks/outcome_checkpoint.py
       - name: Pytest
         run: python -m pytest -q
       - name: Shellcheck
-        run: shellcheck .devcontainer/prepare-build.sh
+        run: shellcheck .devcontainer/prepare-build.sh .devcontainer/gpu-ngc/check.sh
       - name: Offline Tiny-Model Smoke
         run: python .devcontainer/smoke.py
+
+  packaging:
+    name: Wheel & Sdist Build Check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      LLM_LOOP_FIX_DEVICE: cpu
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - name: Check Out Source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - name: Set Up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            .devcontainer/requirements.lock
+            pyproject.toml
+      - name: Build Wheel and Sdist
+        run: |
+          python -m pip install pip==25.2 build setuptools wheel
+          python -m build --no-isolation --sdist --wheel --outdir dist
+          python -c '
+          import tarfile, zipfile
+          from pathlib import Path
+          wheels = list(Path("dist").glob("*.whl"))
+          sdists = list(Path("dist").glob("*.tar.gz"))
+          assert len(wheels) == 1 and len(sdists) == 1, (wheels, sdists)
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+              assert "llm_loop_fix/__init__.py" in names
+              assert "llm_loop_fix/runner.py" in names
+              assert "llm_loop_fix/cli.py" in names
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              members = tf.getnames()
+              assert any(m.endswith("pyproject.toml") for m in members)
+              assert any(m.endswith("src/llm_loop_fix/runner.py") for m in members)
+          print("Verified artifacts:", wheels[0].name, sdists[0].name)
+          '
+      - name: Verify Isolated Wheel Install and CLI
+        run: |
+          python -m venv /tmp/wheel-smoke
+          /tmp/wheel-smoke/bin/python -m pip install pip==25.2
+          /tmp/wheel-smoke/bin/python -m pip install --require-hashes --only-binary=:all: \
+            --extra-index-url https://download.pytorch.org/whl/cpu \
+            -r .devcontainer/requirements.lock
+          /tmp/wheel-smoke/bin/python -m pip install --no-deps dist/*.whl
+          /tmp/wheel-smoke/bin/python -m pip check
+          (
+            cd /tmp
+            /tmp/wheel-smoke/bin/llm-loop-fix --help
+            /tmp/wheel-smoke/bin/llm-loop-fix generate-records --help
+            /tmp/wheel-smoke/bin/llm-loop-fix admit-runtime --help
+            /tmp/wheel-smoke/bin/python -c '
+          import llm_loop_fix
+          from llm_loop_fix import BatchLimits, admit_ngc_runtime, run_resumable_generation
+          assert llm_loop_fix.__file__.startswith("/tmp/wheel-smoke/")
+          assert BatchLimits.strict_default().max_samples == 16
+          print("Wheel smoke passed:", llm_loop_fix.__file__)
+          '
+          )

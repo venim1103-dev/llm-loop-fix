@@ -283,31 +283,40 @@ Findings: F16, F18. Deferred until WP10 and an explicit scope decision.
 
 ## 4. Immediate Implementation Queue
 
-### Deep review summary and authority (2026-12-04)
+### Deep review and WP02a unblock increment (2026-12-04)
 
-This 2026-12-04 update is a bounded documentation and architecture review
-(see [REVIEW.md Section 10][deep-review]); no source code, locks, or experiment
-allowances changed. No subagents, questionnaire dialogs, recursive static
-audits, or new research ledgers. Keep this section live; preserve Section 5
-onward as historical evidence.
+Following the 2026-12-04 deep review ([REVIEW.md Section 10][deep-review]), the
+offline engineering work for **P0-1** (scale caps, streaming JSONL, incremental
+evidence hashing, and opt-in GSM8K projection bridge), **P0-2 code** (NGC
+runtime admission CLI `admit-runtime` and resumable chunked generation CLI
+`generate-records` in [runner.py](../src/llm_loop_fix/runner.py)), legacy
+`diagnose` deprecation warning, unit coverage in
+[test_runner_and_scale.py](../tests/test_runner_and_scale.py), and
+[CI workflow](../.github/workflows/ci.yml) upgrades (Ruff coverage of NGC smoke
+and hooks, ShellCheck on `gpu-ngc/check.sh`, and a wheel/sdist `packaging` job)
+has been implemented. No dependency locks or experiment allowances changed.
 
-**Verified source baseline (historical, 2026-11-19):** both retained CPU
-profiles (`.runs/wp00/cpu` Python 3.12.3/Torch 2.10.0+cpu/Transformers 5.22.1
-and `.runs/wp00/py310` Python 3.10.18/Torch 2.10.0+cpu/Transformers 5.20.2)
-passed 1,461 tests each, Ruff, dependency checks, and offline tiny-model smoke.
-The operator's isolated and in-container WSL/Podman GPU smokes passed on the
-RTX A3000 with the digest-pinned [NGC vLLM `26.05-py3` profile][ngc-profile]
-(`Torch 2.12.0a0+5aff3928d8.nv26.05`, bundled vLLM `0.20.1`, CUDA `13.2.1`).
-Last observed editor interpreter `/opt/venv/bin/python` lacked `math-verify`;
-reverify actual state before runtime work. This review did not rerun tests or
-renew experiment budgets.
+**Verification boundary (2026-12-04):** local bare Python 3.11 checks passed
+(`py_compile` across all 22 `.py` files, AST static/whitespace checks, `bash -n`
+on `.devcontainer` scripts and extracted CI blocks, all 21 pure-Python test
+cases in `test_runner_and_scale.py` including a 38-sample / 622,592-token /
+`>4 MiB` streaming JSONL cohort, plus end-to-end 20-sample GSM8K projection
+bridge grading with mocked `math_verify`). Full `pytest` (including all 1,461
+prior tests and the real `torch`/`math-verify` bridge test), `ruff`,
+`shellcheck`, and the `packaging` job are pending GitHub Actions execution upon
+push. Prior retained CPU baseline (2026-11-19): 1,461 tests passing on Python
+3.10/3.12, and operator RTX A3000 smokes passing on digest-pinned
+[NGC vLLM `26.05-py3`][ngc-profile] (`Torch 2.12.0a0+5aff3928d8.nv26.05`,
+bundled vLLM `0.20.1`, CUDA `13.2.1`).
 
 **Two-environment workflow (R06):** avoid fighting package conflicts between
 NVIDIA NGC's Torch 2.12/vLLM 0.20.1 and the locked Torch 2.10/math-verify 0.9.0
-CPU profiles. Generate and probe inside the NGC GPU container, writing
-versioned `EvaluationRunIdentity` JSON and `GenerationRecord` JSONL under
-`.runs/<experiment_id>/`; grade, diagnose, compare, and verify offline in the
-locked CPU environment.
+CPU profiles. Generate and probe inside the NGC GPU container using
+`admit-runtime` and `generate-records` (writing versioned
+`EvaluationRunIdentity` JSON and `GenerationRecord` JSONL under
+`.runs/<experiment_id>/`); grade, diagnose, compare, and verify offline in the
+locked CPU environment via `diagnose-records --envelope profile` and
+`compare-records --envelope profile --allow-gsm8k-projection-bridge`.
 
 ### Active outcome and prioritized next slices
 
@@ -318,20 +327,25 @@ adding peripheral offline helpers or static audits:
 
 | Priority | Slice | Specific gap & owning code | Observable evidence to advance |
 | --- | --- | --- | --- |
-| **P0-1** | **Scale batch, token, and file envelopes (R01)** | Hardcoded fixture caps (`<= 16` samples in `evaluation.py`/`verify.py`, `<= 32,768` generated tokens in `detector.py:218`, `<= 262,144` total tokens / `1 MiB` text in `records.py:1054`, `4 MiB` / `128` lines in `cli.py:28-29`) reject even a 2-to-8-sample 32K-token cohort. | Profile-derived / configurable `BatchLimits` and streaming JSONL ingestion tested on synthetic 32K-token, >16-sample, multi-MiB fixtures in `test_records.py`, `test_evaluation.py`, and `test_pipeline.py` (with tight defaults preserved for untrusted unit inputs). |
-| **P0-2** | **NGC Qwen3.5-0.8B runtime admission check & resumable vLLM runner (R02)** | `record_vllm_generations` only converts in-memory objects; no runner loads base + WP01 replayed checkpoints in NGC, verifies live EOS/stop IDs (`248046` vs `248044`), `<think>\n` framing, and 15 auxiliary MTP tensors, or checkpoints JSONL per item. | Tiny bounded NGC smoke on RTX A3000 confirming live stop IDs, chat-template framing, BF16 loading, and 15-MTP preservation, plus a minimal resumable runner writing `GenerationRecord` JSONL under `.runs/`. |
-| **P0-3** | **WP02a bounded MIT GSM8K pilot (R03)** | Zero real-model behavioral runs executed locally; MIT `openai/gsm8k:main/test` (1,319 rows, zero overlap with quarantined PRM800K example) is already preflighted. | Under a prospectively recorded budget, run 16–32 GSM8K test problems (`samples_per_item=2`) on immutable base vs. WP01 replay in NGC; grade offline in locked CPU env via updated `compare-records` (bridging `SourceGsm8kProjection` to pinned `math-verify`). Record VRAM, tokens/s, wall time, cap-hit share, and accuracy delta to size the full run. |
+| **P0-1** | **Scale batch, token, and file envelopes (R01)** — *implemented offline, pending CI* | `BatchLimits` (`strict_default` / `for_run`), streaming `iter_generation_records_jsonl`, incremental SHA-256 diagnosis, `--envelope {strict,profile}`, and `--allow-gsm8k-projection-bridge` implemented across `records.py`, `detector.py`, `evaluation.py`, `verify.py`, `cli.py`, and `tests/test_runner_and_scale.py`; strict defaults preserved. | Green GitHub Actions `baseline` (Python 3.10/3.12 `pytest`, `ruff`, `shellcheck`, smoke) and `packaging` (wheel/sdist build + isolated install) jobs on push. |
+| **P0-2** | **NGC Qwen3.5-0.8B runtime admission check & resumable vLLM runner (R02)** — *code implemented offline, live GPU probe pending* | `runner.py` (`inspect_safetensors_checkpoint`, `admit_ngc_runtime`, `run_resumable_generation`) and CLI `admit-runtime` / `generate-records` implemented and tested offline with injectable hooks; live RTX A3000 execution against local `Qwen/Qwen3.5-0.8B` + WP01 replay not yet run. | Run `llm-loop-fix admit-runtime` inside the NGC vLLM container on RTX A3000 and record a passing admission receipt confirming live EOS IDs (`248046`/`248044`), `<think>\n` framing, BF16 dtypes, and 15-MTP parity. |
+| **P0-3** | **WP02a bounded MIT GSM8K pilot (R03)** | Zero real-model behavioral runs executed locally; MIT `openai/gsm8k:main/test` (1,319 rows, zero overlap with quarantined PRM800K example) is already preflighted. | Under a prospectively recorded budget, run 16–32 GSM8K test problems (`samples_per_item=2`) on immutable base vs. WP01 replay in NGC via `generate-records`; grade offline in locked CPU env via `compare-records --envelope profile --allow-gsm8k-projection-bridge`. Record VRAM, tokens/s, wall time, cap-hit share, and accuracy delta to size the full run. |
 | **P1-1** | **WP02a full GSM8K reproduction** | Full 1,319-item (`2,638` samples/arm) comparison under frozen `source_reproduction` if P0-3 confirms hardware feasibility on RTX A3000. | Complete paired GSM8K reproduction report with discrepancies vs. `source_reported` metrics and exact uncertainty. |
-| **P1-2** | **Unify legacy & recorded pipelines (R04)** | Legacy `cli.py diagnose` uses FP32/greedy/192 tokens/`p_len - 1`; `probe.py:189-191` retains non-Qwen3.5 `ModuleList` fallback; `probe.py:526-539` drops post-recovery clean spans and balances per sample instead of per `item_id`; `verify.py:816-842` omits `TokenTailSpec` and forces `min_positive_columns=K`. | Retired/upgraded legacy `diagnose`, fail-closed layer discovery, problem-level balancing + recovery-span handling, and `TokenTailSpec` + smaller-K/multi-alpha trial support covered by focused tests. |
+| **P1-2** | **Unify legacy & recorded pipelines (R04)** | Legacy `cli.py diagnose` now emits a `DeprecationWarning` (retaining backward compatibility); remaining gaps: `probe.py:189-191` non-Qwen3.5 `ModuleList` fallback, `probe.py:526-539` post-recovery clean spans & per-item balancing, and `verify.py:816-842` `TokenTailSpec` + smaller-K/multi-alpha trial support. | Fail-closed layer discovery, problem-level balancing + recovery-span handling, and `TokenTailSpec` + smaller-K/multi-alpha trial support covered by focused tests. |
 | **P1-3** | **Norm-matched controls & WP07 selection/confirmation engine (R05)** | `localize.py` / `verify.py:706` lack post-cast Frobenius norm matching (`norm_matching_validated: False`); `verify.py` lacks frozen selection, clean-preservation gating, and calibrated confirmation; disjoint MIT splits + clean non-math corpus not yet assembled. | Post-cast norm-calibrated random controls, deterministic development selection, calibrated problem-clustered confirmation test, disjoint `openai/gsm8k:main/train` splits (`diagnostic`/`development`/`confirmation`), and an admitted MIT/CC0 clean non-math preservation corpus. |
 | **P2** | **Legacy manifest invariants & maintenance (R07, R08)** | Legacy `validate_edit_manifest` (`manifest.py:193-263`) omits aggregate sum, digest-change, and `intervention` checks; `docs/PLAN.md` is 20,963 lines. | Close residual legacy manifest checks (or retire legacy schema at WP08); optionally archive Sections 5–392 into a linked history doc in a dedicated maintenance pass if desired. |
 
-**Recent completed offline increment (2026-11-19, retained):**
-`run_recorded_discovery_trial` in [verify.py](../src/llm_loop_fix/verify.py)
-connected one exact baseline capture to diagnosis, bounded recorded-span
-probing, signed-writer freezing, and a single reversible transaction on
-controlled fixtures (1,461 tests passing on Python 3.10/3.12). This retired a
-local wiring gap; it does not pass WP02a or empirical repair gates.
+**Recent completed offline increments (retained):**
+- **2026-12-04 (WP02a unblock + CI):** added `BatchLimits`, streaming JSONL
+  ingestion, incremental evidence hashing, opt-in GSM8K projection bridge,
+  `runner.py` (`admit-runtime` / `generate-records`), legacy `diagnose`
+  deprecation warning, `tests/test_runner_and_scale.py`, and upgraded CI
+  workflows (awaiting GitHub Actions execution and live RTX A3000 runs).
+- **2026-11-19:** `run_recorded_discovery_trial` in
+  [verify.py](../src/llm_loop_fix/verify.py) connected one exact baseline
+  capture to diagnosis, bounded recorded-span probing, signed-writer freezing,
+  and a single reversible transaction on controlled fixtures (1,461 tests
+  passing on Python 3.10/3.12). Neither increment establishes empirical repair.
 
 ### Outcome-checkpoint hook pilot
 

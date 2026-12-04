@@ -218,7 +218,7 @@ Before a meaningful source checkpoint, run from the repository root:
 
 ```sh
 python -m pytest -q
-ruff check src tests .devcontainer/smoke.py
+ruff check src tests .devcontainer/smoke.py .devcontainer/gpu-ngc/smoke.py .github/hooks/outcome_checkpoint.py
 git diff --check
 ```
 
@@ -242,26 +242,28 @@ force-push. A blocked push does not invalidate local work or authorize expansion
 
 ## Current State (2026-12-04)
 
-- A [2026-12-04 deep project review][deep-review] audited all 11 source modules,
-  tests, containers, artifacts, and docs (findings R01–R08). No source code,
-  locks, or experiment allowances changed. The [advisory pilot][harness-pilot]
-  remains fixture-tested only and unverified in the active host; instruction-level
-  controls still apply.
+- Following the [2026-12-04 deep project review][deep-review] (findings
+  R01–R08), the offline WP02a unblock increment is implemented: `BatchLimits`
+  and streaming JSONL ingestion (`--envelope profile`), opt-in GSM8K projection
+  grading bridge (`--allow-gsm8k-projection-bridge`), NGC runtime admission and
+  resumable chunked generation (`runner.py`, `admit-runtime`,
+  `generate-records`), legacy `diagnose` `DeprecationWarning`, unit tests in
+  `tests/test_runner_and_scale.py`, and upgraded [CI][ci] (Ruff NGC/hook lint,
+  ShellCheck `gpu-ngc/check.sh`, and wheel/sdist `packaging` job). Pure-Python
+  checks passed locally; full `pytest`/`ruff`/`shellcheck`/`packaging` await
+  GitHub Actions execution on push. The [advisory pilot][harness-pilot] remains
+  fixture-tested only; instruction-level controls still apply.
 - WP00 and WP01 declared gates pass, including exact published-artifact replay.
   Substantial offline/recorded/toy infrastructure exists across WP03–WP09, but
   matched real-model behavioral reproduction, automatic discovery/causal utility,
   independent confirmation, and accepted-repair export do not pass. Validated
   export (`export_validated_checkpoint`) and CLI `run` remain disabled.
-- **Critical path (decoupled WP02a):** move from offline hardening to real
-  `Qwen/Qwen3.5-0.8B` behavioral evidence on MIT-licensed `openai/gsm8k` using
-  the two-environment workflow (generate inside the smoke-tested digest-pinned
-  NVIDIA NGC vLLM `26.05-py3` container; grade/analyze in the locked CPU env).
-  Two concrete P0 code gaps block the pilot: (1) hardcoded fixture-sized caps
-  (`<= 16` samples, `32K`/`262K` aggregate tokens, `1–4 MiB` files) in
-  `detector.py`, `records.py`, `evaluation.py`, `verify.py`, and `cli.py` that
-  reject real 32K-token cohorts; (2) no live NGC Qwen3.5 runtime admission check
-  (effective EOS/stop IDs, `<think>\n` framing, 15 auxiliary MTP tensors) or
-  resumable vLLM runner.
+- **Critical path (decoupled WP02a):** push for green CI, then run
+  `llm-loop-fix admit-runtime` inside the smoke-tested digest-pinned NVIDIA NGC
+  vLLM `26.05-py3` container on RTX A3000 against local `Qwen/Qwen3.5-0.8B` +
+  WP01 replay, followed by a prospectively budgeted bounded MIT GSM8K pilot
+  (`generate-records` in NGC -> `compare-records --envelope profile
+  --allow-gsm8k-projection-bridge` in the locked CPU env).
 - **Decoupled external blockers:** MATH-500 (**WP02b**, missing explicit card
   license / upstream competition rights) and IFEval (**WP02c**, NLTK `punkt_tab`
   and `langdetect` rights / checker kwargs) no longer block the WP02a GSM8K

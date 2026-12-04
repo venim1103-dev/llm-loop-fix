@@ -17,7 +17,7 @@ from .evaluation import InstructionRegistry, _validate_grading_batch, evaluate_g
 from .localize import LocalizationReport, localize_loop_culprits
 from .patch import ModelBaseline, PatchConfig, PatchProposal, PatchResult, RestorationError, _tensor_sha256, _validate_patch_config, apply_patch_proposal, apply_surgical_patch, capture_model_baseline, freeze_patch_proposal, restore_weights
 from .probe import ProbeCaptureBudget, collect_recorded_contrastive_activations, find_output_projections
-from .records import EvaluationRunIdentity, GenerationRecord, pair_generation_records, record_to_json
+from .records import BatchLimits, EvaluationRunIdentity, GenerationRecord, pair_generation_records, record_to_json
 
 
 _PROBLEM_RESAMPLING_MAX_CELLS = 524288
@@ -443,32 +443,46 @@ def compare_recorded_generations(
     candidate_id: str,
     registry: InstructionRegistry | None = None,
     expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]] | None = None,
+    limits: BatchLimits | None = None,
+    allow_gsm8k_projection_bridge: bool = False,
 ) -> dict:
     """Regrade complete source-reproduction pairs without selecting a repair."""
+    if limits is not None and type(limits) is not BatchLimits:
+        raise ValueError("Recorded comparison limits must be a BatchLimits instance")
+    if type(allow_gsm8k_projection_bridge) is not bool:
+        raise ValueError("allow_gsm8k_projection_bridge must be a boolean")
+    max_samples = 16 if limits is None else limits.max_samples
     if (type(run_identity) is not EvaluationRunIdentity
             or run_identity.profile.track != "source_reproduction"
             or any(item.role == "confirmation" for item in run_identity.dataset.items)
-            or len(run_identity.expected_keys) > 16):
-        raise ValueError("Recorded comparison requires a source-reproduction run with at most 16 samples and no confirmation items")
+            or len(run_identity.expected_keys) > max_samples):
+        raise ValueError(f"Recorded comparison requires a source-reproduction run with at most {max_samples} samples and no confirmation items")
     if baseline_candidate_id == candidate_id:
         raise ValueError("Recorded comparison requires distinct baseline and candidate IDs")
-    contexts = run_identity.snapshot_prompt_contexts(expected_prompt_contexts)
+    contexts = run_identity.snapshot_prompt_contexts(expected_prompt_contexts, limits=limits)
     batches = tuple(
         _validate_grading_batch(
             run_identity,
-            run_identity.validate_generations(records, candidate_id=identifier, expected_prompt_contexts=contexts),
-            candidate_id=identifier, registry=registry,
+            run_identity.validate_generations(records, candidate_id=identifier, expected_prompt_contexts=contexts, limits=limits),
+            candidate_id=identifier, registry=registry, limits=limits,
+            allow_gsm8k_projection_bridge=allow_gsm8k_projection_bridge,
         )
         for records, identifier in ((baseline_generations, baseline_candidate_id), (candidate_generations, candidate_id))
     )
     pair_generation_records(*batches, expected_keys=run_identity.expected_keys)
-    baseline = evaluate_generation_batch(run_identity, batches[0], candidate_id=baseline_candidate_id, registry=registry)
-    candidate = evaluate_generation_batch(run_identity, batches[1], candidate_id=candidate_id, registry=registry)
+    baseline = evaluate_generation_batch(
+        run_identity, batches[0], candidate_id=baseline_candidate_id, registry=registry,
+        limits=limits, allow_gsm8k_projection_bridge=allow_gsm8k_projection_bridge,
+    )
+    candidate = evaluate_generation_batch(
+        run_identity, batches[1], candidate_id=candidate_id, registry=registry,
+        limits=limits, allow_gsm8k_projection_bridge=allow_gsm8k_projection_bridge,
+    )
     pairs = pair_generation_records(baseline, candidate, expected_keys=run_identity.expected_keys)
     counts = _paired_outcome_counts(pairs)
     quality = counts["quality"]
     grouped = _pairs_by_item(pairs)
-    return {
+    report = {
         "schema_version": 1, "record_type": "recorded_comparison",
         "scope": "source_reproduction_recorded_comparison_only", "run_sha256": run_identity.sha256,
         "baseline_candidate_id": baseline_candidate_id, "candidate_id": candidate_id,
@@ -482,6 +496,11 @@ def compare_recorded_generations(
         "by_item": tuple({"item_id": item_id, **_paired_outcome_counts(grouped[item_id])} for item_id in sorted(grouped)),
         "selection_decision": None, "repair_acceptance_validated": False,
     }
+    if allow_gsm8k_projection_bridge:
+        report["gsm8k_projection_bridge_used"] = any(
+            item.evaluator_id == "source-mathqa-is-correct" for item in run_identity.dataset.items
+        )
+    return report
 
 
 @dataclass

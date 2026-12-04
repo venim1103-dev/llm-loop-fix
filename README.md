@@ -28,7 +28,7 @@ For an existing compatible Python environment:
 ```bash
 python -m pip install -e '.[dev,evaluation]'
 python -m pytest -q
-ruff check src tests .devcontainer/smoke.py
+ruff check src tests .devcontainer/smoke.py .devcontainer/gpu-ngc/smoke.py .github/hooks/outcome_checkpoint.py
 llm-loop-fix --help
 ```
 
@@ -36,9 +36,9 @@ The dev extra includes pytest and Ruff; evaluation supplies the pinned math-grad
 
 For hash-locked Linux x86-64 CPU installs and the opt-in digest-pinned NVIDIA NGC vLLM GPU container (`26.05-py3`), use the matching instructions in [.devcontainer/README.md](.devcontainer/README.md). The 3.12 CPU profile uses Transformers 5.22.1; the 3.10 compatibility profile uses 5.20.2 because 5.22.1 requires Python 3.11+. Do not reuse the 3.12 lock on Python 3.10. Intended empirical execution separates GPU generation/probing (in the NGC vLLM container, writing versioned `GenerationRecord` JSONL under `.runs/`) from offline math grading and analysis (in the locked CPU environment) so the two Torch/vLLM and `math-verify` stacks do not conflict.
 
-[CI](.github/workflows/ci.yml) defines pytest, Ruff, shellcheck, and offline tiny-model wiring for both CPU profiles. Local checks, both hosted CPU CI jobs, and fresh CPU/CUDA dependency-image builds with offline CPU checks pass. Fresh CUDA-image construction is not hosted GPU-runtime validation. Exact inputs, checks, and limits are recorded in [docs/PLAN.md](docs/PLAN.md). Tests and CLI help do not establish real-model repair. Pretrained downloads and large inference jobs are not required for the ordinary unit baseline.
+[CI](.github/workflows/ci.yml) defines pytest, Ruff (covering `src`, `tests`, container smoke scripts, and repository hooks), shellcheck (`.devcontainer/prepare-build.sh` and `.devcontainer/gpu-ngc/check.sh`), offline tiny-model wiring for both CPU profiles, and a `packaging` job that builds the wheel/sdist and verifies isolated wheel installation and CLI entry points. Fresh CUDA-image construction is not hosted GPU-runtime validation. Exact inputs, checks, and limits are recorded in [docs/PLAN.md](docs/PLAN.md). Tests and CLI help do not establish real-model repair. Pretrained downloads and large inference jobs are not required for the ordinary unit baseline.
 
-The five items in [examples/sample_prompts.jsonl](examples/sample_prompts.jsonl) are illustrative prompts, not a benchmark or a labeled development/confirmation dataset. `diagnose` remains a legacy experimental path (FP32 greedy decoding without chat templates or recorded-contract guarantees). `run` is disabled before model loading or output creation because utility confirmation and validated export are not implemented. Internal health-only sweeps return candidate evidence and restore trial weights; selecting a candidate does not accept or export it.
+The five items in [examples/sample_prompts.jsonl](examples/sample_prompts.jsonl) are illustrative prompts, not a benchmark or a labeled development/confirmation dataset. `diagnose` remains a legacy experimental path (FP32 greedy decoding without chat templates or recorded-contract guarantees) and now emits a `DeprecationWarning` recommending `generate-records` + `diagnose-records`. `run` is disabled before model loading or output creation because utility confirmation and validated export are not implemented. Internal health-only sweeps return candidate evidence and restore trial weights; selecting a candidate does not accept or export it.
 
 The [manifest module](src/llm_loop_fix/manifest.py) exposes recorded-byte checkpoint and exact-slice transactions for controlled fixtures. `export_recorded_checkpoint` explicitly declares unvalidated repair acceptance; `export_validated_checkpoint` refuses until independent confirmation exists. Byte preservation does not establish native model reload, utility, rights clearance or accepted repair. See the [2026-11-13 code review](docs/REVIEW.md#9-post-wip-code-review-2026-11-13) and [2026-12-04 deep review](docs/REVIEW.md#10-deep-project-and-architecture-review-2026-12-04).
 
@@ -54,9 +54,9 @@ llm-loop-fix diagnose-records \
 	--candidate-id base
 ```
 
-Use the canonical run API and versioned generation records in [src/llm_loop_fix/records.py](src/llm_loop_fix/records.py). Inputs currently enforce fixture-sized bounds (regular non-symlink UTF-8 files: at most 1 MiB for the run, 4 MiB / 128 lines for generation JSONL, and 32,768 total generated tokens in `diagnose_generation_batch`), which must be parameterized/streamed before real 32K-token pilots (see [finding R01](docs/REVIEW.md#103-new-prioritized-findings-r01r08)). The command prints a readonly JSON report; it does not grade, localize, edit, load a model or create an output artifact. Protected roles and incomplete/stale evidence refuse before reporting.
+Use the canonical run API, immutable `BatchLimits`, and streaming JSONL loaders in [src/llm_loop_fix/records.py](src/llm_loop_fix/records.py). By default (`--envelope strict`), inputs enforce tight fixture-sized bounds (regular non-symlink UTF-8 files: at most 1 MiB for the run, 4 MiB / 128 lines for generation JSONL, and 32,768 total generated tokens in `diagnose_generation_batch`). Pass `--envelope profile` to derive bounded scale limits directly from the frozen `EvaluationRunIdentity` (`BatchLimits.for_run`) for real 32K-token cohorts while still refusing symlinks, malformed records, and unbounded inputs. The command prints a readonly JSON report; it does not grade, localize, edit, load a model or create an output artifact. Protected roles and incomplete/stale evidence refuse before reporting.
 
-To check independently expected prompt/context snapshots, also supply `--expected-prompt-contexts PROMPTS.json --expected-prompt-contexts-sha256 PROMPTS_SHA256`. The optional one-MiB regular non-symlink UTF-8 file is a complete JSON mapping such as `{"item-a":[[1,4],true]}`: every run item needs its token IDs and explicit boolean thinking-prefix context. The paired hash pins the exact file bytes, including whitespace; duplicate fields, incomplete mappings and prompt/context drift refuse without a report. This does not authenticate tokenizer execution or change the readonly report schema.
+To check independently expected prompt/context snapshots, also supply `--expected-prompt-contexts PROMPTS.json --expected-prompt-contexts-sha256 PROMPTS_SHA256`. The optional regular non-symlink UTF-8 file is a complete JSON mapping such as `{"item-a":[[1,4],true]}`: every run item needs its token IDs and explicit boolean thinking-prefix context. The paired hash pins the exact file bytes, including whitespace; duplicate fields, incomplete mappings and prompt/context drift refuse without a report. This does not authenticate tokenizer execution or change the readonly report schema.
 
 The required external hash binds the caller's expected declaration, not authenticated engine/template/model execution. `no_patch` is conservative recorded-evidence abstention, not proof of healthy reasoning; `insufficient_evidence` does not authorize localization or repair. Empirical calibration and accepted utility remain unverified.
 
@@ -70,7 +70,9 @@ llm-loop-fix compare-records \
 	--run-manifest RUN.json \
 	--expected-run-sha256 RUN_SHA256 \
 	--baseline-generations BASE.jsonl --baseline-candidate-id base \
-	--candidate-generations EDIT.jsonl --candidate-id edit
+	--candidate-generations EDIT.jsonl --candidate-id edit \
+	--envelope profile \
+	--allow-gsm8k-projection-bridge
 ```
 
 The command regrades both arms with the pinned math stack and prints one JSON
@@ -81,15 +83,47 @@ input order does not determine pairing. Existing stored correctness is not
 trusted. Missing dependencies/references and grader/backend failures remain
 explicit unavailable/error counts; an incomplete arm has `null` mean accuracy.
 
-This bounded path currently accepts at most 16 planned samples and 262,144
-aggregate tokens (a fixture-scale envelope scheduled for configurable/streaming
-expansion in WP02a before full 32K-token benchmarks) and uses the same regular
-non-symlink input limits and optional expected-prompt-context flags as recorded
-diagnosis. Install `.[evaluation]` for standalone math grading. Confirmation
-items and `validated_repair` runs are refused; the CLI does not load an official
-IFEval registry. It creates no output files, selects no repair, and does not
-authenticate native execution, admit datasets, validate reproduction, or enable
-export. Cap-hit reduction alone is not a correctness improvement.
+With the default `--envelope strict`, this bounded path accepts at most 16
+planned samples and 262,144 aggregate tokens; pass `--envelope profile` for
+real 32K-token cohorts derived from the frozen run manifest, and pass
+`--allow-gsm8k-projection-bridge` to explicitly opt into grading
+`SourceGsm8kProjection` (`source-mathqa-is-correct`) items with pinned
+`math-verify@0.9.0`. Install `.[evaluation]` for standalone math grading.
+Confirmation items and `validated_repair` runs are refused; the CLI does not
+load an official IFEval registry. It creates no output files, selects no repair,
+and does not authenticate native execution, admit datasets, validate
+reproduction, or enable export. Cap-hit reduction alone is not a correctness
+improvement.
+
+## NGC Runtime Admission and Resumable Generation
+
+For the GPU leg of the two-environment workflow (inside the digest-pinned NVIDIA
+NGC vLLM container), [src/llm_loop_fix/runner.py](src/llm_loop_fix/runner.py)
+provides two fail-closed CLI commands:
+
+```bash
+# 1. Verify 15 MTP tensors, BF16 target dtypes, tokenizer framing, and live EOS IDs:
+llm-loop-fix admit-runtime \
+	--checkpoint /path/to/qwen35-base \
+	--edited-checkpoint /path/to/qwen35-wp01-replay
+
+# 2. Run resumable, fsync-checkpointed generation writing GenerationRecord JSONL:
+llm-loop-fix generate-records \
+	--run-manifest RUN.json --expected-run-sha256 RUN_SHA256 \
+	--expected-prompt-contexts PROMPTS.json \
+	--expected-prompt-contexts-sha256 PROMPTS_SHA256 \
+	--candidate-id base --model /path/to/qwen35-base \
+	--backend-version 0.20.1+7124b12a.nv26.5.50625635 \
+	--output-jsonl .runs/wp02a/base.jsonl \
+	--telemetry-out .runs/wp02a/base.telemetry.json
+```
+
+`admit-runtime` exits non-zero if checkpoint keysets, MTP counts, BF16 target
+dtypes, chat-template SHA-256, `<think>\n` opening, or live EOS stopping drift.
+`generate-records` validates existing checkpoint JSONL lines before resuming,
+refuses partial items or identity/prompt drift, and flushes/fsyncs completed
+chunks so interrupted runs resume cleanly before offline CPU grading via
+`compare-records`. Live RTX A3000 admission and pilot execution remain pending.
 
 ## Implementation Owners
 
@@ -97,6 +131,8 @@ The separate [replay utility](src/llm_loop_fix/replay.py) reconstructs the pinne
 
 | Skeleton | Intended ownership, subject to implementation gates |
 | --- | --- |
+| [records.py](src/llm_loop_fix/records.py) | Frozen run manifests, `BatchLimits`, and streaming JSONL record contracts |
+| [runner.py](src/llm_loop_fix/runner.py) | NGC runtime admission checks and resumable vLLM generation runner |
 | [detector.py](src/llm_loop_fix/detector.py) | Independent generation-health observations and calibrated spans |
 | [probe.py](src/llm_loop_fix/probe.py) | Explicit model adapters and bounded matched-context statistics |
 | [localize.py](src/llm_loop_fix/localize.py) | Candidate directions, signed attribution, controls, and abstention |
