@@ -2,20 +2,20 @@
 
 Research prototype for training-free, gradient-free diagnosis and repair of small-model generation failures, inspired by [Sparks of Weight-Space Programming](https://rikiyat.github.io/blog/weight-space-programming/).
 
-**Status:** exact published-artifact replay has been reproduced locally with verified BF16 hashes and unchanged remaining tensors. Behavioral reproduction and automatic discovery remain unverified; the automatic repair pipeline is still a skeleton, not a validated repair toolkit. Existing experimental CLI results must not be treated as validated repairs.
+**Status:** exact published-artifact replay has been reproduced locally with verified BF16 hashes and unchanged remaining tensors, and substantial offline contract infrastructure exists across the pipeline. Behavioral reproduction, automatic discovery, and validated repair remain unverified locally; `run` and `export_validated_checkpoint` remain disabled. See the [2026-12-04 deep review](docs/REVIEW.md#10-deep-project-and-architecture-review-2026-12-04) for current capabilities, scale-limit bottlenecks, and the decoupled next-step roadmap.
 
 ## Project Documents
 
 | Document | Purpose |
 | --- | --- |
-| [docs/REVIEW.md](docs/REVIEW.md) | Dated publication/log analysis, 18 findings, evidence, and reproduction limits |
+| [docs/REVIEW.md](docs/REVIEW.md) | Dated publication/log analysis (F01–F18), code reviews, and the [2026-12-04 deep project review](docs/REVIEW.md#10-deep-project-and-architecture-review-2026-12-04) (R01–R08) |
 | [docs/DESIGN.md](docs/DESIGN.md) | Revised scope, data/evaluation contracts, numerical invariants, and acceptance policy |
-| [docs/PLAN.md](docs/PLAN.md) | Step-by-step work packages, dependencies, focused checks, outputs, and stop conditions |
+| [docs/PLAN.md](docs/PLAN.md) | Work packages, dependency map, [live execution queue](docs/PLAN.md#4-immediate-implementation-queue), and dated receipts |
 
 ## Approach
 
 1. Reconstruct the exact published Qwen3.5-0.8B edit and verify its baseline/edited tensor hashes.
-2. Reproduce its behavior with pinned inference, data, sampling, and grading profiles, starting with a bounded hardware pilot.
+2. Reproduce its behavior with pinned inference, data, sampling, and grading profiles, starting with a bounded hardware pilot (decoupled into MIT GSM8K first via the two-environment NGC vLLM + locked CPU grading workflow).
 3. Test whether matched activation contexts and controlled, reversible weight edits can discover a useful repair automatically.
 4. Require usable-answer benefit, independent confirmation, clean-behavior preservation, and rollback-safe verified export. No edit is a valid result.
 
@@ -34,13 +34,13 @@ llm-loop-fix --help
 
 The dev extra includes pytest and Ruff; evaluation supplies the pinned math-grading stack required by the evaluation tests and recorded comparison. Mandatory lint rules are `E4`, `E7`, `E9`, and `F`, targeting Python 3.10 syntax; annotation/style modernization is not part of this gate. Runtime bounds follow the PyTorch 2.10 line, Transformers 5.17+, NumPy 2.2.6+, and Safetensors 0.8+, while preserving Python `>=3.10`. Those ranges are not an assertion that every allowed combination has been tested.
 
-For hash-locked Linux x86-64 CPU installs, use the matching Python 3.12 or Python 3.10 instructions in [.devcontainer/README.md](.devcontainer/README.md). The 3.12 profile uses Transformers 5.22.1; the 3.10 compatibility profile uses 5.20.2 because 5.22.1 requires Python 3.11+. Do not reuse the 3.12 lock on Python 3.10.
+For hash-locked Linux x86-64 CPU installs and the opt-in digest-pinned NVIDIA NGC vLLM GPU container (`26.05-py3`), use the matching instructions in [.devcontainer/README.md](.devcontainer/README.md). The 3.12 CPU profile uses Transformers 5.22.1; the 3.10 compatibility profile uses 5.20.2 because 5.22.1 requires Python 3.11+. Do not reuse the 3.12 lock on Python 3.10. Intended empirical execution separates GPU generation/probing (in the NGC vLLM container, writing versioned `GenerationRecord` JSONL under `.runs/`) from offline math grading and analysis (in the locked CPU environment) so the two Torch/vLLM and `math-verify` stacks do not conflict.
 
 [CI](.github/workflows/ci.yml) defines pytest, Ruff, shellcheck, and offline tiny-model wiring for both CPU profiles. Local checks, both hosted CPU CI jobs, and fresh CPU/CUDA dependency-image builds with offline CPU checks pass. Fresh CUDA-image construction is not hosted GPU-runtime validation. Exact inputs, checks, and limits are recorded in [docs/PLAN.md](docs/PLAN.md). Tests and CLI help do not establish real-model repair. Pretrained downloads and large inference jobs are not required for the ordinary unit baseline.
 
-The five items in [examples/sample_prompts.jsonl](examples/sample_prompts.jsonl) are illustrative prompts, not a benchmark or a labeled development/confirmation dataset. `diagnose` remains experimental. `run` is disabled before model loading or output creation because utility confirmation and validated export are not implemented. Internal health-only sweeps return candidate evidence and restore trial weights; selecting a candidate does not accept or export it.
+The five items in [examples/sample_prompts.jsonl](examples/sample_prompts.jsonl) are illustrative prompts, not a benchmark or a labeled development/confirmation dataset. `diagnose` remains a legacy experimental path (FP32 greedy decoding without chat templates or recorded-contract guarantees). `run` is disabled before model loading or output creation because utility confirmation and validated export are not implemented. Internal health-only sweeps return candidate evidence and restore trial weights; selecting a candidate does not accept or export it.
 
-The [manifest module](src/llm_loop_fix/manifest.py) exposes recorded-byte checkpoint and exact-slice transactions for controlled fixtures. `export_recorded_checkpoint` explicitly declares unvalidated repair acceptance; `export_validated_checkpoint` refuses until independent confirmation exists. Byte preservation does not establish native model reload, utility, rights clearance or accepted repair. See the [dated code review](docs/REVIEW.md#9-post-wip-code-review-2026-11-13).
+The [manifest module](src/llm_loop_fix/manifest.py) exposes recorded-byte checkpoint and exact-slice transactions for controlled fixtures. `export_recorded_checkpoint` explicitly declares unvalidated repair acceptance; `export_validated_checkpoint` refuses until independent confirmation exists. Byte preservation does not establish native model reload, utility, rights clearance or accepted repair. See the [2026-11-13 code review](docs/REVIEW.md#9-post-wip-code-review-2026-11-13) and [2026-12-04 deep review](docs/REVIEW.md#10-deep-project-and-architecture-review-2026-12-04).
 
 ## Recorded Diagnosis
 
@@ -54,7 +54,7 @@ llm-loop-fix diagnose-records \
 	--candidate-id base
 ```
 
-Use the canonical run API and versioned generation records in [src/llm_loop_fix/records.py](src/llm_loop_fix/records.py). Inputs must be regular non-symlink UTF-8 files: at most one MiB for the run and four MiB for complete generation JSONL. The command prints a readonly JSON report; it does not grade, localize, edit, load a model or create an output artifact. Protected roles and incomplete/stale evidence refuse before reporting.
+Use the canonical run API and versioned generation records in [src/llm_loop_fix/records.py](src/llm_loop_fix/records.py). Inputs currently enforce fixture-sized bounds (regular non-symlink UTF-8 files: at most 1 MiB for the run, 4 MiB / 128 lines for generation JSONL, and 32,768 total generated tokens in `diagnose_generation_batch`), which must be parameterized/streamed before real 32K-token pilots (see [finding R01](docs/REVIEW.md#103-new-prioritized-findings-r01r08)). The command prints a readonly JSON report; it does not grade, localize, edit, load a model or create an output artifact. Protected roles and incomplete/stale evidence refuse before reporting.
 
 To check independently expected prompt/context snapshots, also supply `--expected-prompt-contexts PROMPTS.json --expected-prompt-contexts-sha256 PROMPTS_SHA256`. The optional one-MiB regular non-symlink UTF-8 file is a complete JSON mapping such as `{"item-a":[[1,4],true]}`: every run item needs its token IDs and explicit boolean thinking-prefix context. The paired hash pins the exact file bytes, including whitespace; duplicate fields, incomplete mappings and prompt/context drift refuse without a report. This does not authenticate tokenizer execution or change the readonly report schema.
 
@@ -81,7 +81,9 @@ input order does not determine pairing. Existing stored correctness is not
 trusted. Missing dependencies/references and grader/backend failures remain
 explicit unavailable/error counts; an incomplete arm has `null` mean accuracy.
 
-This bounded path accepts at most 16 planned samples and uses the same regular
+This bounded path currently accepts at most 16 planned samples and 262,144
+aggregate tokens (a fixture-scale envelope scheduled for configurable/streaming
+expansion in WP02a before full 32K-token benchmarks) and uses the same regular
 non-symlink input limits and optional expected-prompt-context flags as recorded
 diagnosis. Install `.[evaluation]` for standalone math grading. Confirmation
 items and `validated_repair` runs are refused; the CLI does not load an official

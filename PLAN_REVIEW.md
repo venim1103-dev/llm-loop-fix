@@ -1,12 +1,28 @@
 # Plan and Implementation Audit (`PLAN_REVIEW.md`)
 
-Date: 2026-11-06  
+Date: 2026-11-06 (superseded by [docs/REVIEW.md Section 10](docs/REVIEW.md#10-deep-project-and-architecture-review-2026-12-04) on 2026-12-04)  
 Audited Head: `4efac3c` (`fix(patch): contain mutation failures and verify restoration`)  
 Scope: Independent review of `docs/PLAN.md`, `docs/DESIGN.md`, and current implementation skeletons (`patch.py`, `verify.py`, `probe.py`, `localize.py`, `detector.py`, `manifest.py`) to guide the next work-package slices.
 
 ---
 
-## Executive Summary
+## 2026-12-04 Supersession and Resolution Status
+
+This file is retained as the dated 2026-11-06 audit record. Most code-level issues below were resolved offline between 2026-11-06 and 2026-11-19, while the critical-path bottlenecks have shifted to real-model scale ceilings, a missing live vLLM runner, and decoupled WP02 execution. See [docs/REVIEW.md Section 10](docs/REVIEW.md#10-deep-project-and-architecture-review-2026-12-04) for the current deep review (findings R01–R08) and [docs/PLAN.md Section 4](docs/PLAN.md#4-immediate-implementation-queue) for the active execution queue.
+
+| 2026-11-06 Finding | Status (2026-12-04) | Notes |
+| --- | --- | --- |
+| Finding 1 (`verify.py` leak & baseline order) | Resolved (offline) | `run_alpha_sweep` and `patch_trial` restore in `try...finally`; explicit `alpha=0.0` baseline and non-empty reference checks added. WP07 confirmation itself remains pending (R05). |
+| Finding 2 (`patch.py` prevalidation & fallback) | Resolved | Pre-mutation validation, signed-only columns (no `u_t_w.abs()` fallback), and `is_effective`/`is_noop` status implemented. |
+| Finding 3 (`probe.py` canonical paths & fallback) | Mostly resolved | Canonical paths resolved via `model.named_modules()`; non-Qwen3.5 `ModuleList` fallback still present at `probe.py:189-191` (R04). |
+| Finding 4 (`probe.py` `O(L*T*d)` memory & `p_len - 1`) | Mostly resolved | Hook-local `O(L*d)` reduction implemented; legacy `collect_contrastive_activations` still defaults `convention=None` (`p_len - 1`) and is still called by `cli.py diagnose` (R04). |
+| Finding 5 (`localize.py` balance & negative columns) | Mostly resolved | Strict `col_contributions > 0` filtering and separated `static_alignment_control` implemented; recorded probing balances per sample rather than per problem `item_id` (R04). |
+| Finding 6 (Decouple WP02 math from IFEval) | **Still open -> adopted** | Now split in `docs/PLAN.md` into WP02a (MIT GSM8K pilot/reproduction), WP02b (MATH-500), and WP02c (IFEval) (R03). |
+| Finding 7 (`manifest.py` cross-field checks) | Partial | Basic bounds/lengths checked; aggregate sums, pre/post digest-change consistency, and `intervention` checks still open on the legacy schema (R08). |
+
+---
+
+## Executive Summary (Historical, 2026-11-06)
 
 The repository's current architecture and documentation (`docs/REVIEW.md`, `docs/DESIGN.md`, `docs/PLAN.md`, and `AGENTS.md`) establish a strong, evidence-gated structure:
 - **WP00** (baseline, dual Python 3.10/3.12 CPU locks, CUDA lock, CI, and container builds) and **WP01** (exact BF16 published-artifact replay with verified SHA-256 hashes across modified and 486 untouched tensors) are cleanly completed and verified.

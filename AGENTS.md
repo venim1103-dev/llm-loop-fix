@@ -240,50 +240,51 @@ upstream without routine approval. If the remote advanced, fetch/reconcile
 conservatively and validate affected work; never discard either history or
 force-push. A blocked push does not invalidate local work or authorize expansion.
 
-## Current State (2026-11-19)
+## Current State (2026-12-04)
 
-- The [advisory pilot][harness-pilot] is fixture-tested but not verified in the
-  active host. Instruction-level controls still apply. The November 19 source
-  increment connects recorded diagnosis, probing, and localization to one
-  reversible candidate trial on a controlled fixture. The [live queue][queue]
-  now points to an opt-in, digest-pinned NVIDIA vLLM candidate. The operator's
-  isolated and in-container WSL/Podman smokes passed after reusing the
-  running container. The profile is ready for editor attachment; this
-  does not admit the backend for model runs. No research run is authorized.
-- Last observed editor interpreter: `/opt/venv/bin/python`, without the math
-  stack. Retained `.runs/wp00/cpu` and `.runs/wp00/py310` supplied complete CPU
-  validation without editor/environment mutation. Reverify for runtime work.
-  Python `>=3.10`, locks, pinned assets and ignored research assets are unchanged.
-- WP00/WP01 declared gates pass, including exact published-artifact replay.
-  Matched real-model behavioral reproduction, automatic discovery/causal
-  utility, independent confirmation, and accepted-repair export do not pass.
-  Substantial offline/recorded/toy infrastructure exists; it is not empirical
-  repair. Validated export remains disabled; recorded exports are byte-only.
-- The critical path is WP02 matched behavioral reproduction: an admitted native
-  backend with effective stopping/complete checkpoint preservation, permitted
-  source-compatible graders and role-admitted data, then a measured bounded
-  pilot. WP07 additionally lacks independent eligible clean/confirmation
-  inputs. Static source inventories cannot substitute for these gates.
+- A [2026-12-04 deep project review][deep-review] audited all 11 source modules,
+  tests, containers, artifacts, and docs (findings R01–R08). No source code,
+  locks, or experiment allowances changed. The [advisory pilot][harness-pilot]
+  remains fixture-tested only and unverified in the active host; instruction-level
+  controls still apply.
+- WP00 and WP01 declared gates pass, including exact published-artifact replay.
+  Substantial offline/recorded/toy infrastructure exists across WP03–WP09, but
+  matched real-model behavioral reproduction, automatic discovery/causal utility,
+  independent confirmation, and accepted-repair export do not pass. Validated
+  export (`export_validated_checkpoint`) and CLI `run` remain disabled.
+- **Critical path (decoupled WP02a):** move from offline hardening to real
+  `Qwen/Qwen3.5-0.8B` behavioral evidence on MIT-licensed `openai/gsm8k` using
+  the two-environment workflow (generate inside the smoke-tested digest-pinned
+  NVIDIA NGC vLLM `26.05-py3` container; grade/analyze in the locked CPU env).
+  Two concrete P0 code gaps block the pilot: (1) hardcoded fixture-sized caps
+  (`<= 16` samples, `32K`/`262K` aggregate tokens, `1–4 MiB` files) in
+  `detector.py`, `records.py`, `evaluation.py`, `verify.py`, and `cli.py` that
+  reject real 32K-token cohorts; (2) no live NGC Qwen3.5 runtime admission check
+  (effective EOS/stop IDs, `<think>\n` framing, 15 auxiliary MTP tensors) or
+  resumable vLLM runner.
+- **Decoupled external blockers:** MATH-500 (**WP02b**, missing explicit card
+  license / upstream competition rights) and IFEval (**WP02c**, NLTK `punkt_tab`
+  and `langdetect` rights / checker kwargs) no longer block the WP02a GSM8K
+  pilot. WP07 additionally requires norm-matched post-cast controls, frozen
+  selection/confirmation code, disjoint MIT train splits, and an independent
+  clean non-math preservation corpus.
+- Last observed editor interpreter: `/opt/venv/bin/python` (lacking math-verify);
+  retained `.runs/wp00/cpu` and `.runs/wp00/py310` supplied CPU validation.
+  Reverify before runtime work. Python `>=3.10`, locks, and ignored assets are
+  unchanged. No research run is authorized until prospectively budgeted.
 - All closed acquisitions/attempts and frozen constraints in the plan remain
-  closed. In particular, native approaches 369/373/376 permit neither a delayed
-  376 probe nor a fourth renamed candidate; the failed 387/389 source census
-  is not reopened. The 78,235-byte system C++ `limits` body remains unread/
-  unhashed under its unchanged 64-KiB candidate envelope: no segmentation,
-  hashing, or adoption follows from this cleanup.
-- Existing SDK/CUDA/CUTLASS assent does not supply unseen HSTU, source-family,
-  model-resource, or dataset rights. No whole-native integration is admitted.
-  The plan retains the precise rights, failed attempts, and partial component
-  evidence without turning them into a new source-audit queue.
-- Section 391's committed grader inventory is static evidence only.
-  Section 392's completed private getter-key analysis is retained unintegrated;
-  do not rerun it or automatically open another documentation-only slice.
-  No owned local command, model run, or trial is active.
+  closed: native approaches 369/373/376 (no delayed 376 probe or fourth renamed
+  candidate), failed 387/389 census, the unread 78,235-byte system C++ `limits`
+  header under its 64-KiB envelope, and unintegrated Section 392 analysis.
+  Existing SDK/CUDA/CUTLASS assent does not supply unseen HSTU, source-family,
+  model-resource, or dataset rights. No owned local command or model run is active.
 
 [design]: docs/DESIGN.md
 [plan]: docs/PLAN.md
 [queue]: docs/PLAN.md#4-immediate-implementation-queue
 [harness-pilot]: docs/PLAN.md#outcome-checkpoint-hook-pilot
 [review]: docs/REVIEW.md
+[deep-review]: docs/REVIEW.md#10-deep-project-and-architecture-review-2026-12-04
 [readme]: README.md
 [container-guide]: .devcontainer/README.md
 [ci]: .github/workflows/ci.yml

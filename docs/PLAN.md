@@ -1,28 +1,30 @@
 # Roadmap and Step-by-Step Execution Guide
 
-Revision: 2026-11-19 (handover and live queue; historical receipts keep
-their original dates).
+Revision: 2026-12-04 (deep review and decoupled WP02a live queue; historical
+receipts keep their original dates).
 
-**Execution state: documentation handover, then stop.** The November 18 source
-checkpoint is `d00270c`; recorded comparison is implemented, not repair.
-Outcome-based instruction controls are now documented; checkpoint hooks and
-repair-controller integration remain proposed, not implemented. A new explicit
-continuation should follow [section 4][live-queue], not renew old preparation
-threads. Empirical native/data/pilot gates and closed hard budgets are unchanged.
+**Execution state: bounded deep review complete, then stop.** The
+[2026-12-04 deep review][deep-review] audited all 11 source modules, 6 test
+suites, container/CI configs, JSON inventories, and project docs (findings
+R01–R08). No source code, locks, or experiment allowances changed in this
+review. A new explicit continuation should follow [section 4][live-queue],
+not renew old static-audit or preparation threads. Closed hard budgets and
+historical constraints are unchanged.
 
-**Current milestone: WP02 matched behavioral reproduction.** WP00/WP01 pass
-their declared gates, including exact published-artifact replay. Substantial
-offline/recorded/toy infrastructure exists across WP02-WP09, but no matched
-behavioral reproduction, automatic discovery, or validated real-model repair
-has been completed locally. Independent selection/confirmation is absent;
-validated-repair export remains disabled. More source inventories are not a
-substitute for these research outcomes.
+**Current milestone: WP02a matched math pilot and behavioral reproduction (MIT
+GSM8K via NGC vLLM + locked CPU grading).** WP00/WP01 pass their declared
+gates, including exact published-artifact replay. Substantial offline/recorded/
+toy infrastructure exists across WP02–WP09, but no matched behavioral
+reproduction, automatic discovery, or validated real-model repair has been
+completed locally. Independent selection/confirmation is absent; validated-
+repair export remains disabled. More source inventories are not a substitute
+for these research outcomes.
 
-Start with the [live queue][live-queue] and [AGENTS.md][agent-workflow].
-Technical contracts remain in [DESIGN.md](DESIGN.md); publication findings and
-the historical review baseline remain in [REVIEW.md](REVIEW.md). Reuse useful
-source/tests, but the skeleton is not a validated method that must survive
-unchanged.
+Start with the [live queue][live-queue], [2026-12-04 deep review][deep-review],
+and [AGENTS.md][agent-workflow]. Technical contracts remain in
+[DESIGN.md](DESIGN.md); publication findings and dated reviews remain in
+[REVIEW.md](REVIEW.md). Reuse useful source/tests, but the skeleton is not a
+validated method that must survive unchanged.
 
 **How to read this plan:** package definitions describe exit gates; the live
 queue below owns current priorities. Sections 5 onward retain dated execution
@@ -71,18 +73,20 @@ Store local experiment products under the already ignored `.runs/<experiment_id>
 | --- | --- | --- | --- |
 | WP00 | Complete | None | Honest documentation, green focused tests, explicit CI/dependency policy, fresh CPU/CUDA image checks |
 | WP01 | Complete: exact artifact parity | Pinned upstream inputs; WP00 before integrating project code | Exact published-artifact replay report |
-| WP02 | In progress: item/pairing/text-framing/tail-EOS contracts offline-tested; paused on rights/pilot | WP01 for edited artifact | Portable data/profile contracts, hardware pilot, matched behavioral evaluation |
-| WP03 | In progress: declared-pattern health, exact periodic-block admission and negative controls offline-tested | WP02's record/profile contracts | Shared independent health observations and safe no-loop diagnosis |
+| WP02a | In progress (active critical path): contracts offline-tested; NGC container GPU-smoked; MIT GSM8K preflighted; blocked on P0 scale caps (R01) & NGC Qwen3.5 runner/admission (R02) | WP01 for edited artifact | Configurable/streaming batch envelopes, NGC live Qwen3.5 EOS/MTP admission, resumable vLLM runner, bounded MIT GSM8K pilot, and matched GSM8K behavioral reproduction |
+| WP02b | Deferred on external rights: MATH-500 source inventory complete, missing explicit card license / competition-problem clearance | WP02a runtime/runner; explicit upstream rights decision | Rights-cleared MATH-500 admission and matched behavioral reproduction |
+| WP02c | Deferred on external rights: IFEval static checker inventory complete, blocked on NLTK `punkt_tab` / `langdetect` rights and checker kwargs | WP02a runtime/runner; NLP resource rights clearance | Rights-cleared official IFEval execution and cross-domain generalization report |
+| WP03 | In progress: declared-pattern health, exact periodic-block admission and negative controls offline-tested | WP02a's record/profile contracts | Shared independent health observations, scaled envelopes, and safe no-loop diagnosis |
 | WP04 | In progress: frozen numerical lifecycle offline-tested | WP00, WP01's artifact contract | Validated proposal/materialization and exception-safe patch lifecycle |
-| WP05 | In progress: adapter contract, position semantics, and recorded probing offline-tested | WP02, WP03 | Explicit text adapter, position semantics, bounded probing, measured memory envelope |
-| WP06 | In progress: signed writer/control builders, stored-norm comparison and frozen construction offline-tested; empirical controls absent | WP02, WP05; WP04 before persistent edits | Automatic-localization feasibility and causal-control evidence |
-| WP07 | In progress: source-only grid/joins/outcomes/baseline reuse and legacy zero/finite-metric guards; independent selection/confirmation absent | WP02, WP03, WP04, WP06 | Utility-aware selection, frozen confirmation, abstention |
-| WP08 | In progress: recorded-byte coverage/export fixtures; accepted-repair export disabled | WP04, WP07 | Strict provenance and atomically validated export |
+| WP05 | In progress: adapter contract, position semantics, and recorded probing offline-tested | WP02a, WP03 | Explicit text adapter (no arbitrary `ModuleList` fallback), problem-level balancing, bounded probing, measured real-model memory envelope |
+| WP06 | In progress: signed writer/control builders, stored-norm comparison and frozen construction offline-tested; post-cast norm matching & empirical controls absent | WP02a, WP05; WP04 before persistent edits | Post-cast Frobenius norm-matched controls, automatic-localization feasibility, and causal-control evidence |
+| WP07 | In progress: source-only grid/joins/outcomes/baseline reuse and legacy zero/finite-metric guards; selection/confirmation engine and clean corpus absent | WP02a, WP03, WP04, WP06 | Utility-aware selection, disjoint MIT train splits + clean non-math corpus, calibrated confirmation, abstention |
+| WP08 | In progress: recorded-byte coverage/export fixtures; accepted-repair export disabled | WP04, WP07 | Strict provenance (closing legacy `validate_edit_manifest` gaps) and atomically validated export |
 | WP09 | Conditional follow-up: recorded-byte slices/application fixtures, not accepted repair distribution | WP08 | Bit-exact distributable patch and correct-base application |
 | WP10 | Conditional follow-up | WP07, WP08 | Second-model/domain generalization beyond the initial controls |
 | WP11 | Deferred research | WP10 and a new scope decision | Separately validated editor/attention/quantization hypotheses |
 
-Record definitions from WP02 can be established before its full benchmark is finished, allowing WP03/WP04 groundwork without claiming empirical success. Upstream replay does not depend on our automatic locator. The practical initial sequence is WP00 -> WP01 -> WP02 contracts/pilot -> WP03 and WP04 -> WP05 -> WP06 -> WP07 -> WP08, with complete behavioral reproduction required before interpreting automatic discovery.
+Record definitions from WP02a can be established before full benchmarks finish, allowing WP03/WP04 groundwork without claiming empirical success. Decoupling WP02a (MIT GSM8K via NGC vLLM + locked CPU grading) from WP02b (MATH-500) and WP02c (IFEval) prevents unrelated third-party licensing questions from stalling real-model behavioral evidence. The practical sequence is WP00 -> WP01 -> WP02a (scale caps + NGC runner/admission + MIT GSM8K pilot/reproduction) -> WP05/WP06/WP07 (unification, norm-matched controls, causal discovery, confirmation on MIT train splits + clean corpus) -> WP08, with WP02b/c proceeding independently if rights are cleared.
 
 ## 3. Work Packages
 
@@ -279,227 +283,89 @@ Findings: F16, F18. Deferred until WP10 and an explicit scope decision.
 
 ## 4. Immediate Implementation Queue
 
-### Handover status and authority (2026-11-19)
+### Deep review summary and authority (2026-12-04)
 
-The handover was documentation-only. The November 19 continuation completed
-one bounded hook pilot and one offline source integration, not a pretrained
-model run. The next item is the empirical blocker below.
-No subagents, questionnaire dialogs, recursive audit, or new research ledger.
-Keep this section live; preserve section 5 onward as historical evidence.
+This 2026-12-04 update is a bounded documentation and architecture review
+(see [REVIEW.md Section 10][deep-review]); no source code, locks, or experiment
+allowances changed. No subagents, questionnaire dialogs, recursive static
+audits, or new research ledgers. Keep this section live; preserve Section 5
+onward as historical evidence.
 
-**Verified source baseline:** `d00270c`, pushed to `origin/main`. It added
-`compare-records`: persisted complete-pair preflight, fresh math grading, mean
-sample accuracy (not pass@k), rescues/regressions and quality/usability/health
-counts. It refuses confirmation/validated-repair inputs and enables no repair
-selection/export, native execution or dataset admission. See [usage][recorded-comparison].
-Underlying pairing/grading machinery already existed; this was a useful
-reporting integration, not discovery or a proven empirical unblock.
+**Verified source baseline (historical, 2026-11-19):** both retained CPU
+profiles (`.runs/wp00/cpu` Python 3.12.3/Torch 2.10.0+cpu/Transformers 5.22.1
+and `.runs/wp00/py310` Python 3.10.18/Torch 2.10.0+cpu/Transformers 5.20.2)
+passed 1,461 tests each, Ruff, dependency checks, and offline tiny-model smoke.
+The operator's isolated and in-container WSL/Podman GPU smokes passed on the
+RTX A3000 with the digest-pinned [NGC vLLM `26.05-py3` profile][ngc-profile]
+(`Torch 2.12.0a0+5aff3928d8.nv26.05`, bundled vLLM `0.20.1`, CUDA `13.2.1`).
+Last observed editor interpreter `/opt/venv/bin/python` lacked `math-verify`;
+reverify actual state before runtime work. This review did not rerun tests or
+renew experiment budgets.
 
-**Historical verification, November 18:** both retained CPU profiles passed
-1,451 tests each, declared Ruff, dependency consistency and offline
-tiny-random-model smokes. Python 3.12.3/Torch 2.10.0+cpu/Transformers 5.22.1
-were in `.runs/wp00/cpu`; Python 3.10.18/Torch 2.10.0+cpu/Transformers 5.20.2
-were in `.runs/wp00/py310`. Last editor interpreter `/opt/venv/bin/python`
-was Python 3.12.3/Torch 2.10.0+cu128 and lacked math-verify/latex2sympy2/ANTLR.
-Do not silently install into it or switch the editor. The evaluation extra
-pins the same grader versions as existing locks. No environment, lock, protected
-input or experiment allowance changed. Reverify actual state before runtime
-work; this documentation-only handover does not renew those checks.
+**Two-environment workflow (R06):** avoid fighting package conflicts between
+NVIDIA NGC's Torch 2.12/vLLM 0.20.1 and the locked Torch 2.10/math-verify 0.9.0
+CPU profiles. Generate and probe inside the NGC GPU container, writing
+versioned `EvaluationRunIdentity` JSON and `GenerationRecord` JSONL under
+`.runs/<experiment_id>/`; grade, diagnose, compare, and verify offline in the
+locked CPU environment.
 
-**Observed workflow failure:** the earlier investigation-only guard exempted
-"useful product-code integration". A reporting feature could therefore pass
-its own tests while leaving the repair milestone unchanged. We verified that
-the chosen task worked, not that it was the right task. Changing file types,
-adding reviews, or increasing test counts is not the fix. The remedy is
-outcome-bound task selection plus a small, tested checkpoint procedure.
+### Active outcome and prioritized next slices
 
-### Active outcome and next work item
+The active research outcome is **WP02a: bounded matched base vs. published-edit
+behavioral reproduction on MIT-licensed `openai/gsm8k`**, executed via the
+two-environment workflow. Execute the following slices in order rather than
+adding peripheral offline helpers or static audits:
 
-The product goal remains a demonstrable, training-free repair attempt with
-measured correctness and preservation, not perpetual infrastructure. The
-empirical sequence remains replay -> matched behavior -> discovery ->
-independent confirmation -> verified export. Engineering integration may
-proceed offline without claiming those research gates.
+| Priority | Slice | Specific gap & owning code | Observable evidence to advance |
+| --- | --- | --- | --- |
+| **P0-1** | **Scale batch, token, and file envelopes (R01)** | Hardcoded fixture caps (`<= 16` samples in `evaluation.py`/`verify.py`, `<= 32,768` generated tokens in `detector.py:218`, `<= 262,144` total tokens / `1 MiB` text in `records.py:1054`, `4 MiB` / `128` lines in `cli.py:28-29`) reject even a 2-to-8-sample 32K-token cohort. | Profile-derived / configurable `BatchLimits` and streaming JSONL ingestion tested on synthetic 32K-token, >16-sample, multi-MiB fixtures in `test_records.py`, `test_evaluation.py`, and `test_pipeline.py` (with tight defaults preserved for untrusted unit inputs). |
+| **P0-2** | **NGC Qwen3.5-0.8B runtime admission check & resumable vLLM runner (R02)** | `record_vllm_generations` only converts in-memory objects; no runner loads base + WP01 replayed checkpoints in NGC, verifies live EOS/stop IDs (`248046` vs `248044`), `<think>\n` framing, and 15 auxiliary MTP tensors, or checkpoints JSONL per item. | Tiny bounded NGC smoke on RTX A3000 confirming live stop IDs, chat-template framing, BF16 loading, and 15-MTP preservation, plus a minimal resumable runner writing `GenerationRecord` JSONL under `.runs/`. |
+| **P0-3** | **WP02a bounded MIT GSM8K pilot (R03)** | Zero real-model behavioral runs executed locally; MIT `openai/gsm8k:main/test` (1,319 rows, zero overlap with quarantined PRM800K example) is already preflighted. | Under a prospectively recorded budget, run 16–32 GSM8K test problems (`samples_per_item=2`) on immutable base vs. WP01 replay in NGC; grade offline in locked CPU env via updated `compare-records` (bridging `SourceGsm8kProjection` to pinned `math-verify`). Record VRAM, tokens/s, wall time, cap-hit share, and accuracy delta to size the full run. |
+| **P1-1** | **WP02a full GSM8K reproduction** | Full 1,319-item (`2,638` samples/arm) comparison under frozen `source_reproduction` if P0-3 confirms hardware feasibility on RTX A3000. | Complete paired GSM8K reproduction report with discrepancies vs. `source_reported` metrics and exact uncertainty. |
+| **P1-2** | **Unify legacy & recorded pipelines (R04)** | Legacy `cli.py diagnose` uses FP32/greedy/192 tokens/`p_len - 1`; `probe.py:189-191` retains non-Qwen3.5 `ModuleList` fallback; `probe.py:526-539` drops post-recovery clean spans and balances per sample instead of per `item_id`; `verify.py:816-842` omits `TokenTailSpec` and forces `min_positive_columns=K`. | Retired/upgraded legacy `diagnose`, fail-closed layer discovery, problem-level balancing + recovery-span handling, and `TokenTailSpec` + smaller-K/multi-alpha trial support covered by focused tests. |
+| **P1-3** | **Norm-matched controls & WP07 selection/confirmation engine (R05)** | `localize.py` / `verify.py:706` lack post-cast Frobenius norm matching (`norm_matching_validated: False`); `verify.py` lacks frozen selection, clean-preservation gating, and calibrated confirmation; disjoint MIT splits + clean non-math corpus not yet assembled. | Post-cast norm-calibrated random controls, deterministic development selection, calibrated problem-clustered confirmation test, disjoint `openai/gsm8k:main/train` splits (`diagnostic`/`development`/`confirmation`), and an admitted MIT/CC0 clean non-math preservation corpus. |
+| **P2** | **Legacy manifest invariants & maintenance (R07, R08)** | Legacy `validate_edit_manifest` (`manifest.py:193-263`) omits aggregate sum, digest-change, and `intervention` checks; `docs/PLAN.md` is 20,963 lines. | Close residual legacy manifest checks (or retire legacy schema at WP08); optionally archive Sections 5–392 into a linked history doc in a dedicated maintenance pass if desired. |
 
-**2026-11-19 source increment (offline wiring, not empirical repair):**
-
-| Work-item field | Recorded discovery trial |
-| --- | --- |
-| Outcome | One experimental candidate or explicit abstention, with exact weight restoration. |
-| Gap | The recorded-span probe had no production caller, and paired record trials required an already-frozen proposal. |
-| Work | [verify.py](../src/llm_loop_fix/verify.py) now uses one exact baseline capture for diagnosis and bounded probing, freezes one signed-writer proposal, and invokes the existing reversible transaction. Grading occurs only after restoration. |
-| Evidence | [Controlled pipeline tests](../tests/test_pipeline.py) show the expected writer and changed toy trajectory, unchanged nonrepetitive trajectory, abstention, prompt drift and callback failure, rejection of protected roles and exact registered baseline restoration including an unused auxiliary tensor. |
-| Downstream action | Obtain the rights-covered backend and data/grader evidence below before executing the matched pilot. Keep the export guard. |
-
-Both retained CPU profiles (Python 3.10.18 and 3.12.3) passed 1,461 tests,
-dependency consistency, and the offline tiny-model smoke. Ruff passed.
-The advisory pilot was one non-advancing item against the repair outcome.
-The trial wiring retired a named engineering gap and breaks that streak; it
-does not pass the empirical gate. No third support item is queued.
+**Recent completed offline increment (2026-11-19, retained):**
+`run_recorded_discovery_trial` in [verify.py](../src/llm_loop_fix/verify.py)
+connected one exact baseline capture to diagnosis, bounded recorded-span
+probing, signed-writer freezing, and a single reversible transaction on
+controlled fixtures (1,461 tests passing on Python 3.10/3.12). This retired a
+local wiring gap; it does not pass WP02a or empirical repair gates.
 
 ### Outcome-checkpoint hook pilot
 
 **Implemented, fixture-tested, unverified in the active host.**
-The [repository command hook](../.github/hooks/outcome-checkpoint.json)
-uses `sessionStart` and every eighth successful `postToolUse` as advisory
-review triggers. It neither blocks turns nor changes permissions. A harmless
-`git status --short` in the active SDK session did not create its ignored
-checkpoint state; the session's generic hook events do not prove this file
-was loaded. No restart, trust change, or SDK callback registration was
-attempted. The instruction-level review remains in force; return to source
-work rather than retrying the pilot here.
+The [repository command hook](../.github/hooks/outcome-checkpoint.json) uses
+`sessionStart` and every eighth successful `postToolUse` as advisory review
+triggers; it neither blocks turns nor changes permissions. Do not spend further
+engineering cycles on hook host-portability unless explicitly requested; the
+instruction-level review controls in [AGENTS.md][agent-workflow] remain in
+force. References: [Copilot hooks][copilot-hooks], [VS Code hooks][vscode-hooks],
+and [SDK hooks][sdk-hooks].
 
-Minimal host smoke at a future boundary: open a new trusted Copilot-target
-session with Python 3.10+ on a POSIX host, read a project file, and check for the
-checkpoint context and that session's state under `.runs/outcome-checkpoint/`.
-On a supported resume, confirm the prior state and unresolved count reappear.
-The context gives the session ID for `python3 .github/hooks/outcome_checkpoint.py
-begin SESSION` (five-field JSON on stdin, plus `misses` at initialization) and
-`review SESSION` (`evidence`, `why`, `next`, `route`, `advanced`). Use only
-short metadata, not transcript content. The `begin` check refuses a third
-non-advancing item without a changed route; calling it at item boundaries
-is procedural, not a host-enforced work lock. The Python 3.10 and 3.12
-fixtures cover resume/window, routing/count preservation, and corrupt state.
+### Empirical target, NGC candidate, and unchanged external blockers
 
-The [Copilot hooks reference][copilot-hooks],
-[VS Code hook guide][vscode-hooks], and [SDK hooks guide][sdk-hooks] are the
-implementation references. Copilot repository `.github/hooks` command hooks
-and SDK callbacks are distinct mechanisms; editing AGENTS does not activate
-either. Verify the selected session target, supported event payload/output,
-workspace trust, actual load/reload behavior and error/timeout rules before
-relying on a hook. Current documentation is guidance, not proof of installed
-host compatibility. Do not modify VS Code/global settings or inaccessible
-SDK host code merely to complete this project pilot.
-
-Minimal responsibilities:
-
-1. **Restore the active outcome.** On supported session start/resume, recover
-   the five-field item and unresolved review state. Use one small session-scoped
-   state object under ignored `.runs/` or supported session storage, keyed to
-   repository/outcome/session as appropriate. Do not hard-code this chat's ID
-   or paths. Compaction, renamed tasks and another "continue" do not erase
-   unresolved lack of progress toward the same outcome. If state is missing,
-   reconstruct once from the live queue, not the whole experiment history.
-2. **Trigger a short review.** On supported work-item/completion boundaries,
-   and a bounded activity-window reminder during extended investigation,
-   request three answers: what named gap changed and its evidence; why this
-   advances the active outcome; the best executable next action. Tool/time
-   windows trigger review only, never decide productivity or experiment caps.
-   Choose one finite reminder window at implementation time; do not build a
-   configurable metrics platform.
-3. **Apply the outcome circuit breaker.** After two consecutive items with
-   no evidenced advancement or necessary dependency resolved, require a
-   route-changing review before a third item. Count all file types, not just
-   docs. Record continue/redirect/replan/blocked in the same compact state;
-   a generic success claim, commit, test run or renamed helper is no reset.
-   A hook checks procedural completeness; it cannot establish that the agent's
-   claim of progress is semantically true. Require a concrete evidence pointer.
-4. **Allow safe completion.** Distinguish verified increment, incomplete work
-   and genuine external blocker. A user pause/stop, rollback, cleanup and
-   honest blocked handoff must never be denied or forced into more work.
-   Bound corrective hook feedback and prevent recursive stop-hook cycles.
-   Prefer one corrective review and explicit handoff over repeated blocking.
-   An owned helper bug belongs inside the item, subject to unchanged hard caps.
-5. **Keep the hook small and local.** No model calls, network, full suites,
-   large log scans or background service in a hook. Keep runtime state bounded,
-   session-isolated and safe against concurrent/partial writes. Store minimal
-   task/evidence metadata, not raw prompts, protected answers, credentials,
-   model outputs or duplicate session transcripts. Make errors explicit;
-   unsupported/failed hooks must be reported as degraded or unverified control,
-   not claimed as enforced. Never auto-approve permissions or alter experiment
-   authority. No dependency installation solely for this pilot.
-
-**Bounded rollout:** the focused fixtures use the documented event contract.
-Host verification still requires a harmless hook invocation in a trusted
-session of the intended target (including resume if supported).
-If a new chat/reload is required, retain the exact minimal smoke step for that
-boundary; do not restart sessions or change global settings without direction.
-If the host is inaccessible or lacks the feature, retain instruction-level
-controls, report the exact unsupported behavior and move to source work under
-those controls. Do not spawn a new host-research or hook-portability project.
-
-Acceptance scenarios (tests/checks of the pilot, not model experiments):
-
-| Scenario | Required routing |
+| Track / Gate | Current status & missing evidence |
 | --- | --- |
-| Another getter/source inventory leaves the downstream operation blocked | Do not accept another receipt as progress; redirect/replan or give a blocked handoff. |
-| Optional reporting CLI replaces the selected repair integration | Defer unless its necessity to that selected requirement is demonstrated. |
-| A production integration retires a named repair-path requirement | Accept engineering evidence; do not label it measured repair or demand a pretrained run after each edit. |
-| Assistant-owned parser/guard fails | Fix within the current item without reopening closed budgets or creating a new project phase. |
-| Two non-advancing items, followed by a rename/commit/resume | Preserve the outcome/counter and require a route-changing review before a third item. |
-| Genuine rights/input blocker, explicit pause, or restoration/cleanup | Permit safe handoff/stop; no repeated forced-continuation feedback. |
-| Requested documentation/review task | Complete that bounded outcome; do not count it as repair progress or auto-resume implementation. |
-| Missing/corrupt state or unavailable hook event | Expose the failure, safely recover bounded state where possible, and disclose unverified enforcement. |
-
-Do not add another permanent ledger, mandatory reviewer/subagent, file-type
-quota, source-line target or fixed code/docs ratio. These reward activity or
-create a second review loop. Keep the stable rule in [AGENTS.md][agent-workflow],
-the active outcome here, and transient checks in the existing task/session.
-
-### Empirical target and unchanged external blockers
-
-The next decisive research outcome is still the bounded matched
-base/published-edit behavioral pilot under `source_reproduction`. The replay
-gate passes; do not redo it or reinterpret controlled integration as behavior.
-
-| Required gate | Missing evidence |
-| --- | --- |
-| Admitted native/backend path | Permitted, actually integrated execution with effective stopping and complete checkpoint/MTP preservation. The NVIDIA NGC candidate below is a separate route; the original-wheel/HSTU and source-built paths remain unresolved. |
-| Source-compatible data/grading | Applicable MATH/IFEval resource rights, incidental-example quarantine, immutable role/overlap admission, and official grader argument/resource compatibility. Literal dataset parity and AST-only checker maps are not semantic independence or runtime compliance. |
-| Measured pilot envelope | An executed pilot after those gates pass, with frozen identities and prospective time/token/memory/attempt limits. No historical failed allowance or source-paper protocol supplies a fresh budget. |
-
-**2026-11-19: NVIDIA-bundled vLLM candidate.** The opt-in
-[NGC profile][ngc-profile] pins the Linux/amd64 `26.05-py3` manifest,
-verified against manifest bytes from NVIDIA's registry, without a layer
-pull. Its CUDA 13.2.1 is closer to the observed WSL driver (595.95,
-reported CUDA 13.2) than the newer NGC candidates. It uses a different,
-publisher-integrated vLLM/Torch stack without the blocked standalone wheel.
-No frozen profile or CPU/GPU lock changes. Smoke launcher checks with a
-stub Docker command verified the pinned image and
-network-disabled, no-pull invocation and refused missing or wrong-platform
-images. Bash syntax, ShellCheck, and the retained Python 3.12 CPU regression
-suite and offline smoke passed. The host smoke and NGC `postCreateCommand`
-now share one check, including vLLM CUDA platform selection and native
-extension load. The profile waits for that lifecycle step. Controlled
-checks verified identical smoke input, cache refusal, and failure
-propagation. Docker is unavailable in this session. On the operator's WSL
-Podman host the exact image was pulled and reported `linux/amd64`; the
-smoke reached the version check, which rejected NVIDIA's differing
-package and runtime suffixes for the same `7124b12a` build. After pinning
-that pair, the operator reported a passing isolated, no-pull Podman smoke
-on the RTX A3000 with bundled Torch `2.12.0a0+5aff3928d8.nv26.05`.
-The separate WSL/Podman devcontainer uses the same cached image and CDI
-device. With Dev Containers CLI 0.87.0 and Podman 4.9.3, the first creation
-attempt printed `Container started` but did not reach the in-container
-smoke. The operator reused the labeled running container with
-`--expect-existing-container` as in the [container guide][ngc-profile].
-`postCreateCommand` passed on the RTX A3000 and the CLI returned
-`"outcome":"success"` in 18 seconds; a direct in-container rerun also
-passed. The profile is ready for editor attachment on that host. The
-workaround does not fix fresh launches or establish the cause of the stall.
-Effective generation stopping, complete checkpoint/MTP preservation, and
-data/grader admission remain separate. Do not retry 369/373/376 or the
-closed census for this route.
-
-[ngc-profile]: ../.devcontainer/README.md#experimental-nvidia-ngc-backend
-
-Once gates and authority are satisfied, run a prospectively bounded measured
-pilot, then full matched reproduction under its frozen criterion. Automatic
-discovery's experimental interpretation follows behavioral evidence.
-Independent eligible clean controls, frozen selection and untouched confirmation
-remain necessary for accepted repair. Export remains disabled until its gates
-pass; an experimental controller does not bypass them.
+| **WP02a (active): NGC vLLM + MIT GSM8K** | Opt-in [NGC `26.05-py3` profile][ngc-profile] passed isolated and in-container Podman GPU smoke on RTX A3000 (`--expect-existing-container` workaround noted for Dev Containers CLI 0.87.0 / Podman 4.9.3; fresh-launch stall cause still uninvestigated). Still requires P0-1 scale-cap fix, P0-2 live Qwen3.5 EOS/MTP check + resumable runner, and a prospectively budgeted pilot before full run. |
+| **WP02b (decoupled): MATH-500** | Blocked on missing explicit dataset card license / upstream competition-problem rights and incidental PRM800K quarantine; does **not** block WP02a. |
+| **WP02c (decoupled): IFEval** | Blocked on NLTK `punkt_tab` / `langdetect` rights and official checker kwargs normalization; does **not** block WP02a or math discovery. |
+| **WP07 / WP08: Confirmation & Validated Export** | Blocked on WP02a behavioral evidence, P1-3 norm-matched controls & selection/confirmation implementation, disjoint MIT splits, and an independent clean non-math preservation corpus. `export_validated_checkpoint` and CLI `run` remain disabled. |
 
 All previous hard limits and closed attempts remain in force, including native
-369/373/376 (no delayed 376 probe/fourth renamed candidate), the failed 387/389
-census, and the unchanged system-header envelope. Section 392's completed
-private static result is retained, not an automatic next task to rerun or
-promote into another tracked receipt. Preserve ignored assets and historical
-failures. Do not start full benchmarks, editor integrations, training, or
-attention/quantization expansion from this queue.
+approaches 369/373/376 (no delayed 376 probe or fourth renamed candidate), the
+failed 387/389 source census, and the unread 78,235-byte system C++ `limits`
+header under its unchanged 64-KiB candidate envelope. Section 392's completed
+private static result is retained unintegrated; do not rerun it or open another
+static-audit slice. Preserve ignored `.runs/` assets and historical failures.
+Do not start full benchmarks, editor integrations, training, or
+attention/quantization expansion without fresh prospective authorization.
 
 [agent-workflow]: ../AGENTS.md
+[deep-review]: REVIEW.md#10-deep-project-and-architecture-review-2026-12-04
 [live-queue]: #4-immediate-implementation-queue
+[ngc-profile]: ../.devcontainer/README.md#experimental-nvidia-ngc-backend
 [recorded-comparison]: ../README.md#recorded-comparison
 [copilot-hooks]: https://docs.github.com/en/copilot/reference/hooks-reference
 [vscode-hooks]: https://code.visualstudio.com/docs/agent-customization/hooks
