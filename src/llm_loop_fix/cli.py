@@ -21,6 +21,7 @@ from .records import (
     _unique_object,
     load_generation_records_jsonl,
 )
+from .prepare import prepare_gsm8k_pilot, prepare_gsm8k_train_splits
 from .runner import (
     QWEN35_EXPECTED_EOS_TOKEN_IDS,
     QWEN35_EXPECTED_MTP_TENSOR_COUNT,
@@ -172,6 +173,32 @@ def main() -> None:
     gen.add_argument("--telemetry-out", help="Optional atomic JSON telemetry sidecar path")
     gen.add_argument("--chunk-size", type=int, default=8)
 
+    prep = subparsers.add_parser(
+        "prepare-gsm8k",
+        help="Freeze deterministic MIT GSM8K pilot or disjoint train-split manifests and prompt contexts",
+    )
+    prep.add_argument("--mode", choices=("pilot", "train-splits"), required=True)
+    prep.add_argument("--input-jsonl", required=True, help="Local MIT openai/gsm8k JSONL file (main/test or main/train)")
+    prep.add_argument("--output-dir", required=True, help="Directory to write pinned run.json, prompts.json, and receipt")
+    prep.add_argument("--tokenizer", required=True, help="Local pinned tokenizer directory")
+    prep.add_argument("--seed", type=int, default=0)
+    prep.add_argument("--samples-per-item", type=int, default=2)
+    prep.add_argument("--item-count", type=int, help="Pilot item count (omit for all rows in main/test)")
+    prep.add_argument("--diagnostic-count", type=int, default=64)
+    prep.add_argument("--development-count", type=int, default=128)
+    prep.add_argument("--confirmation-count", type=int, default=128)
+    prep.add_argument("--backend-version", default="0.20.1+7124b12a.nv26.5.50625635")
+    prep.add_argument("--dependency-lock-sha256", default="0" * 64)
+    prep.add_argument("--git-commit", default="0" * 40)
+    prep.add_argument("--expected-chat-template-sha256", default=SOURCE_CHAT_TEMPLATE_SHA256)
+    prep.add_argument("--allow-unpinned-chat-template", action="store_true")
+    prep.add_argument(
+        "--expected-eos-token-ids",
+        default=",".join(str(token) for token in QWEN35_EXPECTED_EOS_TOKEN_IDS),
+    )
+    prep.add_argument("--quarantined-prompt-sha256", action="append", default=[])
+    prep.add_argument("--quarantined-normalized-prompt-sha256", action="append", default=[])
+
     for cmd in ("diagnose", "run"):
         sub = subparsers.add_parser(cmd)
         sub.add_argument("--model", required=True, help="Hugging Face model ID or path")
@@ -239,6 +266,43 @@ def main() -> None:
                 model_path=args.model,
             )
             print(json.dumps(summary.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "prepare-gsm8k":
+        try:
+            eos_ids = _parse_eos_ids(args.expected_eos_token_ids)
+            common_kwargs = dict(
+                tokenizer_path=args.tokenizer,
+                seed=args.seed,
+                samples_per_item=args.samples_per_item,
+                backend_version=args.backend_version,
+                dependency_lock_sha256=args.dependency_lock_sha256,
+                git_commit=args.git_commit,
+                chat_template_sha256=args.expected_chat_template_sha256,
+                allow_unpinned_chat_template=args.allow_unpinned_chat_template,
+                eos_token_ids=eos_ids,
+                quarantined_prompt_sha256=tuple(args.quarantined_prompt_sha256),
+                quarantined_normalized_prompt_sha256=tuple(args.quarantined_normalized_prompt_sha256),
+            )
+            if args.mode == "pilot":
+                receipt = prepare_gsm8k_pilot(
+                    args.input_jsonl,
+                    args.output_dir,
+                    item_count=args.item_count,
+                    **common_kwargs,
+                )
+            else:
+                receipt = prepare_gsm8k_train_splits(
+                    args.input_jsonl,
+                    args.output_dir,
+                    diagnostic_count=args.diagnostic_count,
+                    development_count=args.development_count,
+                    confirmation_count=args.confirmation_count,
+                    **common_kwargs,
+                )
+            print(json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
         except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
             parser.error(str(error))
         return

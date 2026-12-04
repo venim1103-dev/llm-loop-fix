@@ -205,6 +205,29 @@ def validate_edit_manifest(manifest: Dict[str, Any]) -> None:
     if not isinstance(edited_matrices, list):
         raise ValueError("Manifest edited_matrices must be a list")
 
+    intervention = manifest["intervention"]
+    mode = intervention.get("mode")
+    alpha = intervention.get("alpha")
+    top_k_matrices = intervention.get("top_k_matrices")
+    top_k_columns = intervention.get("top_k_columns")
+    sparse_fraction = intervention.get("sparse_column_fraction")
+    if (
+        type(mode) is not str
+        or mode not in ("top_k_columns", "sparse_columns", "rank1")
+        or isinstance(alpha, bool)
+        or not isinstance(alpha, (int, float))
+        or not math.isfinite(alpha)
+        or type(top_k_matrices) is not int
+        or top_k_matrices < 1
+        or type(top_k_columns) is not int
+        or top_k_columns < 1
+        or isinstance(sparse_fraction, bool)
+        or not isinstance(sparse_fraction, (int, float))
+        or not math.isfinite(sparse_fraction)
+        or not 0.0 < sparse_fraction <= 1.0
+    ):
+        raise ValueError("Manifest intervention parameters are invalid or out of bounds")
+
     summary = manifest["summary"]
     touched = summary.get("touched_params")
     changed = summary.get("bitwise_changed_params")
@@ -224,9 +247,16 @@ def validate_edit_manifest(manifest: Dict[str, Any]) -> None:
     if not isinstance(mod_modules, list) or len(mod_modules) != len(edited_matrices):
         raise ValueError("Manifest modified_modules must match edited_matrices length")
 
+    sum_touched = 0
+    sum_changed = 0
+    matrix_modules: list[str] = []
     for entry in edited_matrices:
         if not isinstance(entry, dict):
             raise ValueError("Manifest edited_matrices entries must be JSON objects")
+        module_name = entry.get("module_name")
+        if type(module_name) is not str or not module_name.strip():
+            raise ValueError("Manifest matrix entry requires a nonempty module_name")
+        matrix_modules.append(module_name)
         sel_cols = entry.get("selected_columns")
         num_cols = entry.get("num_selected_columns")
         m_touched = entry.get("touched_entries")
@@ -237,10 +267,13 @@ def validate_edit_manifest(manifest: Dict[str, Any]) -> None:
             or num_cols != len(sel_cols)
             or type(m_touched) is not int
             or type(m_changed) is not int
+            or m_touched < 0
             or m_changed < 0
             or m_changed > m_touched
         ):
             raise ValueError("Manifest matrix entry counts or selected_columns are inconsistent")
+        sum_touched += m_touched
+        sum_changed += m_changed
         for digest_key in ("pre_edit_sha256", "post_edit_sha256"):
             digest_val = entry.get(digest_key)
             if (
@@ -249,6 +282,13 @@ def validate_edit_manifest(manifest: Dict[str, Any]) -> None:
                 or any(ch not in "0123456789abcdef" for ch in digest_val)
             ):
                 raise ValueError(f"Manifest matrix entry has invalid {digest_key}")
+        if (m_changed > 0) != (entry["pre_edit_sha256"] != entry["post_edit_sha256"]):
+            raise ValueError("Manifest matrix entry digest change is inconsistent with bitwise_changed_entries")
+
+    if len(set(matrix_modules)) != len(matrix_modules) or mod_modules != matrix_modules:
+        raise ValueError("Manifest modified_modules must match unique edited_matrices module names")
+    if sum_touched != touched or sum_changed != changed:
+        raise ValueError("Manifest summary parameter counts do not match aggregate edited_matrices totals")
 
     recorded_hash = manifest["manifest_sha256"]
     if (

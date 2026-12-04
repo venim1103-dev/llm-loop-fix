@@ -12,7 +12,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .detector import LoopAnalysis, NoEditDiagnosis, RepetitionSpec, detect_loop_onset, diagnose_generation_batch, observe_generation_health
+from .detector import LoopAnalysis, NoEditDiagnosis, RepetitionSpec, TokenTailSpec, detect_loop_onset, diagnose_generation_batch, observe_generation_health
 from .evaluation import InstructionRegistry, _validate_grading_batch, evaluate_generation_batch
 from .localize import LocalizationReport, localize_loop_culprits
 from .patch import ModelBaseline, PatchConfig, PatchProposal, PatchResult, RestorationError, _tensor_sha256, _validate_patch_config, apply_patch_proposal, apply_surgical_patch, capture_model_baseline, freeze_patch_proposal, restore_weights
@@ -790,21 +790,21 @@ class RecordedDiscoveryTrial:
     pairs: tuple[tuple[GenerationRecord, GenerationRecord], ...] = ()
 
 
-def run_recorded_discovery_trial(
+def _run_recorded_discovery_candidates(
     model: nn.Module, run: EvaluationRunIdentity,
     record_callback: Callable[[nn.Module, str], Sequence[GenerationRecord]], *,
     expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]],
     repetition_spec: RepetitionSpec, probe_budget: ProbeCaptureBudget,
     position_convention: Literal["observed_token", "predictive_next_token"],
-    patch_config: PatchConfig, registry: InstructionRegistry | None = None,
-) -> RecordedDiscoveryTrial:
-    """Localize and test one signed-writer proposal, without selecting or exporting it.
-
-    The caller supplies raw captures from an already admitted runtime. Neither
-    runtime/checkpoint admission nor matched-behavior or repair acceptance is
-    established here. Only fresh token observations influence the proposal;
-    task grading happens after both baseline and candidate transactions close.
-    """
+    patch_config: PatchConfig, alphas: tuple[float, ...],
+    registry: InstructionRegistry | None = None,
+    tail_spec: TokenTailSpec | None = None,
+    limits: BatchLimits | None = None,
+    min_positive_columns: int | None = None,
+    include_post_recovery_clean: bool = False,
+    balance_by: Literal["item", "sample"] = "item",
+    allow_gsm8k_projection_bridge: bool = False,
+) -> tuple[RecordedDiscoveryTrial, ...]:
     if (type(run) is not EvaluationRunIdentity or run.profile.track != "validated_repair"
             or any(item.role not in ("diagnostic", "development") for item in run.dataset.items)):
         raise ValueError("Recorded discovery trial requires repair diagnostic/development roles")
@@ -813,62 +813,176 @@ def run_recorded_discovery_trial(
     if (type(repetition_spec) is not RepetitionSpec or type(probe_budget) is not ProbeCaptureBudget
             or position_convention not in ("observed_token", "predictive_next_token")):
         raise ValueError("Recorded discovery trial requires bounded repetition and probe declarations")
+    if tail_spec is not None and type(tail_spec) is not TokenTailSpec:
+        raise ValueError("Recorded discovery trial requires a frozen TokenTailSpec or None")
+    if limits is not None and type(limits) is not BatchLimits:
+        raise ValueError("Recorded discovery trial requires a BatchLimits instance or None")
+    if type(allow_gsm8k_projection_bridge) is not bool:
+        raise ValueError("allow_gsm8k_projection_bridge must be a boolean")
     if type(patch_config) is not PatchConfig:
         raise ValueError("Recorded discovery trial requires a patch configuration")
-    config = replace(patch_config)
-    _validate_patch_config(config)
-    if (config.baseline is None or config.budget is None or config.alpha == 0
-            or not 0 < config.top_k_matrices <= config.budget.max_matrices
-            or config.mode != "top_k_columns"):
+    if not alphas or len(alphas) > 16:
+        raise ValueError("Recorded discovery requires between 1 and 16 candidate alphas")
+    if any(isinstance(a, bool) or not isinstance(a, (int, float)) or not math.isfinite(a) or a <= 0.0 for a in alphas):
+        raise ValueError("Recorded discovery candidate alphas must be finite positive floats")
+    if len(set(float(a) for a in alphas)) != len(alphas):
+        raise ValueError("Recorded discovery candidate alphas must be unique")
+
+    base_config = replace(patch_config, alpha=float(alphas[0]))
+    for alpha in alphas:
+        _validate_patch_config(replace(patch_config, alpha=float(alpha)))
+    if (base_config.baseline is None or base_config.budget is None
+            or not 0 < base_config.top_k_matrices <= base_config.budget.max_matrices
+            or base_config.mode != "top_k_columns"):
         raise ValueError("Recorded discovery trial requires a nonzero, baseline-bound top-k writer configuration")
-    contexts = run.snapshot_prompt_contexts(expected_prompt_contexts)
-    if contexts is None or len(run.expected_keys) > min(16, probe_budget.max_sequences):
+    resolved_min_pos = base_config.top_k_columns if min_positive_columns is None else min_positive_columns
+    if type(resolved_min_pos) is not int or not 1 <= resolved_min_pos <= base_config.top_k_columns:
+        raise ValueError("min_positive_columns must be an integer between 1 and top_k_columns")
+
+    contexts = run.snapshot_prompt_contexts(expected_prompt_contexts, limits=limits)
+    max_samples = 16 if limits is None else limits.max_samples
+    if contexts is None or len(run.expected_keys) > min(max_samples, probe_budget.max_sequences):
         raise ValueError("Recorded discovery trial requires independent contexts and a bounded cohort")
 
-    zero = ProposalEvaluationIdentity(run, PatchProposal(config.baseline, config.budget, 0.0, ()))
+    zero = ProposalEvaluationIdentity(run, PatchProposal(base_config.baseline, base_config.budget, 0.0, ()))
 
     def capture(candidate_id: str) -> tuple[GenerationRecord, ...]:
-        records = run.validate_generations(record_callback(model, candidate_id), candidate_id=candidate_id,
-                                           expected_prompt_contexts=contexts)
+        records = run.validate_generations(
+            record_callback(model, candidate_id), candidate_id=candidate_id,
+            expected_prompt_contexts=contexts, limits=limits,
+        )
         if any(record.health is not None or record.quality is not None for record in records):
             raise ValueError("Recorded discovery trial requires raw captures without health or grades")
         return tuple(replace(record, health=observe_generation_health(
-            record, thinking_required=run.profile.thinking, profile=run.profile, repetition_spec=repetition_spec,
+            record, thinking_required=run.profile.thinking, profile=run.profile,
+            repetition_spec=repetition_spec, tail_spec=tail_spec,
         )) for record in records)
 
     with patch_trial(model, zero.proposal):
         baseline = capture(zero.baseline_candidate_id)
-        diagnosis = diagnose_generation_batch(run, baseline, candidate_id=zero.baseline_candidate_id,
-                                              expected_prompt_contexts=contexts)
-        _validate_grading_batch(run, baseline, candidate_id=zero.baseline_candidate_id, registry=registry)
+        diagnosis = diagnose_generation_batch(
+            run, baseline, candidate_id=zero.baseline_candidate_id,
+            expected_prompt_contexts=contexts, limits=limits,
+        )
+        _validate_grading_batch(
+            run, baseline, candidate_id=zero.baseline_candidate_id, registry=registry,
+            limits=limits, allow_gsm8k_projection_bridge=allow_gsm8k_projection_bridge,
+        )
         observations = tuple(record.health.repetition for record in baseline if record.health is not None)
         if (len(observations) != len(baseline) or any(obs is None or obs.status != "complete" for obs in observations)
                 or any(not record.generated_token_ids for record in baseline)):
-            return RecordedDiscoveryTrial("abstained", diagnosis, "baseline_repetition_unavailable")
+            return (RecordedDiscoveryTrial("abstained", diagnosis, "baseline_repetition_unavailable"),)
         if "literal_repetition_observed" not in diagnosis.reasons:
-            return RecordedDiscoveryTrial("abstained", diagnosis, "no_literal_repetition")
+            return (RecordedDiscoveryTrial("abstained", diagnosis, "no_literal_repetition"),)
         if all(obs.spans for obs in observations if obs is not None):
-            return RecordedDiscoveryTrial("abstained", diagnosis, "no_nonrepetitive_trajectory")
+            return (RecordedDiscoveryTrial("abstained", diagnosis, "no_nonrepetitive_trajectory"),)
         activations = collect_recorded_contrastive_activations(
             model, baseline, convention=position_convention, capture_budget=probe_budget,
+            include_post_recovery_clean=include_post_recovery_clean, balance_by=balance_by,
         )
         localization = localize_loop_culprits(
-            model, activations, top_columns_per_matrix=config.top_k_columns,
-            min_positive_columns=config.top_k_columns,
+            model, activations, top_columns_per_matrix=base_config.top_k_columns,
+            min_positive_columns=resolved_min_pos,
         )
         if localization.abstained:
-            return RecordedDiscoveryTrial("abstained", diagnosis, localization.abstention_reason)
-        proposal = freeze_patch_proposal(localization, config)
+            return (RecordedDiscoveryTrial("abstained", diagnosis, localization.abstention_reason),)
+        proposals = tuple(
+            freeze_patch_proposal(localization, replace(base_config, alpha=float(alpha)))
+            for alpha in alphas
+        )
 
-    identity = ProposalEvaluationIdentity(run, proposal)
-    with patch_trial(model, proposal) as patch_result:
-        if patch_result.is_noop:
-            return RecordedDiscoveryTrial("abstained", diagnosis, "no_stored_effect", proposal, patch_result)
-        candidate = capture(identity.proposal_candidate_id)
-    baseline = evaluate_generation_batch(run, baseline, candidate_id=identity.baseline_candidate_id, registry=registry)
-    candidate = evaluate_generation_batch(run, candidate, candidate_id=identity.proposal_candidate_id, registry=registry)
-    pairs = identity.pair_records(baseline, candidate, expected_prompt_contexts=contexts)
-    return RecordedDiscoveryTrial("trial_observed", diagnosis, proposal=proposal, patch_result=patch_result, pairs=pairs)
+    graded_baseline: tuple[GenerationRecord, ...] | None = None
+    trials: list[RecordedDiscoveryTrial] = []
+    for proposal in proposals:
+        identity = ProposalEvaluationIdentity(run, proposal)
+        with patch_trial(model, proposal) as patch_result:
+            if patch_result.is_noop:
+                trials.append(RecordedDiscoveryTrial("abstained", diagnosis, "no_stored_effect", proposal, patch_result))
+                continue
+            candidate = capture(identity.proposal_candidate_id)
+        if graded_baseline is None:
+            graded_baseline = evaluate_generation_batch(
+                run, baseline, candidate_id=identity.baseline_candidate_id, registry=registry,
+                limits=limits, allow_gsm8k_projection_bridge=allow_gsm8k_projection_bridge,
+            )
+        graded_candidate = evaluate_generation_batch(
+            run, candidate, candidate_id=identity.proposal_candidate_id, registry=registry,
+            limits=limits, allow_gsm8k_projection_bridge=allow_gsm8k_projection_bridge,
+        )
+        pairs = identity.pair_records(graded_baseline, graded_candidate, expected_prompt_contexts=contexts)
+        trials.append(RecordedDiscoveryTrial("trial_observed", diagnosis, proposal=proposal, patch_result=patch_result, pairs=pairs))
+    return tuple(trials)
+
+
+def run_recorded_discovery_trial(
+    model: nn.Module, run: EvaluationRunIdentity,
+    record_callback: Callable[[nn.Module, str], Sequence[GenerationRecord]], *,
+    expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]],
+    repetition_spec: RepetitionSpec, probe_budget: ProbeCaptureBudget,
+    position_convention: Literal["observed_token", "predictive_next_token"],
+    patch_config: PatchConfig, registry: InstructionRegistry | None = None,
+    tail_spec: TokenTailSpec | None = None,
+    limits: BatchLimits | None = None,
+    min_positive_columns: int | None = None,
+    include_post_recovery_clean: bool = False,
+    balance_by: Literal["item", "sample"] = "item",
+    allow_gsm8k_projection_bridge: bool = False,
+) -> RecordedDiscoveryTrial:
+    """Localize and test one signed-writer proposal, without selecting or exporting it.
+
+    The caller supplies raw captures from an already admitted runtime. Neither
+    runtime/checkpoint admission nor matched-behavior or repair acceptance is
+    established here. Only fresh token observations influence the proposal;
+    task grading happens after both baseline and candidate transactions close.
+    """
+    if type(patch_config) is not PatchConfig:
+        raise ValueError("Recorded discovery trial requires a patch configuration")
+    if isinstance(patch_config.alpha, bool) or not isinstance(patch_config.alpha, (int, float)) or not math.isfinite(patch_config.alpha) or patch_config.alpha == 0:
+        raise ValueError("Recorded discovery trial requires a nonzero, baseline-bound top-k writer configuration")
+    return _run_recorded_discovery_candidates(
+        model, run, record_callback,
+        expected_prompt_contexts=expected_prompt_contexts,
+        repetition_spec=repetition_spec, probe_budget=probe_budget,
+        position_convention=position_convention,
+        patch_config=patch_config, alphas=(float(patch_config.alpha),),
+        registry=registry, tail_spec=tail_spec, limits=limits,
+        min_positive_columns=min_positive_columns,
+        include_post_recovery_clean=include_post_recovery_clean,
+        balance_by=balance_by,
+        allow_gsm8k_projection_bridge=allow_gsm8k_projection_bridge,
+    )[0]
+
+
+def run_recorded_alpha_sweep(
+    model: nn.Module, run: EvaluationRunIdentity,
+    record_callback: Callable[[nn.Module, str], Sequence[GenerationRecord]], *,
+    expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]],
+    repetition_spec: RepetitionSpec, probe_budget: ProbeCaptureBudget,
+    position_convention: Literal["observed_token", "predictive_next_token"],
+    patch_config: PatchConfig, alphas: Sequence[float],
+    registry: InstructionRegistry | None = None,
+    tail_spec: TokenTailSpec | None = None,
+    limits: BatchLimits | None = None,
+    min_positive_columns: int | None = None,
+    include_post_recovery_clean: bool = False,
+    balance_by: Literal["item", "sample"] = "item",
+    allow_gsm8k_projection_bridge: bool = False,
+) -> tuple[RecordedDiscoveryTrial, ...]:
+    """Evaluate a bounded sequence of candidate alphas from one frozen zero baseline without selecting or exporting."""
+    if type(alphas) not in (tuple, list):
+        raise ValueError("Recorded alpha sweep requires a tuple or list of candidate alphas")
+    return _run_recorded_discovery_candidates(
+        model, run, record_callback,
+        expected_prompt_contexts=expected_prompt_contexts,
+        repetition_spec=repetition_spec, probe_budget=probe_budget,
+        position_convention=position_convention,
+        patch_config=patch_config, alphas=tuple(alphas),
+        registry=registry, tail_spec=tail_spec, limits=limits,
+        min_positive_columns=min_positive_columns,
+        include_post_recovery_clean=include_post_recovery_clean,
+        balance_by=balance_by,
+        allow_gsm8k_projection_bridge=allow_gsm8k_projection_bridge,
+    )
 
 
 @torch.no_grad()

@@ -243,25 +243,30 @@ force-push. A blocked push does not invalidate local work or authorize expansion
 ## Current State (2026-12-04)
 
 - Following the [2026-12-04 deep project review][deep-review] (findings
-  R01–R08), the offline WP02a unblock increment is implemented: `BatchLimits`
-  and streaming JSONL ingestion (`--envelope profile`), opt-in GSM8K projection
-  grading bridge (`--allow-gsm8k-projection-bridge`), NGC runtime admission and
-  resumable chunked generation (`runner.py`, `admit-runtime`,
-  `generate-records`), legacy `diagnose` `DeprecationWarning`, unit tests in
-  `tests/test_runner_and_scale.py`, and upgraded [CI][ci] (Ruff NGC/hook lint,
-  ShellCheck `gpu-ngc/check.sh`, and wheel/sdist `packaging` job). Pure-Python
-  checks passed locally; full `pytest`/`ruff`/`shellcheck`/`packaging` await
-  GitHub Actions execution on push. The [advisory pilot][harness-pilot] remains
-  fixture-tested only; instruction-level controls still apply.
+  R01–R08), two offline engineering increments are implemented: (1) P0-1/P0-2
+  code & CI (`BatchLimits`, streaming JSONL, `--envelope profile`, opt-in
+  `--allow-gsm8k-projection-bridge`, `runner.py` `admit-runtime` /
+  `generate-records`, legacy `diagnose` `DeprecationWarning`, and upgraded
+  [CI][ci] with NGC/hook Ruff, `gpu-ngc/check.sh` ShellCheck, and wheel/sdist
+  `packaging`); (2) P0-3 prep, P1-2 unification & P2 manifest hardening
+  (`prepare.py` `prepare-gsm8k` pilot + disjoint train-splits CLI, fail-closed
+  layer discovery, post-recovery clean spans & per-`item_id` balancing,
+  `TokenTailSpec` / flexible `min_positive_columns` / `run_recorded_alpha_sweep`,
+  hardened `validate_edit_manifest`, and `tests/test_prepare.py` +
+  `tests/test_p12_and_manifest.py`). Pure-Python checks passed locally; full
+  `pytest`/`ruff`/`shellcheck`/`packaging` await GitHub Actions execution on
+  push. The [advisory pilot][harness-pilot] remains fixture-tested only;
+  instruction-level controls still apply.
 - WP00 and WP01 declared gates pass, including exact published-artifact replay.
   Substantial offline/recorded/toy infrastructure exists across WP03–WP09, but
   matched real-model behavioral reproduction, automatic discovery/causal utility,
   independent confirmation, and accepted-repair export do not pass. Validated
   export (`export_validated_checkpoint`) and CLI `run` remain disabled.
-- **Critical path (decoupled WP02a):** push for green CI, then run
-  `llm-loop-fix admit-runtime` inside the smoke-tested digest-pinned NVIDIA NGC
-  vLLM `26.05-py3` container on RTX A3000 against local `Qwen/Qwen3.5-0.8B` +
-  WP01 replay, followed by a prospectively budgeted bounded MIT GSM8K pilot
+- **Critical path (decoupled WP02a):** push for green CI, freeze a bounded
+  pilot via `llm-loop-fix prepare-gsm8k --mode pilot`, run `llm-loop-fix
+  admit-runtime` inside the smoke-tested digest-pinned NVIDIA NGC vLLM
+  `26.05-py3` container on RTX A3000 against local `Qwen/Qwen3.5-0.8B` + WP01
+  replay, then execute the prospectively budgeted MIT GSM8K pilot
   (`generate-records` in NGC -> `compare-records --envelope profile
   --allow-gsm8k-projection-bridge` in the locked CPU env).
 - **Decoupled external blockers:** MATH-500 (**WP02b**, missing explicit card

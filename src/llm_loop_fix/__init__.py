@@ -4,7 +4,7 @@ from importlib import import_module as _import_module
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from . import detector as detector, localize as localize, manifest as manifest, patch as patch, probe as probe, records as records, runner as runner, verify as verify
+    from . import detector as detector, localize as localize, manifest as manifest, patch as patch, prepare as prepare, probe as probe, records as records, runner as runner, verify as verify
     from .detector import LoopAnalysis, detect_loop_onset
     from .localize import CulpritMatrix, LocalizationReport, localize_loop_culprits
     from .manifest import (
@@ -31,13 +31,21 @@ if TYPE_CHECKING:
     )
     from .probe import TrajectoryActivations, collect_contrastive_activations
     from .records import BatchLimits, iter_generation_records_jsonl, load_generation_records_jsonl
+    from .prepare import (
+        PreparedPilotReceipt,
+        PreparedRunArtifact,
+        PreparedTrainSplitsReceipt,
+        load_gsm8k_jsonl,
+        prepare_gsm8k_pilot,
+        prepare_gsm8k_train_splits,
+    )
     from .runner import (
         ResumableGenerationSummary,
         RuntimeAdmissionReceipt,
         admit_ngc_runtime,
         run_resumable_generation,
     )
-    from .verify import SweepCandidate, SweepResult, patch_trial, run_alpha_sweep
+    from .verify import SweepCandidate, SweepResult, patch_trial, run_alpha_sweep, run_recorded_alpha_sweep
 
 __all__ = [
     "LoopAnalysis",
@@ -76,6 +84,13 @@ __all__ = [
     "ResumableGenerationSummary",
     "admit_ngc_runtime",
     "run_resumable_generation",
+    "PreparedRunArtifact",
+    "PreparedPilotReceipt",
+    "PreparedTrainSplitsReceipt",
+    "load_gsm8k_jsonl",
+    "prepare_gsm8k_pilot",
+    "prepare_gsm8k_train_splits",
+    "run_recorded_alpha_sweep",
 ]
 
 _EXPORT_MODULES = {
@@ -115,6 +130,13 @@ _EXPORT_MODULES = {
     "ResumableGenerationSummary": "runner",
     "admit_ngc_runtime": "runner",
     "run_resumable_generation": "runner",
+    "PreparedRunArtifact": "prepare",
+    "PreparedPilotReceipt": "prepare",
+    "PreparedTrainSplitsReceipt": "prepare",
+    "load_gsm8k_jsonl": "prepare",
+    "prepare_gsm8k_pilot": "prepare",
+    "prepare_gsm8k_train_splits": "prepare",
+    "run_recorded_alpha_sweep": "verify",
 }
 _SUBMODULES = frozenset(_EXPORT_MODULES.values())
 

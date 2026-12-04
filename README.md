@@ -102,6 +102,12 @@ NGC vLLM container), [src/llm_loop_fix/runner.py](src/llm_loop_fix/runner.py)
 provides two fail-closed CLI commands:
 
 ```bash
+# 0. Freeze deterministic MIT GSM8K pilot (or disjoint train splits) manifests & prompts:
+llm-loop-fix prepare-gsm8k \
+	--mode pilot --input-jsonl /path/to/gsm8k_test.jsonl \
+	--output-dir .runs/wp02a/pilot --tokenizer /path/to/qwen35-base \
+	--item-count 32 --seed 0
+
 # 1. Verify 15 MTP tensors, BF16 target dtypes, tokenizer framing, and live EOS IDs:
 llm-loop-fix admit-runtime \
 	--checkpoint /path/to/qwen35-base \
@@ -118,12 +124,17 @@ llm-loop-fix generate-records \
 	--telemetry-out .runs/wp02a/base.telemetry.json
 ```
 
-`admit-runtime` exits non-zero if checkpoint keysets, MTP counts, BF16 target
-dtypes, chat-template SHA-256, `<think>\n` opening, or live EOS stopping drift.
-`generate-records` validates existing checkpoint JSONL lines before resuming,
-refuses partial items or identity/prompt drift, and flushes/fsyncs completed
-chunks so interrupted runs resume cleanly before offline CPU grading via
-`compare-records`. Live RTX A3000 admission and pilot execution remain pending.
+`prepare-gsm8k` supports both `--mode pilot` (applying `SourceGsm8kProjection`,
+quarantine checks, and deterministic `SHA-256(seed || item_id)` selection) and
+`--mode train-splits` (partitioning local MIT `main/train` rows into strictly
+disjoint `diagnostic`, `development`, and `confirmation` manifests invariant to
+input row order). `admit-runtime` exits non-zero if checkpoint keysets, MTP
+counts, BF16 target dtypes, chat-template SHA-256, `<think>\n` opening, or live
+EOS stopping drift. `generate-records` validates existing checkpoint JSONL lines
+before resuming, refuses partial items or identity/prompt drift, and
+flushes/fsyncs completed chunks so interrupted runs resume cleanly before
+offline CPU grading via `compare-records`. Live RTX A3000 admission and pilot
+execution remain pending.
 
 ## Implementation Owners
 
@@ -132,6 +143,7 @@ The separate [replay utility](src/llm_loop_fix/replay.py) reconstructs the pinne
 | Skeleton | Intended ownership, subject to implementation gates |
 | --- | --- |
 | [records.py](src/llm_loop_fix/records.py) | Frozen run manifests, `BatchLimits`, and streaming JSONL record contracts |
+| [prepare.py](src/llm_loop_fix/prepare.py) | Deterministic MIT GSM8K pilot and disjoint train-split manifest/prompt builder |
 | [runner.py](src/llm_loop_fix/runner.py) | NGC runtime admission checks and resumable vLLM generation runner |
 | [detector.py](src/llm_loop_fix/detector.py) | Independent generation-health observations and calibrated spans |
 | [probe.py](src/llm_loop_fix/probe.py) | Explicit model adapters and bounded matched-context statistics |

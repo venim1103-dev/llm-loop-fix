@@ -92,11 +92,13 @@ jobs:
               names = set(zf.namelist())
               assert "llm_loop_fix/__init__.py" in names
               assert "llm_loop_fix/runner.py" in names
+              assert "llm_loop_fix/prepare.py" in names
               assert "llm_loop_fix/cli.py" in names
           with tarfile.open(sdists[0], "r:gz") as tf:
               members = tf.getnames()
               assert any(m.endswith("pyproject.toml") for m in members)
               assert any(m.endswith("src/llm_loop_fix/runner.py") for m in members)
+              assert any(m.endswith("src/llm_loop_fix/prepare.py") for m in members)
           print("Verified artifacts:", wheels[0].name, sdists[0].name)
           '
       - name: Verify Isolated Wheel Install and CLI
@@ -113,9 +115,10 @@ jobs:
             /tmp/wheel-smoke/bin/llm-loop-fix --help
             /tmp/wheel-smoke/bin/llm-loop-fix generate-records --help
             /tmp/wheel-smoke/bin/llm-loop-fix admit-runtime --help
+            /tmp/wheel-smoke/bin/llm-loop-fix prepare-gsm8k --help
             /tmp/wheel-smoke/bin/python -c '
           import llm_loop_fix
-          from llm_loop_fix import BatchLimits, admit_ngc_runtime, run_resumable_generation
+          from llm_loop_fix import BatchLimits, admit_ngc_runtime, prepare_gsm8k_pilot, run_resumable_generation
           assert llm_loop_fix.__file__.startswith("/tmp/wheel-smoke/")
           assert BatchLimits.strict_default().max_samples == 16
           print("Wheel smoke passed:", llm_loop_fix.__file__)
