@@ -293,6 +293,104 @@ def test_sync_run_checkpoints_hydrate_mirror_heavy_exclusion_and_symlink_refusal
     assert (tiny_dst / "state.json").read_text(encoding="utf-8") == '{"v":2}\n'
 
 
+def test_sync_run_checkpoints_hydrate_validates_jsonl_extension_and_cli_override(
+    tmp_path: Path, monkeypatch, capsys
+):
+    from llm_loop_fix.records import GenerationRecord, SampleKey, record_to_json
+
+    def _make_record(
+        *,
+        experiment_id: str,
+        candidate_id: str,
+        profile_id: str,
+        item_id: str,
+        sample_index: int = 0,
+    ) -> str:
+        rec = GenerationRecord(
+            experiment_id=experiment_id,
+            candidate_id=candidate_id,
+            profile_id=profile_id,
+            key=SampleKey(item_id, sample_index, 0),
+            prompt_tokens=3,
+            generated_token_ids=(10, 11, 2),
+            generated_text="4",
+            finish_reason="stop",
+            prompt_token_ids=(1, 2, 3),
+        )
+        return record_to_json(rec)
+
+    mirror_dir = tmp_path / "mirror"
+    local_dir = tmp_path / "local"
+    (mirror_dir / "dev").mkdir(parents=True)
+    (local_dir / "dev").mkdir(parents=True)
+
+    run_a = "a" * 64
+    run_b = "b" * 64
+    prof_a = "p" * 64
+    r1 = _make_record(experiment_id=run_a, candidate_id="base", profile_id=prof_a, item_id="item-0")
+    r2 = _make_record(experiment_id=run_a, candidate_id="base", profile_id=prof_a, item_id="item-1")
+    mirror_jsonl = mirror_dir / "dev" / "base.jsonl"
+    local_jsonl = local_dir / "dev" / "base.jsonl"
+    mirror_jsonl.write_text(r1 + "\n", encoding="utf-8")
+
+    # 1. Valid strict prefix-extension with identical run/candidate/profile & unique SampleKey is preserved
+    local_jsonl.write_text(r1 + "\n" + r2 + "\n", encoding="utf-8")
+    rec_keep = sync_run_checkpoints(local_dir, mirror_dir, direction="hydrate")
+    assert "dev/base.jsonl" in rec_keep.unchanged_files
+    assert local_jsonl.read_text(encoding="utf-8") == r1 + "\n" + r2 + "\n"
+
+    # 2. Larger local .jsonl with a malformed/truncated tail is overwritten by the valid mirror copy
+    local_jsonl.write_text(r1 + '\n{"record_type":"generation","broken', encoding="utf-8")
+    rec_tail = sync_run_checkpoints(local_dir, mirror_dir, direction="hydrate")
+    assert any(c["relative_path"] == "dev/base.jsonl" for c in rec_tail.copied_files)
+    assert local_jsonl.read_text(encoding="utf-8") == r1 + "\n"
+
+    # 3. Larger local .jsonl from a DIFFERENT run is overwritten by the valid mirror copy
+    other_r1 = _make_record(experiment_id=run_b, candidate_id="base", profile_id=prof_a, item_id="item-0")
+    other_r2 = _make_record(experiment_id=run_b, candidate_id="base", profile_id=prof_a, item_id="item-1")
+    local_jsonl.write_text(other_r1 + "\n" + other_r2 + "\n", encoding="utf-8")
+    rec_other_run = sync_run_checkpoints(local_dir, mirror_dir, direction="hydrate")
+    assert any(c["relative_path"] == "dev/base.jsonl" for c in rec_other_run.copied_files)
+    assert local_jsonl.read_text(encoding="utf-8") == r1 + "\n"
+
+    # 4. Same prefix + appended record from a DIFFERENT candidate is overwritten by the valid mirror copy
+    wrong_cand = _make_record(
+        experiment_id=run_a, candidate_id="targeted_a1", profile_id=prof_a, item_id="item-1"
+    )
+    local_jsonl.write_text(r1 + "\n" + wrong_cand + "\n", encoding="utf-8")
+    rec_wrong_cand = sync_run_checkpoints(local_dir, mirror_dir, direction="hydrate")
+    assert any(c["relative_path"] == "dev/base.jsonl" for c in rec_wrong_cand.copied_files)
+    assert local_jsonl.read_text(encoding="utf-8") == r1 + "\n"
+
+    # 5. Same prefix + duplicate SampleKey is overwritten by the valid mirror copy
+    local_jsonl.write_text(r1 + "\n" + r1 + "\n", encoding="utf-8")
+    rec_dup = sync_run_checkpoints(local_dir, mirror_dir, direction="hydrate")
+    assert any(c["relative_path"] == "dev/base.jsonl" for c in rec_dup.copied_files)
+    assert local_jsonl.read_text(encoding="utf-8") == r1 + "\n"
+
+    # 6. Reachable CLI --allow-jsonl-shrink override forces overwrite even of a valid extension
+    local_jsonl.write_text(r1 + "\n" + r2 + "\n", encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "llm-loop-fix",
+            "sync-checkpoints",
+            "--local-dir",
+            str(local_dir),
+            "--mirror-dir",
+            str(mirror_dir),
+            "--direction",
+            "hydrate",
+            "--allow-jsonl-shrink",
+        ],
+    )
+    cli.main()
+    cli_out = json.loads(capsys.readouterr().out)
+    assert any(c["relative_path"] == "dev/base.jsonl" for c in cli_out["copied_files"])
+    assert local_jsonl.read_text(encoding="utf-8") == r1 + "\n"
+
+
 def test_load_local_transformers_model_v5_dtype_and_vlm_fallback(tmp_path: Path, monkeypatch):
     import transformers
     from llm_loop_fix.runner import load_local_transformers_model

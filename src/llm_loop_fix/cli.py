@@ -604,6 +604,11 @@ def main() -> None:
     sync_cp.add_argument("--mirror-dir", required=True, help="Persistent mirror directory (e.g., Google Drive)")
     sync_cp.add_argument("--direction", choices=("hydrate", "mirror"), required=True)
     sync_cp.add_argument("--receipt-out", help="Optional atomic JSON output path for CheckpointSyncReceipt")
+    sync_cp.add_argument(
+        "--allow-jsonl-shrink",
+        action="store_true",
+        help="During hydrate, overwrite larger local .jsonl checkpoints with the mirror copy",
+    )
 
     st_wp01 = subparsers.add_parser(
         "stage-wp01",
@@ -1315,6 +1320,7 @@ def main() -> None:
                 args.mirror_dir,
                 direction=args.direction,
                 receipt_path=args.receipt_out,
+                allow_jsonl_shrink=args.allow_jsonl_shrink,
             )
             print(json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
         except (OSError, UnicodeError, ValueError, RecursionError) as error:

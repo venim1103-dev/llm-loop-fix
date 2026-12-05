@@ -229,10 +229,61 @@ ensure_admitted() {
 
 telemetry_is_completed() {
     local telem_path=$1
-    [[ -s "$telem_path" ]] || return 1
-    local status
-    status=$(read_json_field "$telem_path" "status" 2>/dev/null || printf '')
-    [[ "$status" == "completed" ]]
+    local expected_run_sha=$2
+    local expected_candidate_id=$3
+    local raw_jsonl=$4
+    [[ -s "$telem_path" && -s "$raw_jsonl" ]] || return 1
+    "$CPU_PYTHON" - "$telem_path" "$expected_run_sha" "$expected_candidate_id" "$raw_jsonl" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+telem_path, expected_run_sha, expected_candidate_id, raw_jsonl_path = sys.argv[1:5]
+try:
+    payload = json.loads(Path(telem_path).read_text(encoding="utf-8"))
+    if payload.get("record_type") != "resumable_generation_telemetry":
+        raise SystemExit(1)
+    if payload.get("status") != "completed":
+        raise SystemExit(1)
+    if payload.get("run_sha256") != expected_run_sha:
+        raise SystemExit(1)
+    if payload.get("candidate_id") != expected_candidate_id:
+        raise SystemExit(1)
+    total_items = payload.get("total_items")
+    completed_items = payload.get("completed_items")
+    remaining_items = payload.get("remaining_items")
+    total_records = payload.get("total_records")
+    if (
+        type(total_items) is not int
+        or type(completed_items) is not int
+        or type(remaining_items) is not int
+        or type(total_records) is not int
+        or total_items <= 0
+        or completed_items != total_items
+        or remaining_items != 0
+        or total_records <= 0
+    ):
+        raise SystemExit(1)
+    raw_bytes = Path(raw_jsonl_path).read_bytes()
+    if not raw_bytes.endswith(b"\n"):
+        raise SystemExit(1)
+    lines = raw_bytes.decode("utf-8").splitlines()
+    if len(lines) != total_records:
+        raise SystemExit(1)
+    for line in lines:
+        rec = json.loads(line)
+        if (
+            not isinstance(rec, dict)
+            or rec.get("record_type") != "generation"
+            or rec.get("experiment_id") != expected_run_sha
+            or rec.get("candidate_id") != expected_candidate_id
+        ):
+            raise SystemExit(1)
+except SystemExit:
+    raise
+except Exception:
+    raise SystemExit(1)
+PY
 }
 
 graded_cache_matches() {
@@ -313,7 +364,7 @@ generate_and_grade_split() {
         vram_args+=(--enforce-eager)
     fi
 
-    if [[ ! -s "$raw_host" ]] || ! telemetry_is_completed "$telem_host"; then
+    if [[ ! -s "$raw_host" ]] || ! telemetry_is_completed "$telem_host" "$run_sha" "$candidate_id" "$raw_host"; then
         printf '[WP07] NGC generate-records split=%s candidate=%s\n' "$split_rel" "$candidate_id"
         run_in_ngc "$host_model_dir" generate-records \
             --run-manifest "/run/$split_rel/run.json" \

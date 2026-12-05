@@ -854,3 +854,106 @@ def test_runner_graded_cache_invalidates_on_tail_spec_change(tmp_path: Path):
     graded_jsonl.write_text('{"corrupt":true}\n', encoding="utf-8")
     for script in scripts:
         assert _check_cache(script, ws_ids="99", min_run=16) != 0
+
+
+def test_runner_telemetry_is_completed_binds_identity_and_raw_records(tmp_path: Path):
+    """Both runner scripts must bind telemetry completion to run_sha256, candidate_id, and raw JSONL records."""
+    import re
+    import subprocess
+
+    from llm_loop_fix.records import GenerationRecord, SampleKey, record_to_json
+
+    run_a = "a" * 64
+    run_b = "b" * 64
+    prof_a = "p" * 64
+    telem_path = tmp_path / "base.telemetry.json"
+    raw_path = tmp_path / "base.jsonl"
+
+    rec_a = record_to_json(
+        GenerationRecord(
+            experiment_id=run_a,
+            candidate_id="base",
+            profile_id=prof_a,
+            key=SampleKey("item-0", 0, 0),
+            prompt_tokens=3,
+            generated_token_ids=(10, 11, 2),
+            generated_text="4",
+            finish_reason="stop",
+            prompt_token_ids=(1, 2, 3),
+        )
+    )
+    rec_b = record_to_json(
+        GenerationRecord(
+            experiment_id=run_b,
+            candidate_id="base",
+            profile_id=prof_a,
+            key=SampleKey("item-0", 0, 0),
+            prompt_tokens=3,
+            generated_token_ids=(10, 11, 2),
+            generated_text="4",
+            finish_reason="stop",
+            prompt_token_ids=(1, 2, 3),
+        )
+    )
+
+    def _write_telem(
+        *,
+        status: str = "completed",
+        run_sha: str = run_a,
+        candidate_id: str = "base",
+        total_records: int = 1,
+    ) -> None:
+        telem_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "record_type": "resumable_generation_telemetry",
+                    "status": status,
+                    "run_sha256": run_sha,
+                    "candidate_id": candidate_id,
+                    "total_items": 1,
+                    "completed_items": 1 if status == "completed" else 0,
+                    "remaining_items": 0 if status == "completed" else 1,
+                    "total_records": total_records,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    def _run_check(script_path: Path, expected_run_sha: str = run_a, expected_cand: str = "base") -> int:
+        text = script_path.read_text(encoding="utf-8")
+        match = re.search(r"(telemetry_is_completed\(\) \{.*?\n\})", text, flags=re.DOTALL)
+        assert match is not None, f"telemetry_is_completed missing from {script_path}"
+        harness = (
+            "set -euo pipefail\n"
+            f"PYTHON_BIN={json.dumps(sys.executable)}\n"
+            f"CPU_PYTHON={json.dumps(sys.executable)}\n"
+            f"{match.group(1)}\n"
+            f"telemetry_is_completed {json.dumps(str(telem_path))} {json.dumps(expected_run_sha)} "
+            f"{json.dumps(expected_cand)} {json.dumps(str(raw_path))}\n"
+        )
+        return subprocess.run(["bash", "-c", harness], capture_output=True, text=True, check=False).returncode
+
+    scripts = (_RUNNER_SCRIPT, _REPO_ROOT / "scripts" / "run_wp07_discovery.sh")
+
+    # 1. Exact matching completed telemetry + matching raw JSONL passes
+    _write_telem()
+    raw_path.write_text(rec_a + "\n", encoding="utf-8")
+    for script in scripts:
+        assert _run_check(script) == 0
+
+    # 2. Completed telemetry with mismatched run_sha256 or candidate_id is rejected
+    for script in scripts:
+        assert _run_check(script, expected_run_sha=run_b) != 0
+        assert _run_check(script, expected_cand="targeted_a1") != 0
+
+    # 3. Matching completed telemetry paired with stale raw JSONL from another run is rejected
+    raw_path.write_text(rec_b + "\n", encoding="utf-8")
+    for script in scripts:
+        assert _run_check(script) != 0
+
+    # 4. Matching completed telemetry paired with truncated/malformed raw JSONL is rejected
+    raw_path.write_text(rec_a + '\n{"broken', encoding="utf-8")
+    for script in scripts:
+        assert _run_check(script) != 0

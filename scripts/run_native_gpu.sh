@@ -36,6 +36,7 @@ ALLOW_UNPINNED_CHAT_TEMPLATE=${ALLOW_UNPINNED_CHAT_TEMPLATE:-0}
 WHITESPACE_TOKEN_IDS=${WHITESPACE_TOKEN_IDS:-}
 TAIL_MIN_RUN_TOKENS=${TAIL_MIN_RUN_TOKENS:-16}
 ALLOW_UNAVAILABLE_TAIL_HEALTH=${ALLOW_UNAVAILABLE_TAIL_HEALTH:-1}
+ALLOW_JSONL_SHRINK=${ALLOW_JSONL_SHRINK:-0}
 
 usage() {
     local code=${1:-2}
@@ -61,6 +62,7 @@ Environment variables:
   MEASURE_PPL               1 (default) to measure clean perplexity, 0 to skip
   WHITESPACE_TOKEN_IDS      Optional comma-separated tokenizer whitespace token IDs to enable tail-health gating
   TAIL_MIN_RUN_TOKENS       Minimum whitespace tail run tokens when WHITESPACE_TOKEN_IDS is set (default: 16)
+  ALLOW_JSONL_SHRINK        1 to force mirror .jsonl copies to overwrite larger local .jsonl files on hydrate (default: 0)
 EOF
     exit "$code"
 }
@@ -100,10 +102,61 @@ PY
 
 telemetry_is_completed() {
     local telem_path=$1
-    [[ -s "$telem_path" ]] || return 1
-    local status
-    status=$(read_json_field "$telem_path" "status" 2>/dev/null || printf '')
-    [[ "$status" == "completed" ]]
+    local expected_run_sha=$2
+    local expected_candidate_id=$3
+    local raw_jsonl=$4
+    [[ -s "$telem_path" && -s "$raw_jsonl" ]] || return 1
+    "$PYTHON_BIN" - "$telem_path" "$expected_run_sha" "$expected_candidate_id" "$raw_jsonl" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+telem_path, expected_run_sha, expected_candidate_id, raw_jsonl_path = sys.argv[1:5]
+try:
+    payload = json.loads(Path(telem_path).read_text(encoding="utf-8"))
+    if payload.get("record_type") != "resumable_generation_telemetry":
+        raise SystemExit(1)
+    if payload.get("status") != "completed":
+        raise SystemExit(1)
+    if payload.get("run_sha256") != expected_run_sha:
+        raise SystemExit(1)
+    if payload.get("candidate_id") != expected_candidate_id:
+        raise SystemExit(1)
+    total_items = payload.get("total_items")
+    completed_items = payload.get("completed_items")
+    remaining_items = payload.get("remaining_items")
+    total_records = payload.get("total_records")
+    if (
+        type(total_items) is not int
+        or type(completed_items) is not int
+        or type(remaining_items) is not int
+        or type(total_records) is not int
+        or total_items <= 0
+        or completed_items != total_items
+        or remaining_items != 0
+        or total_records <= 0
+    ):
+        raise SystemExit(1)
+    raw_bytes = Path(raw_jsonl_path).read_bytes()
+    if not raw_bytes.endswith(b"\n"):
+        raise SystemExit(1)
+    lines = raw_bytes.decode("utf-8").splitlines()
+    if len(lines) != total_records:
+        raise SystemExit(1)
+    for line in lines:
+        rec = json.loads(line)
+        if (
+            not isinstance(rec, dict)
+            or rec.get("record_type") != "generation"
+            or rec.get("experiment_id") != expected_run_sha
+            or rec.get("candidate_id") != expected_candidate_id
+        ):
+            raise SystemExit(1)
+except SystemExit:
+    raise
+except Exception:
+    raise SystemExit(1)
+PY
 }
 
 graded_cache_matches() {
@@ -240,11 +293,17 @@ stage_hydrate() {
     fi
     mkdir -p "$RUN_DIR"
     printf '[Native] Hydrating compact checkpoints from Drive mirror: %s -> %s\n' "$DRIVE_DIR" "$RUN_DIR"
-    run_cli sync-checkpoints \
-        --local-dir "$RUN_DIR" \
-        --mirror-dir "$DRIVE_DIR" \
-        --direction hydrate \
-        --receipt-out "$RUN_DIR/last_hydrate_receipt.json" >/dev/null
+    local sync_args=(
+        sync-checkpoints
+        --local-dir "$RUN_DIR"
+        --mirror-dir "$DRIVE_DIR"
+        --direction hydrate
+        --receipt-out "$RUN_DIR/last_hydrate_receipt.json"
+    )
+    if [[ "$ALLOW_JSONL_SHRINK" == "1" ]]; then
+        sync_args+=(--allow-jsonl-shrink)
+    fi
+    run_cli "${sync_args[@]}" >/dev/null
 }
 
 stage_mirror() {
@@ -290,7 +349,7 @@ generate_and_grade() {
     local graded_jsonl="$out_dir/${candidate_id}.graded.jsonl"
     local summary_json="$out_dir/${candidate_id}.graded.summary.json"
 
-    if [[ ! -s "$raw_jsonl" ]] || ! telemetry_is_completed "$telem_json"; then
+    if [[ ! -s "$raw_jsonl" ]] || ! telemetry_is_completed "$telem_json" "$run_sha" "$candidate_id" "$raw_jsonl"; then
         local gen_args=(
             generate-records
             --run-manifest "$manifest"
