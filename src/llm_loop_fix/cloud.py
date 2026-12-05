@@ -488,7 +488,7 @@ def _local_jsonl_is_valid_extension(src_data: bytes, dst_data: bytes) -> bool:
                 if record.key in seen_keys:
                     return False
                 seen_keys.add(record.key)
-        except (ValueError, RecursionError):
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
             return False
         return True
 

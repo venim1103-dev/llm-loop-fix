@@ -368,6 +368,21 @@ def test_sync_run_checkpoints_hydrate_validates_jsonl_extension_and_cli_override
     assert any(c["relative_path"] == "dev/base.jsonl" for c in rec_dup.copied_files)
     assert local_jsonl.read_text(encoding="utf-8") == r1 + "\n"
 
+    # 5b. Same prefix + syntactically valid JSON row with schema-invalid nested quality/health is overwritten
+    bad_quality = json.loads(r2)
+    bad_quality["quality"] = []
+    local_jsonl.write_text(r1 + "\n" + json.dumps(bad_quality) + "\n", encoding="utf-8")
+    rec_bad_quality = sync_run_checkpoints(local_dir, mirror_dir, direction="hydrate")
+    assert any(c["relative_path"] == "dev/base.jsonl" for c in rec_bad_quality.copied_files)
+    assert local_jsonl.read_text(encoding="utf-8") == r1 + "\n"
+
+    bad_health = json.loads(r2)
+    bad_health["health"] = []
+    local_jsonl.write_text(r1 + "\n" + json.dumps(bad_health) + "\n", encoding="utf-8")
+    rec_bad_health = sync_run_checkpoints(local_dir, mirror_dir, direction="hydrate")
+    assert any(c["relative_path"] == "dev/base.jsonl" for c in rec_bad_health.copied_files)
+    assert local_jsonl.read_text(encoding="utf-8") == r1 + "\n"
+
     # 6. Reachable CLI --allow-jsonl-shrink override forces overwrite even of a valid extension
     local_jsonl.write_text(r1 + "\n" + r2 + "\n", encoding="utf-8")
     monkeypatch.setattr(

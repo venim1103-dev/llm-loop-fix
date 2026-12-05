@@ -861,12 +861,18 @@ def record_from_json(text: str) -> EvaluationItem | GenerationRecord | Evaluatio
                     raise ValueError("prompt_token_ids must be a JSON array")
                 payload["prompt_token_ids"] = tuple(payload["prompt_token_ids"])
             if payload.get("quality") is not None:
+                if not isinstance(payload["quality"], dict):
+                    raise ValueError("quality must be a JSON object")
                 outcomes = payload["quality"].get("instruction_following", [])
                 if not isinstance(outcomes, list):
                     raise ValueError("instruction_following must be a JSON array")
                 payload["quality"]["instruction_following"] = tuple(outcomes)
                 payload["quality"] = QualityObservation(**payload["quality"])
             if payload.get("health") is not None:
+                if not isinstance(payload["health"], dict):
+                    raise ValueError("health must be a JSON object")
+                if not isinstance(payload["health"].get("thinking"), dict):
+                    raise ValueError("health.thinking must be a JSON object")
                 payload["health"]["thinking"] = ThinkingObservation(**payload["health"]["thinking"])
                 repetition = payload["health"].get("repetition")
                 if repetition is not None:
@@ -891,7 +897,7 @@ def record_from_json(text: str) -> EvaluationItem | GenerationRecord | Evaluatio
                     raise ValueError(f"{name} must be a JSON array")
                 payload[name] = tuple(payload[name])
             return EvaluationProfile(**payload)
-    except (KeyError, TypeError) as error:
+    except (KeyError, TypeError, AttributeError) as error:
         raise ValueError(f"invalid record fields: {error}") from error
     raise ValueError("unsupported record type")
 
