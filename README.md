@@ -144,8 +144,20 @@ attaches health observations (`RepetitionSpec` + optional `TokenTailSpec`) and
 pinned `math-verify@0.9.0` grading to raw NGC JSONLs before `compare-records`,
 `select-development`, and `confirm-repair`; `measure-perplexity` measures
 stored-dtype clean-reference perplexity for preservation gating
-(`export_validated_checkpoint` and `run` remain disabled). Live RTX A3000
-admission and pilot execution remain pending.
+(`export_validated_checkpoint` and `run` remain disabled).
+
+For a turnkey 16×2 RTX A3000 pilot with automatic receipt chaining (zero manual
+SHA-256 copy-paste) and a prospective budget contract, use
+[scripts/run_wp02a_pilot.sh](scripts/run_wp02a_pilot.sh):
+
+```bash
+BASE_MODEL_DIR=/path/to/Qwen3.5-0.8B \
+REPLAY_MODEL_DIR=/path/to/qwen35-wp01-replay \
+ENGINE=podman \
+bash scripts/run_wp02a_pilot.sh all   # or step-by-step: export, prepare, admit, generate, grade, status
+```
+
+Live RTX A3000 admission and pilot execution remain pending.
 
 ## Implementation Owners
 
@@ -155,6 +167,7 @@ The separate [replay utility](src/llm_loop_fix/replay.py) reconstructs the pinne
 | --- | --- |
 | [records.py](src/llm_loop_fix/records.py) | Frozen run manifests, `BatchLimits`, and streaming JSONL record contracts |
 | [prepare.py](src/llm_loop_fix/prepare.py) | Deterministic MIT GSM8K pilot, disjoint train-split, and clean-reference corpus builder |
+| [pilot.py](src/llm_loop_fix/pilot.py) | Lock-safe MIT GSM8K exporter, prospective WP02a budget contract, and feasibility summarizer |
 | [runner.py](src/llm_loop_fix/runner.py) | NGC runtime admission checks and resumable vLLM generation runner |
 | [detector.py](src/llm_loop_fix/detector.py) | Independent generation-health observations and calibrated spans |
 | [evaluation.py](src/llm_loop_fix/evaluation.py) | Pinned math grading and `grade-records` health+grading bridge |

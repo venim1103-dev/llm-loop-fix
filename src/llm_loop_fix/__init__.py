@@ -156,6 +156,17 @@ __all__ = [
     "compute_problem_clustered_stats",
     "select_development_candidate",
     "evaluate_confirmation_gate",
+    "PINNED_GSM8K_HF_REPO",
+    "PINNED_GSM8K_HF_REVISION",
+    "PINNED_GSM8K_UPSTREAM_REPO",
+    "PINNED_GSM8K_UPSTREAM_COMMIT",
+    "GSM8K_SPLIT_EXPECTED_ROWS",
+    "Gsm8kExportReceipt",
+    "PilotBudgetContract",
+    "export_mit_gsm8k_jsonl",
+    "read_pinned_ngc_image",
+    "write_wp02a_budget_contract",
+    "summarize_wp02a_pilot",
 ]
 
 _EXPORT_MODULES = {
@@ -229,6 +240,17 @@ _EXPORT_MODULES = {
     "compute_problem_clustered_stats": "selection",
     "select_development_candidate": "selection",
     "evaluate_confirmation_gate": "selection",
+    "PINNED_GSM8K_HF_REPO": "pilot",
+    "PINNED_GSM8K_HF_REVISION": "pilot",
+    "PINNED_GSM8K_UPSTREAM_REPO": "pilot",
+    "PINNED_GSM8K_UPSTREAM_COMMIT": "pilot",
+    "GSM8K_SPLIT_EXPECTED_ROWS": "pilot",
+    "Gsm8kExportReceipt": "pilot",
+    "PilotBudgetContract": "pilot",
+    "export_mit_gsm8k_jsonl": "pilot",
+    "read_pinned_ngc_image": "pilot",
+    "write_wp02a_budget_contract": "pilot",
+    "summarize_wp02a_pilot": "pilot",
 }
 _SUBMODULES = frozenset(_EXPORT_MODULES.values())
 

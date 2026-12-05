@@ -23,6 +23,12 @@ from .records import (
     load_generation_records_jsonl,
     record_to_json,
 )
+from .pilot import (
+    export_mit_gsm8k_jsonl,
+    read_pinned_ngc_image,
+    summarize_wp02a_pilot,
+    write_wp02a_budget_contract,
+)
 from .prepare import prepare_clean_corpus, prepare_gsm8k_pilot, prepare_gsm8k_train_splits
 from .runner import (
     QWEN35_EXPECTED_EOS_TOKEN_IDS,
@@ -197,6 +203,7 @@ def main() -> None:
     admit.add_argument("--probe-max-tokens", type=int, default=16)
     admit.add_argument("--gpu-memory-utilization", type=float, help="Optional vLLM gpu_memory_utilization (0.1..0.98)")
     admit.add_argument("--enforce-eager", action="store_true", help="Disable CUDA graph capture in vLLM for low-VRAM hosts")
+    admit.add_argument("--output-json", help="Optional atomic JSON output path for the RuntimeAdmissionReceipt")
 
     gen = subparsers.add_parser(
         "generate-records",
@@ -240,6 +247,60 @@ def main() -> None:
     )
     prep.add_argument("--quarantined-prompt-sha256", action="append", default=[])
     prep.add_argument("--quarantined-normalized-prompt-sha256", action="append", default=[])
+
+    exp_gsm = subparsers.add_parser(
+        "export-gsm8k",
+        help="Export and SHA-256-verify canonical MIT GSM8K JSONL without mutating dependency locks",
+    )
+    exp_gsm.add_argument("--output-jsonl", required=True, help="Output canonical MIT GSM8K JSONL path")
+    exp_gsm.add_argument("--split", choices=("test", "train"), default="test")
+    exp_gsm.add_argument("--local-source", help="Optional pre-downloaded local .jsonl or .parquet path")
+    exp_gsm.add_argument(
+        "--source-mode",
+        choices=("auto", "hf_parquet", "github_jsonl"),
+        default="auto",
+        help="Remote source mode when --local-source is omitted",
+    )
+    exp_gsm.add_argument("--expected-row-count", type=int, help="Override expected row count (default 1319 test / 7473 train)")
+    exp_gsm.add_argument("--expected-source-sha256", help="Optional exact lowercase SHA-256 of the raw source payload")
+    exp_gsm.add_argument("--expected-output-sha256", help="Optional exact lowercase SHA-256 of the canonical output JSONL")
+    exp_gsm.add_argument("--receipt-out", help="Optional output path for the export provenance receipt JSON")
+
+    bud = subparsers.add_parser(
+        "write-pilot-budget",
+        help="Write a prospective WP02a pilot budget contract wired directly from pilot and export receipts",
+    )
+    bud.add_argument("--pilot-receipt", required=True, help="Prepared pilot_receipt.json from prepare-gsm8k --mode pilot")
+    bud.add_argument("--export-receipt", required=True, help="MIT GSM8K export receipt JSON from export-gsm8k")
+    bud.add_argument("--output-json", required=True, help="Output path for wp02a_budget_contract.json")
+    bud.add_argument("--ngc-image", help="Explicit digest-pinned nvcr.io/nvidia/vllm@sha256:... image reference")
+    bud.add_argument(
+        "--devcontainer-json",
+        default=".devcontainer/gpu-ngc-podman/devcontainer.json",
+        help="Devcontainer JSON to read the pinned NGC image from when --ngc-image is omitted",
+    )
+    bud.add_argument("--max-wall-minutes-per-arm", type=int, default=90)
+    bud.add_argument("--max-disk-gib", type=float, default=2.0)
+    bud.add_argument("--gpu-memory-utilization", type=float, default=0.80)
+    bud.add_argument("--no-enforce-eager", action="store_true")
+    bud.add_argument("--retention-dir", default=".runs/wp02a")
+    bud.add_argument("--experiment-id")
+
+    summ = subparsers.add_parser(
+        "summarize-pilot",
+        help="Verify all WP02a pilot receipts and emit consolidated behavioral + RTX A3000 feasibility summary",
+    )
+    summ.add_argument("--pilot-receipt", required=True)
+    summ.add_argument("--budget-contract", required=True)
+    summ.add_argument("--admission-receipt", required=True)
+    summ.add_argument("--base-telemetry", required=True)
+    summ.add_argument("--candidate-telemetry", required=True)
+    summ.add_argument("--comparison-report", required=True)
+    summ.add_argument("--output-json", required=True)
+    summ.add_argument("--output-md", help="Optional human-readable Markdown summary output path")
+    summ.add_argument("--base-graded-summary", help="Optional graded summary JSON for baseline arm")
+    summ.add_argument("--candidate-graded-summary", help="Optional graded summary JSON for candidate arm")
+    summ.add_argument("--full-benchmark-items", type=int, default=1319)
 
     clean_prep = subparsers.add_parser(
         "prepare-clean-corpus",
@@ -422,7 +483,10 @@ def main() -> None:
                 gpu_memory_utilization=args.gpu_memory_utilization,
                 enforce_eager=args.enforce_eager,
             )
-            print(json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
+            receipt_text = json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False)
+            if args.output_json:
+                _write_json_atomic(args.output_json, receipt_text + "\n")
+            print(receipt_text)
             if not receipt.admitted:
                 sys.exit(1)
         except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
@@ -582,6 +646,93 @@ def main() -> None:
                 _write_json_atomic(args.summary_out, summary_text + "\n")
             print(summary_text)
         except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "export-gsm8k":
+        try:
+            receipt = export_mit_gsm8k_jsonl(
+                args.output_jsonl,
+                split=args.split,
+                local_source=args.local_source,
+                source_mode=args.source_mode,
+                expected_row_count=args.expected_row_count,
+                expected_source_sha256=args.expected_source_sha256,
+                expected_output_sha256=args.expected_output_sha256,
+                receipt_path=args.receipt_out,
+            )
+            print(json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "write-pilot-budget":
+        try:
+            pilot_data = json.loads(
+                _read_record_input(args.pilot_receipt, _MAX_PROFILE_MANIFEST_BYTES),
+                object_pairs_hook=_unique_object,
+                parse_constant=_reject_constant,
+            )
+            export_data = json.loads(
+                _read_record_input(args.export_receipt, _MAX_PROFILE_MANIFEST_BYTES),
+                object_pairs_hook=_unique_object,
+                parse_constant=_reject_constant,
+            )
+            if not isinstance(pilot_data, dict) or pilot_data.get("record_type") != "prepared_gsm8k_pilot":
+                raise ValueError("--pilot-receipt must be a prepared_gsm8k_pilot receipt")
+            if not isinstance(export_data, dict) or export_data.get("record_type") != "mit_gsm8k_export_receipt":
+                raise ValueError("--export-receipt must be a mit_gsm8k_export_receipt")
+            artifact = pilot_data.get("artifact")
+            if not isinstance(artifact, dict):
+                raise ValueError("pilot receipt is missing artifact metadata")
+            item_count = int(artifact["item_count"])
+            sample_count = int(artifact["sample_count"])
+            if item_count < 1 or sample_count % item_count != 0:
+                raise ValueError("pilot receipt sample_count is not a clean multiple of item_count")
+            samples_per_item = sample_count // item_count
+            ngc_image = (
+                args.ngc_image
+                if args.ngc_image is not None
+                else read_pinned_ngc_image(args.devcontainer_json)
+            )
+            contract = write_wp02a_budget_contract(
+                args.output_json,
+                ngc_image=ngc_image,
+                dataset_jsonl_sha256=str(export_data["output_jsonl_sha256"]),
+                dataset_license=str(export_data.get("license_id", "")),
+                run_sha256=str(artifact["run_sha256"]),
+                prompts_sha256=str(artifact["prompts_sha256"]),
+                item_count=item_count,
+                samples_per_item=samples_per_item,
+                max_wall_minutes_per_arm=args.max_wall_minutes_per_arm,
+                max_disk_gib=args.max_disk_gib,
+                gpu_memory_utilization=args.gpu_memory_utilization,
+                enforce_eager=not args.no_enforce_eager,
+                retention_dir=args.retention_dir,
+                experiment_id=args.experiment_id,
+            )
+            print(json.dumps(contract.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "summarize-pilot":
+        try:
+            summary = summarize_wp02a_pilot(
+                pilot_receipt_path=args.pilot_receipt,
+                budget_contract_path=args.budget_contract,
+                admission_receipt_path=args.admission_receipt,
+                base_telemetry_path=args.base_telemetry,
+                candidate_telemetry_path=args.candidate_telemetry,
+                comparison_report_path=args.comparison_report,
+                output_json_path=args.output_json,
+                output_md_path=args.output_md,
+                base_graded_summary_path=args.base_graded_summary,
+                candidate_graded_summary_path=args.candidate_graded_summary,
+                full_benchmark_items=args.full_benchmark_items,
+            )
+            print(json.dumps(summary, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
             parser.error(str(error))
         return
 

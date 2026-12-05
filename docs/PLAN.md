@@ -345,17 +345,25 @@ offline engineering increments are complete:
    `localize-candidates` in [cli.py](../src/llm_loop_fix/cli.py)) that preserves
    all untouched/MTP safetensors while keeping `export_validated_checkpoint` and
    CLI `run` disabled.
+6. **Turnkey WP02a 16×2 RTX A3000 pilot budget & runner kit:** added pure-Python
+   lock-safe MIT GSM8K exporter (`export-gsm8k`), prospective budget contract
+   writer (`write-pilot-budget`), and consolidated behavioral + RTX A3000
+   feasibility summarizer (`summarize-pilot`) in [pilot.py](../src/llm_loop_fix/pilot.py)
+   + [cli.py](../src/llm_loop_fix/cli.py), atomic `--output-json` on
+   `admit-runtime`, receipt-chained two-environment host/NGC runner in
+   [scripts/run_wp02a_pilot.sh](../scripts/run_wp02a_pilot.sh), and unit tests
+   in [test_wp02a_pilot.py](../tests/test_wp02a_pilot.py).
 
 No dependency locks or experiment allowances changed.
 
 **Verification boundary (2026-12-05):** Public `venim1103/llm-loop-fix` remains
-at commit `719a341` (2026-11-19 pre-increment baseline). Increments 1–5 live on
-the user's active private fork; pure-Python checks (`test_end_to_end_cli_bridge.py`,
-`test_prepare.py`, `test_wp07_selection.py`, `py_compile`, AST checks) passed
-locally in the bare-Python sandbox, while full GitHub Actions CI validation
-across Python 3.10/3.12 (`pytest` including PyTorch/safetensors/`math-verify`,
-`ruff`, `shellcheck`, offline smoke, and Wheel & Sdist packaging) awaits push of
-Increments 4–5.
+at commit `719a341` (2026-11-19 pre-increment baseline). Increments 1–6 live on
+the user's active private fork; pure-Python checks (`test_wp02a_pilot.py`,
+`test_end_to_end_cli_bridge.py`, `test_prepare.py`, `test_wp07_selection.py`,
+`py_compile`, AST checks, `bash -n`) passed locally in the bare-Python sandbox,
+while full GitHub Actions CI validation across Python 3.10/3.12 (`pytest`
+including PyTorch/safetensors/`math-verify`, `ruff`, `shellcheck`, offline
+smoke, and Wheel & Sdist packaging) awaits push of Increments 4–6.
 
 **Two-environment workflow (R06):** prepare frozen manifests via
 `prepare-gsm8k` and `prepare-clean-corpus`, verify the NGC container via

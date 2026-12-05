@@ -64,7 +64,7 @@ jobs:
         run: >-
           python .github/scripts/run_with_annotations.py
           --title "Shellcheck (Python ${{ matrix.python }})" --
-          shellcheck .devcontainer/prepare-build.sh .devcontainer/gpu-ngc/check.sh
+          shellcheck .devcontainer/prepare-build.sh .devcontainer/gpu-ngc/check.sh scripts/run_wp02a_pilot.sh
       - name: Offline Tiny-Model Smoke
         run: >-
           python .github/scripts/run_with_annotations.py
@@ -106,6 +106,7 @@ jobs:
               assert "llm_loop_fix/__init__.py" in names
               assert "llm_loop_fix/runner.py" in names
               assert "llm_loop_fix/prepare.py" in names
+              assert "llm_loop_fix/pilot.py" in names
               assert "llm_loop_fix/selection.py" in names
               assert "llm_loop_fix/cli.py" in names
           with tarfile.open(sdists[0], "r:gz") as tf:
@@ -113,6 +114,7 @@ jobs:
               assert any(m.endswith("pyproject.toml") for m in members)
               assert any(m.endswith("src/llm_loop_fix/runner.py") for m in members)
               assert any(m.endswith("src/llm_loop_fix/prepare.py") for m in members)
+              assert any(m.endswith("src/llm_loop_fix/pilot.py") for m in members)
               assert any(m.endswith("src/llm_loop_fix/selection.py") for m in members)
           print("Verified artifacts:", wheels[0].name, sdists[0].name)
           '
@@ -130,6 +132,9 @@ jobs:
             /tmp/wheel-smoke/bin/llm-loop-fix --help
             /tmp/wheel-smoke/bin/llm-loop-fix generate-records --help
             /tmp/wheel-smoke/bin/llm-loop-fix admit-runtime --help
+            /tmp/wheel-smoke/bin/llm-loop-fix export-gsm8k --help
+            /tmp/wheel-smoke/bin/llm-loop-fix write-pilot-budget --help
+            /tmp/wheel-smoke/bin/llm-loop-fix summarize-pilot --help
             /tmp/wheel-smoke/bin/llm-loop-fix prepare-gsm8k --help
             /tmp/wheel-smoke/bin/llm-loop-fix prepare-clean-corpus --help
             /tmp/wheel-smoke/bin/llm-loop-fix grade-records --help
@@ -146,12 +151,15 @@ jobs:
               admit_ngc_runtime,
               build_trial_candidate_grid,
               evaluate_confirmation_gate,
+              export_mit_gsm8k_jsonl,
               grade_and_observe_batch,
               materialize_trial_checkpoint,
               prepare_clean_corpus,
               prepare_gsm8k_pilot,
               run_resumable_generation,
               select_development_candidate,
+              summarize_wp02a_pilot,
+              write_wp02a_budget_contract,
           )
           assert llm_loop_fix.__file__.startswith("/tmp/wheel-smoke/")
           assert BatchLimits.strict_default().max_samples == 16

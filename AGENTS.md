@@ -243,7 +243,7 @@ force-push. A blocked push does not invalidate local work or authorize expansion
 ## Current State (2026-12-05)
 
 - Following the [2026-12-04 deep project review][deep-review] (findings
-  R01–R08), five offline engineering increments are implemented in the active
+  R01–R08), six offline engineering increments are implemented in the active
   private fork (public `venim1103/llm-loop-fix` remains at the 2026-11-19
   pre-increment baseline `719a341`):
   - **Increments 1–3:** P0-1/P0-2 scale limits + NGC `admit-runtime` /
@@ -265,7 +265,14 @@ force-push. A blocked push does not invalidate local work or authorize expansion
     `build_trial_candidate_grid` in `verify.py`, `localize-candidates` in
     `cli.py`) preserving untouched/MTP safetensors while keeping
     `export_validated_checkpoint` and CLI `run` disabled.
-  All five increments await full GitHub Actions CI verification on push
+  - **Increment 6:** added the turnkey WP02a 16×2 RTX A3000 pilot kit
+    (`pilot.py`: lock-safe MIT GSM8K exporter `export-gsm8k`, prospective
+    budget contract `write-pilot-budget`, consolidated behavioral + RTX A3000
+    feasibility summarizer `summarize-pilot`; atomic `--output-json` on
+    `admit-runtime`; and receipt-chained two-environment runner
+    `scripts/run_wp02a_pilot.sh` with Podman/Docker NGC isolation and CI
+    `shellcheck`).
+  Increments 4–6 await full GitHub Actions CI verification on push
   (sandbox only has bare stdlib Python without `torch`/`pytest`/`math-verify`).
   The [advisory pilot][harness-pilot] remains fixture-tested only;
   instruction-level controls still apply.
@@ -274,15 +281,11 @@ force-push. A blocked push does not invalidate local work or authorize expansion
   matched real-model behavioral reproduction, automatic discovery/causal utility,
   independent confirmation, and accepted-repair export do not pass. Validated
   export (`export_validated_checkpoint`) and CLI `run` remain disabled.
-- **Critical path (decoupled WP02a):** push Increments 4–5 for green CI, freeze
-  a bounded pilot via `llm-loop-fix prepare-gsm8k --mode pilot` (and clean
-  reference via `prepare-clean-corpus --builtin-mit-corpus`), run `llm-loop-fix
-  admit-runtime` (with `--gpu-memory-utilization` / `--enforce-eager` if needed
-  on 12 GB VRAM) inside the smoke-tested digest-pinned NVIDIA NGC vLLM
-  `26.05-py3` container on RTX A3000 against local `Qwen/Qwen3.5-0.8B` + WP01
-  replay, then execute the prospectively budgeted MIT GSM8K pilot
-  (`generate-records` in NGC -> `grade-records` / `compare-records --envelope
-  profile --allow-gsm8k-projection-bridge` in the locked CPU env).
+- **Critical path (decoupled WP02a):** push Increments 4–6 for green CI, then
+  run the turnkey 16×2 RTX A3000 pilot via `scripts/run_wp02a_pilot.sh`
+  (`export` -> `prepare` -> `admit` -> `generate` -> `grade`) against local
+  `Qwen/Qwen3.5-0.8B` + WP01 replay inside the digest-pinned NGC vLLM
+  `26.05-py3` container (`--gpu-memory-utilization 0.80 --enforce-eager`).
 - **Decoupled external blockers:** MATH-500 (**WP02b**, missing explicit card
   license / upstream competition rights) and IFEval (**WP02c**, NLTK `punkt_tab`
   and `langdetect` rights / checker kwargs) no longer block the WP02a GSM8K
