@@ -243,20 +243,30 @@ force-push. A blocked push does not invalidate local work or authorize expansion
 ## Current State (2026-12-05)
 
 - Following the [2026-12-04 deep project review][deep-review] (findings
-  R01–R08), four offline engineering increments are implemented. Increments 1–3
-  (P0-1/P0-2 scale limits + NGC `admit-runtime`/`generate-records` + CI,
-  P0-3/P1-2 `prepare-gsm8k` + probe/verify unification + hardened legacy
-  manifests, and P1-3 norm-matched controls + WP07 `selection.py` /
-  `select-development` / `confirm-repair`) passed full GitHub Actions CI at
-  commit `719a341` on `venim1103/llm-loop-fix` (Python 3.10 + 3.12 CPU: 1,514
-  `pytest` tests, `ruff`, `shellcheck`, offline smoke, Wheel & Sdist packaging,
-  and `cpu`/`cu128` container builds). Increment 4 adds the two-environment CLI
-  bridge (`grade-records` in `evaluation.py`/`cli.py`), built-in 32-item MIT
-  clean preservation corpus builder (`prepare-clean-corpus` in `prepare.py`),
-  stored-dtype clean perplexity receipt helper (`measure-perplexity` in
-  `verify.py`), GitHub Actions `::error::` failure annotation wrapper
-  (`.github/scripts/run_with_annotations.py`), and unit tests
-  (`tests/test_end_to_end_cli_bridge.py`), awaiting push for CI verification.
+  R01–R08), five offline engineering increments are implemented in the active
+  private fork (public `venim1103/llm-loop-fix` remains at the 2026-11-19
+  pre-increment baseline `719a341`):
+  - **Increments 1–3:** P0-1/P0-2 scale limits + NGC `admit-runtime` /
+    `generate-records` + CI packaging; P0-3/P1-2 `prepare-gsm8k` + probe/verify
+    unification + hardened legacy manifests; P1-3 post-cast norm-matched
+    controls + WP07 `selection.py` / `select-development` / `confirm-repair`.
+  - **Increment 4:** two-environment CLI bridge (`grade-records` in
+    `evaluation.py`/`cli.py`), built-in 32-item MIT clean preservation corpus
+    (`prepare-clean-corpus` in `prepare.py`), stored-dtype clean perplexity
+    receipt helper (`measure-perplexity` in `verify.py`), and GitHub Actions
+    `::error::` failure annotation wrapper
+    (`.github/scripts/run_with_annotations.py`).
+  - **Increment 5:** fixed `math_qwen_boxed_v1` prompt-wrapping parity in
+    `prepare.py` (`build_math_prompt`) and `BatchEncoding` unwrapping in
+    `prepare.py`/`runner.py`; added optional `--gpu-memory-utilization` and
+    `--enforce-eager` flags to `admit-runtime` / `generate-records` for 12 GB
+    RTX A3000 WSL2 safety; and added the unvalidated WP06→NGC trial checkpoint
+    materializer (`materialize_trial_checkpoint` in `manifest.py`,
+    `build_trial_candidate_grid` in `verify.py`, `localize-candidates` in
+    `cli.py`) preserving untouched/MTP safetensors while keeping
+    `export_validated_checkpoint` and CLI `run` disabled.
+  All five increments await full GitHub Actions CI verification on push
+  (sandbox only has bare stdlib Python without `torch`/`pytest`/`math-verify`).
   The [advisory pilot][harness-pilot] remains fixture-tested only;
   instruction-level controls still apply.
 - WP00 and WP01 declared gates pass, including exact published-artifact replay.
@@ -264,10 +274,11 @@ force-push. A blocked push does not invalidate local work or authorize expansion
   matched real-model behavioral reproduction, automatic discovery/causal utility,
   independent confirmation, and accepted-repair export do not pass. Validated
   export (`export_validated_checkpoint`) and CLI `run` remain disabled.
-- **Critical path (decoupled WP02a):** push Increment 4 for green CI, freeze a
-  bounded pilot via `llm-loop-fix prepare-gsm8k --mode pilot` (and clean
+- **Critical path (decoupled WP02a):** push Increments 4–5 for green CI, freeze
+  a bounded pilot via `llm-loop-fix prepare-gsm8k --mode pilot` (and clean
   reference via `prepare-clean-corpus --builtin-mit-corpus`), run `llm-loop-fix
-  admit-runtime` inside the smoke-tested digest-pinned NVIDIA NGC vLLM
+  admit-runtime` (with `--gpu-memory-utilization` / `--enforce-eager` if needed
+  on 12 GB VRAM) inside the smoke-tested digest-pinned NVIDIA NGC vLLM
   `26.05-py3` container on RTX A3000 against local `Qwen/Qwen3.5-0.8B` + WP01
   replay, then execute the prospectively budgeted MIT GSM8K pilot
   (`generate-records` in NGC -> `grade-records` / `compare-records --envelope

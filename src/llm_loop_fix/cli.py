@@ -195,6 +195,8 @@ def main() -> None:
     admit.add_argument("--expected-chat-template-sha256", default=SOURCE_CHAT_TEMPLATE_SHA256)
     admit.add_argument("--allow-unpinned-chat-template", action="store_true")
     admit.add_argument("--probe-max-tokens", type=int, default=16)
+    admit.add_argument("--gpu-memory-utilization", type=float, help="Optional vLLM gpu_memory_utilization (0.1..0.98)")
+    admit.add_argument("--enforce-eager", action="store_true", help="Disable CUDA graph capture in vLLM for low-VRAM hosts")
 
     gen = subparsers.add_parser(
         "generate-records",
@@ -210,6 +212,8 @@ def main() -> None:
     gen.add_argument("--output-jsonl", required=True, help="Append-only resumable GenerationRecord JSONL path")
     gen.add_argument("--telemetry-out", help="Optional atomic JSON telemetry sidecar path")
     gen.add_argument("--chunk-size", type=int, default=8)
+    gen.add_argument("--gpu-memory-utilization", type=float, help="Optional vLLM gpu_memory_utilization (0.1..0.98)")
+    gen.add_argument("--enforce-eager", action="store_true", help="Disable CUDA graph capture in vLLM for low-VRAM hosts")
 
     prep = subparsers.add_parser(
         "prepare-gsm8k",
@@ -298,6 +302,31 @@ def main() -> None:
     ppl.add_argument("--envelope", choices=("strict", "profile"), default="profile")
     ppl.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     ppl.add_argument("--output-json", help="Optional atomic JSON output path for the CleanPerplexityReceipt")
+
+    loc_cand = subparsers.add_parser(
+        "localize-candidates",
+        help="Localize on diagnostic records and materialize unvalidated trial checkpoints + norm-matched controls for NGC",
+    )
+    loc_cand.add_argument("--diagnostic-run-manifest", required=True)
+    loc_cand.add_argument("--expected-diagnostic-run-sha256", required=True)
+    loc_cand.add_argument("--diagnostic-generations", required=True)
+    loc_cand.add_argument("--diagnostic-candidate-id", default="base")
+    loc_cand.add_argument("--expected-prompt-contexts", required=True)
+    loc_cand.add_argument("--expected-prompt-contexts-sha256", required=True)
+    loc_cand.add_argument("--model", required=True, help="Local base checkpoint directory (immutable)")
+    loc_cand.add_argument("--output-dir", required=True, help="Output directory for unvalidated trial checkpoints and receipt")
+    loc_cand.add_argument("--alphas", required=True, help="Comma-separated positive alpha grid, e.g. 1.0,2.0,3.0")
+    loc_cand.add_argument("--top-k-matrices", type=int, default=2)
+    loc_cand.add_argument("--top-k-columns", type=int, default=64)
+    loc_cand.add_argument("--min-positive-columns", type=int)
+    loc_cand.add_argument("--no-norm-matched-controls", action="store_true")
+    loc_cand.add_argument("--control-seed", type=int, default=0)
+    loc_cand.add_argument("--position-convention", choices=("observed_token", "predictive_next_token"), default="observed_token")
+    loc_cand.add_argument("--no-post-recovery-clean", action="store_true")
+    loc_cand.add_argument("--balance-by", choices=("item", "sample"), default="item")
+    loc_cand.add_argument("--envelope", choices=("strict", "profile"), default="profile")
+    loc_cand.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    loc_cand.add_argument("--dev-generations-dir", default=".runs/wp07/dev")
 
     sel = subparsers.add_parser(
         "select-development",
@@ -390,6 +419,8 @@ def main() -> None:
                 expected_target_dtype=args.expected_target_dtype,
                 expected_chat_template_sha256=chat_sha,
                 probe_max_tokens=args.probe_max_tokens,
+                gpu_memory_utilization=args.gpu_memory_utilization,
+                enforce_eager=args.enforce_eager,
             )
             print(json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
             if not receipt.admitted:
@@ -425,6 +456,8 @@ def main() -> None:
                 chunk_size=args.chunk_size,
                 limits=limits,
                 model_path=args.model,
+                gpu_memory_utilization=args.gpu_memory_utilization,
+                enforce_eager=args.enforce_eager,
             )
             print(json.dumps(summary.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
         except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
@@ -595,6 +628,67 @@ def main() -> None:
             if args.output_json:
                 _write_json_atomic(args.output_json, receipt_text + "\n")
             print(receipt_text)
+        except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "localize-candidates":
+        try:
+            model_target = Path(args.model)
+            if model_target.is_symlink() or not model_target.is_dir():
+                raise ValueError(f"Base model checkpoint must be a real non-symlink directory: {model_target}")
+            raw_alphas = [part.strip() for part in args.alphas.split(",") if part.strip()]
+            if not raw_alphas:
+                raise ValueError("Expected at least one positive float in --alphas")
+            alphas = tuple(float(part) for part in raw_alphas)
+            identity, limits = _load_run_manifest(
+                args.diagnostic_run_manifest, args.expected_diagnostic_run_sha256, envelope=args.envelope
+            )
+            prompt_contexts = _load_prompt_contexts(
+                args.expected_prompt_contexts,
+                args.expected_prompt_contexts_sha256,
+                identity,
+                limits=limits,
+            )
+            diag_records = _read_generation_records(args.diagnostic_generations, limits=limits)
+            import torch
+            from transformers import AutoModelForCausalLM
+            from .verify import build_trial_candidate_grid
+
+            device = (
+                "cuda"
+                if (args.device == "cuda" or (args.device == "auto" and torch.cuda.is_available()))
+                else "cpu"
+            )
+            model = AutoModelForCausalLM.from_pretrained(
+                os.fspath(model_target),
+                local_files_only=True,
+                trust_remote_code=False,
+                torch_dtype="auto",
+            )
+            model.to(device)
+            model.eval()
+            receipt = build_trial_candidate_grid(
+                model,
+                base_checkpoint_dir=model_target,
+                diagnostic_run=identity,
+                diagnostic_records=diag_records,
+                output_dir=args.output_dir,
+                candidate_id=args.diagnostic_candidate_id,
+                expected_prompt_contexts=prompt_contexts,
+                alphas=alphas,
+                top_k_matrices=args.top_k_matrices,
+                top_k_columns=args.top_k_columns,
+                min_positive_columns=args.min_positive_columns,
+                include_norm_matched_controls=not args.no_norm_matched_controls,
+                control_seed=args.control_seed,
+                position_convention=args.position_convention,
+                include_post_recovery_clean=not args.no_post_recovery_clean,
+                balance_by=args.balance_by,
+                limits=limits,
+                dev_generations_dir=args.dev_generations_dir,
+            )
+            print(json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False))
         except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
             parser.error(str(error))
         return

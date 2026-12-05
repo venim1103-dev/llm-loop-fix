@@ -10,6 +10,7 @@ import tempfile
 from typing import Any, Callable, Sequence
 import unicodedata
 
+from .evaluation import build_math_prompt
 from .records import (
     BatchLimits,
     DatasetManifest,
@@ -182,11 +183,24 @@ def _build_local_tokenizer_renderer(
         token_ids = tokenizer.apply_chat_template(
             messages, tokenize=True, return_dict=False, add_generation_prompt=True, enable_thinking=True,
         )
+        if isinstance(token_ids, dict) or hasattr(token_ids, "get"):
+            token_ids = token_ids.get("input_ids")
         if not isinstance(token_ids, (list, tuple)) or not token_ids:
             raise ValueError("Tokenizer failed to render nonempty prompt token IDs")
         return tuple(int(tok) for tok in token_ids), thinking_open
 
     return render
+
+
+def _format_item_prompt_for_profile(identity: EvaluationRunIdentity, item: EvaluationItem) -> str:
+    if item.prompt is None or not item.prompt.strip():
+        raise ValueError(f"Item {item.item_id} requires a nonempty literal user prompt")
+    profile = identity.profile
+    if profile.task in ("math500", "gsm8k") and profile.prompt_template == "math_qwen_boxed_v1" and not item.instructions:
+        return build_math_prompt(item.prompt)
+    if profile.task == "ifeval" and profile.prompt_template == "ifeval_user_v1":
+        return item.prompt
+    raise ValueError(f"Unsupported task/prompt_template combination: {profile.task}/{profile.prompt_template}")
 
 
 def _render_and_write_run_bundle(
@@ -200,7 +214,8 @@ def _render_and_write_run_bundle(
     raw_contexts: dict[str, tuple[tuple[int, ...], bool]] = {}
     serializable_contexts: dict[str, list[Any]] = {}
     for item in identity.dataset.items:
-        token_ids, thinking_open = renderer(item.prompt)
+        formatted_prompt = _format_item_prompt_for_profile(identity, item)
+        token_ids, thinking_open = renderer(formatted_prompt)
         if not isinstance(token_ids, (list, tuple)) or not token_ids or any(type(t) is not int or t < 0 for t in token_ids):
             raise ValueError(f"Renderer returned invalid token IDs for item {item.item_id}")
         if type(thinking_open) is not bool:

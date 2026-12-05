@@ -134,16 +134,20 @@ jobs:
             /tmp/wheel-smoke/bin/llm-loop-fix prepare-clean-corpus --help
             /tmp/wheel-smoke/bin/llm-loop-fix grade-records --help
             /tmp/wheel-smoke/bin/llm-loop-fix measure-perplexity --help
+            /tmp/wheel-smoke/bin/llm-loop-fix localize-candidates --help
             /tmp/wheel-smoke/bin/llm-loop-fix select-development --help
             /tmp/wheel-smoke/bin/llm-loop-fix confirm-repair --help
             /tmp/wheel-smoke/bin/python -c '
           import llm_loop_fix
           from llm_loop_fix import (
               BUILTIN_MIT_CLEAN_ITEMS,
+              TRIAL_CHECKPOINT_SCHEMA,
               BatchLimits,
               admit_ngc_runtime,
+              build_trial_candidate_grid,
               evaluate_confirmation_gate,
               grade_and_observe_batch,
+              materialize_trial_checkpoint,
               prepare_clean_corpus,
               prepare_gsm8k_pilot,
               run_resumable_generation,
@@ -152,6 +156,7 @@ jobs:
           assert llm_loop_fix.__file__.startswith("/tmp/wheel-smoke/")
           assert BatchLimits.strict_default().max_samples == 16
           assert len(BUILTIN_MIT_CLEAN_ITEMS) == 32
+          assert TRIAL_CHECKPOINT_SCHEMA == "llm-loop-fix/unvalidated-trial-checkpoint/1"
           print("Wheel smoke passed:", llm_loop_fix.__file__)
           '
           )

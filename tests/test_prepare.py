@@ -213,3 +213,48 @@ def test_prepare_gsm8k_cli_pilot_and_train_splits(tmp_path, monkeypatch, capsys)
     assert splits_out["disjoint_verified"] is True
     for role in ("diagnostic", "development", "confirmation"):
         assert (splits_dir / role / "run.json").is_file()
+
+
+def test_prepare_wraps_math_qwen_boxed_v1_prompt_and_unwraps_batch_encoding(tmp_path, monkeypatch):
+    import types
+    from llm_loop_fix.evaluation import MATH_INSTRUCTION, build_math_prompt
+    import llm_loop_fix.prepare as prep_mod
+
+    src = tmp_path / "gsm8k_wrap.jsonl"
+    raw_q = "If a train travels 60 miles in 1 hour, how far in 2 hours?"
+    _write_gsm8k_rows(src, [(raw_q, "60 * 2 = 120.\n#### 120")])
+
+    seen_prompts: list[str] = []
+
+    def _recording_renderer(prompt: str) -> tuple[tuple[int, ...], bool]:
+        seen_prompts.append(prompt)
+        return _fake_renderer(prompt)
+
+    prepare_gsm8k_pilot(
+        src, tmp_path / "pilot_wrap", render_prompt_fn=_recording_renderer, item_count=1, seed=0,
+    )
+    assert len(seen_prompts) == 1
+    assert seen_prompts[0] == build_math_prompt(raw_q)
+    assert MATH_INSTRUCTION in seen_prompts[0]
+
+    # Verify _build_local_tokenizer_renderer unwraps BatchEncoding-like dict outputs.
+    class _FakeBatchEncodingTokenizer:
+        chat_template = "fake-template"
+
+        def apply_chat_template(self, messages, *, tokenize, **_kwargs):
+            if not tokenize:
+                return f"<|im_start|>user\n{messages[0]['content']}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+            return {"input_ids": [10, 20, 30]}
+
+    fake_tf = types.ModuleType("transformers")
+    fake_tf.AutoTokenizer = types.SimpleNamespace(
+        from_pretrained=lambda *_a, **_kw: _FakeBatchEncodingTokenizer()
+    )
+    tok_dir = tmp_path / "fake_tok"
+    tok_dir.mkdir()
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+    renderer = prep_mod._build_local_tokenizer_renderer(
+        tok_dir, expected_chat_template_sha256=hashlib.sha256(b"fake-template").hexdigest(),
+    )
+    assert renderer("hello") == ((10, 20, 30), True)
+

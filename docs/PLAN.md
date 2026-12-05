@@ -333,25 +333,39 @@ offline engineering increments are complete:
    GitHub Actions `::error::` annotation wrapper in
    [.github/scripts/run_with_annotations.py](../.github/scripts/run_with_annotations.py),
    and tests in [test_end_to_end_cli_bridge.py](../tests/test_end_to_end_cli_bridge.py).
+5. **GPU-readiness fixes + WP06→NGC unvalidated trial candidate materializer:**
+   fixed `math_qwen_boxed_v1` prompt wrapping (`build_math_prompt`) in
+   [prepare.py](../src/llm_loop_fix/prepare.py) and `BatchEncoding` unwrapping
+   in `prepare.py`/`runner.py`, added optional `--gpu-memory-utilization` and
+   `--enforce-eager` knobs to `admit-runtime` and `generate-records` in
+   [runner.py](../src/llm_loop_fix/runner.py) + [cli.py](../src/llm_loop_fix/cli.py),
+   and added byte-preserving unvalidated trial checkpoint staging
+   (`materialize_trial_checkpoint` in [manifest.py](../src/llm_loop_fix/manifest.py),
+   `build_trial_candidate_grid` in [verify.py](../src/llm_loop_fix/verify.py),
+   `localize-candidates` in [cli.py](../src/llm_loop_fix/cli.py)) that preserves
+   all untouched/MTP safetensors while keeping `export_validated_checkpoint` and
+   CLI `run` disabled.
 
 No dependency locks or experiment allowances changed.
 
-**Verification boundary (2026-12-05):** Increments 1–3 passed full GitHub
-Actions CI at commit `719a341` on `venim1103/llm-loop-fix` (Python 3.10 CPU +
-Python 3.12 CPU — 1,514 `pytest` tests, `ruff`, `shellcheck`, offline smoke —
-plus Wheel & Sdist Build Check and both `cpu`/`cu128` Container Images).
-Increment 4 pure-Python checks passed locally (`test_end_to_end_cli_bridge.py`,
-`test_prepare.py`, `test_wp07_selection.py`, `py_compile`, AST checks); full
-CI validation of Increment 4 (including `math-verify@0.9.0` grading of all 32
-built-in clean items and PyTorch `measure_recorded_clean_perplexity`) awaits
-push.
+**Verification boundary (2026-12-05):** Public `venim1103/llm-loop-fix` remains
+at commit `719a341` (2026-11-19 pre-increment baseline). Increments 1–5 live on
+the user's active private fork; pure-Python checks (`test_end_to_end_cli_bridge.py`,
+`test_prepare.py`, `test_wp07_selection.py`, `py_compile`, AST checks) passed
+locally in the bare-Python sandbox, while full GitHub Actions CI validation
+across Python 3.10/3.12 (`pytest` including PyTorch/safetensors/`math-verify`,
+`ruff`, `shellcheck`, offline smoke, and Wheel & Sdist packaging) awaits push of
+Increments 4–5.
 
 **Two-environment workflow (R06):** prepare frozen manifests via
 `prepare-gsm8k` and `prepare-clean-corpus`, verify the NGC container via
-`admit-runtime`, generate inside the NGC GPU container via `generate-records`
+`admit-runtime` (with `--gpu-memory-utilization` / `--enforce-eager` if needed
+for 12 GB VRAM), generate inside the NGC GPU container via `generate-records`
 (and optionally measure stored-dtype clean perplexity via `measure-perplexity`),
-and grade/select/confirm offline in the locked CPU environment via
-`grade-records --envelope profile`, `diagnose-records --envelope profile`,
+materialize unvalidated diagnostic trial candidates + norm-matched controls via
+`localize-candidates`, and grade/select/confirm offline in the locked CPU
+environment via `grade-records --envelope profile`,
+`diagnose-records --envelope profile`,
 `compare-records --envelope profile --allow-gsm8k-projection-bridge`,
 `select-development --envelope profile`, and `confirm-repair --envelope profile`.
 

@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Literal, Optional, Sequence, Set
 import math
 import hashlib
@@ -14,8 +15,13 @@ import torch.nn.functional as F
 
 from .detector import LoopAnalysis, NoEditDiagnosis, RepetitionSpec, TokenTailSpec, detect_loop_onset, diagnose_generation_batch, observe_generation_health
 from .evaluation import InstructionRegistry, _validate_grading_batch, evaluate_generation_batch
-from .localize import LocalizationReport, localize_loop_culprits
-from .patch import ModelBaseline, PatchConfig, PatchProposal, PatchResult, RestorationError, _tensor_sha256, _validate_patch_config, apply_patch_proposal, apply_surgical_patch, capture_model_baseline, freeze_patch_proposal, restore_weights
+from .localize import (
+    LocalizationReport,
+    build_norm_matched_random_column_control,
+    build_norm_matched_random_direction_control,
+    localize_loop_culprits,
+)
+from .patch import ModelBaseline, PatchBudget, PatchConfig, PatchProposal, PatchResult, RestorationError, _tensor_sha256, _validate_patch_config, apply_patch_proposal, apply_surgical_patch, capture_model_baseline, freeze_patch_proposal, restore_weights
 from .probe import ProbeCaptureBudget, collect_recorded_contrastive_activations, find_output_projections
 from .records import BatchLimits, EvaluationRunIdentity, GenerationRecord, pair_generation_records, record_to_json
 from .selection import (
@@ -1361,3 +1367,278 @@ def run_alpha_sweep(
         best_regressed_count=best.regressed_count,
         candidates=candidates,
     )
+
+
+def _alpha_slug(alpha: float) -> str:
+    return f"{float(alpha):.6g}".replace("-", "m").replace(".", "p")
+
+
+@torch.no_grad()
+def build_trial_candidate_grid(
+    model: nn.Module,
+    *,
+    base_checkpoint_dir: str | Path,
+    diagnostic_run: EvaluationRunIdentity,
+    diagnostic_records: Sequence[GenerationRecord],
+    output_dir: str | Path,
+    candidate_id: str,
+    expected_prompt_contexts: Dict[str, tuple[tuple[int, ...], bool]],
+    alphas: Sequence[float],
+    top_k_matrices: int = 2,
+    top_k_columns: int = 64,
+    min_positive_columns: int | None = None,
+    include_norm_matched_controls: bool = True,
+    control_seed: int = 0,
+    repetition_spec: RepetitionSpec | None = None,
+    tail_spec: TokenTailSpec | None = None,
+    probe_budget: ProbeCaptureBudget | None = None,
+    patch_budget: PatchBudget | None = None,
+    position_convention: Literal["observed_token", "predictive_next_token"] = "observed_token",
+    include_post_recovery_clean: bool = True,
+    balance_by: Literal["item", "sample"] = "item",
+    limits: BatchLimits | None = None,
+    dev_generations_dir: str = ".runs/wp07/dev",
+) -> Dict[str, object]:
+    """Localize on diagnostic records and materialize unvalidated trial checkpoints for NGC evaluation."""
+    if type(diagnostic_run) is not EvaluationRunIdentity or diagnostic_run.profile.track != "validated_repair":
+        raise ValueError("Trial candidate grid requires a frozen validated_repair diagnostic run")
+    if any(item.role != "diagnostic" for item in diagnostic_run.dataset.items):
+        raise ValueError("Trial candidate grid requires a pure diagnostic run manifest (zero leakage)")
+    if not isinstance(model, nn.Module) or any(m.training for m in model.modules()):
+        raise ValueError("Trial candidate grid requires an eval-mode model")
+    if type(include_norm_matched_controls) is not bool or type(include_post_recovery_clean) is not bool:
+        raise ValueError("include_norm_matched_controls and include_post_recovery_clean must be booleans")
+    if type(control_seed) is not int or control_seed < 0:
+        raise ValueError("control_seed must be a nonnegative integer")
+    if not alphas or len(alphas) > 16:
+        raise ValueError("alphas must contain between 1 and 16 positive floats")
+    if any(isinstance(a, bool) or not isinstance(a, (int, float)) or not math.isfinite(a) or float(a) <= 0.0 for a in alphas):
+        raise ValueError("All candidate alphas must be finite positive floats")
+    ordered_alphas = tuple(sorted(set(float(a) for a in alphas)))
+    if len(ordered_alphas) != len(alphas):
+        raise ValueError("Candidate alphas must be unique")
+
+    effective_limits = BatchLimits.for_run(diagnostic_run) if limits is None else limits
+    contexts = diagnostic_run.snapshot_prompt_contexts(expected_prompt_contexts, limits=effective_limits)
+    if contexts is None:
+        raise ValueError("Trial candidate grid requires complete pinned prompt contexts")
+
+    validated = diagnostic_run.validate_generations(
+        diagnostic_records,
+        candidate_id=candidate_id,
+        expected_prompt_contexts=contexts,
+        limits=effective_limits,
+    )
+    profile = diagnostic_run.profile
+    effective_rep_spec = (
+        repetition_spec
+        if repetition_spec is not None
+        else RepetitionSpec(max_tokens=max(9, min(profile.max_new_tokens, 32768)))
+    )
+    observed_records: list[GenerationRecord] = []
+    for rec in validated:
+        if rec.health is None or rec.health.repetition is None or (tail_spec is not None and rec.health.token_tail is None):
+            health = observe_generation_health(
+                rec,
+                thinking_required=profile.thinking,
+                repetition_spec=effective_rep_spec,
+                tail_spec=tail_spec,
+                profile=profile,
+            )
+            observed_records.append(replace(rec, health=health))
+        else:
+            observed_records.append(rec)
+
+    out_root = Path(output_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    diagnosis = diagnose_generation_batch(
+        diagnostic_run,
+        tuple(observed_records),
+        candidate_id=candidate_id,
+        expected_prompt_contexts=contexts,
+        limits=effective_limits,
+    )
+    observations = tuple(r.health.repetition for r in observed_records if r.health is not None)
+
+    def _emit_abstained(reason: str) -> Dict[str, object]:
+        receipt: Dict[str, object] = {
+            "schema_version": 1,
+            "record_type": "trial_candidate_grid_receipt",
+            "repair_acceptance_validated": False,
+            "outcome": "abstained",
+            "abstention_reason": reason,
+            "diagnostic_run_sha256": diagnostic_run.sha256,
+            "diagnosis_reasons": list(diagnosis.reasons),
+            "candidates": [],
+        }
+        (out_root / "trial_candidates_receipt.json").write_text(
+            json.dumps(receipt, indent=2, sort_keys=True, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        return receipt
+
+    if (
+        len(observations) != len(observed_records)
+        or any(obs is None or obs.status != "complete" for obs in observations)
+        or any(not r.generated_token_ids for r in observed_records)
+    ):
+        return _emit_abstained("baseline_repetition_unavailable")
+    if "literal_repetition_observed" not in diagnosis.reasons:
+        return _emit_abstained("no_literal_repetition")
+    if all(obs.spans for obs in observations if obs is not None):
+        return _emit_abstained("no_nonrepetitive_trajectory")
+
+    max_seq_len = max(len(r.prompt_token_ids) + len(r.generated_token_ids) for r in observed_records)
+    total_tokens = sum(len(r.prompt_token_ids) + len(r.generated_token_ids) for r in observed_records)
+    effective_probe_budget = (
+        probe_budget
+        if probe_budget is not None
+        else ProbeCaptureBudget(
+            max_sequences=max(16, len(observed_records)),
+            max_sequence_length=max(64, max_seq_len),
+            max_tokens_per_span=max(256, max_seq_len),
+            max_total_tokens=max(512, total_tokens),
+            max_activation_bytes=max(8192, total_tokens * 65536),
+        )
+    )
+    activations = collect_recorded_contrastive_activations(
+        model,
+        tuple(observed_records),
+        convention=position_convention,
+        capture_budget=effective_probe_budget,
+        include_post_recovery_clean=include_post_recovery_clean,
+        balance_by=balance_by,
+    )
+    resolved_min_pos = top_k_columns if min_positive_columns is None else min_positive_columns
+    localization = localize_loop_culprits(
+        model,
+        activations,
+        top_columns_per_matrix=top_k_columns,
+        min_positive_columns=resolved_min_pos,
+    )
+    if localization.abstained:
+        return _emit_abstained(localization.abstention_reason or "localization_abstained")
+
+    baseline = capture_model_baseline(model)
+    max_alpha = max(ordered_alphas)
+    effective_patch_budget = (
+        patch_budget
+        if patch_budget is not None
+        else PatchBudget(
+            max_alpha=max(max_alpha, 10.0),
+            max_matrices=max(top_k_matrices, 4),
+            max_columns_per_matrix=max(top_k_columns, 128),
+            max_touched_entries=max(1024 * 1024, top_k_matrices * top_k_columns * 16384),
+            max_bitwise_changed_entries=max(1024 * 1024, top_k_matrices * top_k_columns * 16384),
+            max_matrix_relative_frobenius_change=1.0,
+            max_model_relative_frobenius_change=1.0,
+        )
+    )
+    freeze_mode: Literal["top_k_columns", "declared_columns"] = (
+        "declared_columns" if min_positive_columns is not None else "top_k_columns"
+    )
+
+    from .manifest import materialize_trial_checkpoint
+
+    materialized: list[Dict[str, object]] = []
+    dev_template: list[Dict[str, object]] = []
+    trials_dir = out_root / "trials"
+    for idx, alpha in enumerate(ordered_alphas):
+        slug = _alpha_slug(alpha)
+        cfg = PatchConfig(
+            alpha=alpha,
+            top_k_matrices=top_k_matrices,
+            mode=freeze_mode,
+            top_k_columns=top_k_columns,
+            baseline=baseline,
+            budget=effective_patch_budget,
+        )
+        targeted_proposal = freeze_patch_proposal(localization, cfg)
+        arm_specs: list[tuple[str, Literal["targeted", "random_direction_control", "random_column_control"], PatchProposal, Dict[str, object]]] = [
+            (f"targeted_a{slug}", "targeted", targeted_proposal, {}),
+        ]
+        if include_norm_matched_controls:
+            dir_ctrl = build_norm_matched_random_direction_control(
+                model, targeted_proposal, seed=control_seed + 2 * idx,
+            )
+            col_ctrl = build_norm_matched_random_column_control(
+                model, targeted_proposal, seed=control_seed + 2 * idx + 1,
+            )
+            arm_specs.append((
+                f"ctrl_dir_a{slug}",
+                "random_direction_control",
+                dir_ctrl.control_proposal,
+                {
+                    "control_seed": control_seed + 2 * idx,
+                    "target_stored_frobenius_norm": dir_ctrl.target_stored_frobenius_norm,
+                    "control_stored_frobenius_norm": dir_ctrl.control_stored_frobenius_norm,
+                    "total_relative_error": dir_ctrl.total_relative_error,
+                },
+            ))
+            arm_specs.append((
+                f"ctrl_col_a{slug}",
+                "random_column_control",
+                col_ctrl.control_proposal,
+                {
+                    "control_seed": control_seed + 2 * idx + 1,
+                    "target_stored_frobenius_norm": col_ctrl.target_stored_frobenius_norm,
+                    "control_stored_frobenius_norm": col_ctrl.control_stored_frobenius_norm,
+                    "total_relative_error": col_ctrl.total_relative_error,
+                },
+            ))
+
+        for cand_id, arm_name, prop, extra_meta in arm_specs:
+            ckpt_dir = trials_dir / cand_id
+            trial_manifest = materialize_trial_checkpoint(
+                base_checkpoint_dir=base_checkpoint_dir,
+                proposal=prop,
+                output_dir=ckpt_dir,
+                candidate_id=cand_id,
+                arm=arm_name,
+                extra_metadata=extra_meta,
+            )
+            entry: Dict[str, object] = {
+                "candidate_id": cand_id,
+                "arm": arm_name,
+                "alpha": float(prop.alpha),
+                "proposal_sha256": prop.sha256,
+                "stored_delta_frobenius_norm": trial_manifest["stored_delta_frobenius_norm"],
+                "bitwise_changed_entries": trial_manifest["bitwise_changed_entries"],
+                "checkpoint_dir": str(ckpt_dir),
+                "trial_manifest_path": str(ckpt_dir / "trial_manifest.json"),
+                "trial_manifest_sha256": trial_manifest["manifest_sha256"],
+            }
+            if extra_meta:
+                entry["control_metrics"] = extra_meta
+            materialized.append(entry)
+            if arm_name == "targeted":
+                dev_template.append({
+                    "candidate_id": cand_id,
+                    "alpha": float(prop.alpha),
+                    "proposal_sha256": prop.sha256,
+                    "stored_delta_frobenius_norm": trial_manifest["stored_delta_frobenius_norm"],
+                    "generations_path": str(Path(dev_generations_dir) / f"{cand_id}.graded.jsonl"),
+                })
+
+    receipt: Dict[str, object] = {
+        "schema_version": 1,
+        "record_type": "trial_candidate_grid_receipt",
+        "repair_acceptance_validated": False,
+        "outcome": "materialized",
+        "diagnostic_run_sha256": diagnostic_run.sha256,
+        "baseline_sha256": baseline.sha256,
+        "diagnosis_reasons": list(diagnosis.reasons),
+        "localization_summary": localization.to_summary_dict(top_k=max(5, top_k_matrices)),
+        "development_candidates_template_path": str(out_root / "development_candidates.template.json"),
+        "candidates": materialized,
+    }
+    (out_root / "development_candidates.template.json").write_text(
+        json.dumps(dev_template, indent=2, sort_keys=True, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    (out_root / "trial_candidates_receipt.json").write_text(
+        json.dumps(receipt, indent=2, sort_keys=True, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    return receipt
+

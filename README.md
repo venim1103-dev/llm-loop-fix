@@ -130,14 +130,18 @@ quarantine checks, and deterministic `SHA-256(seed || item_id)` selection) and
 disjoint `diagnostic`, `development`, and `confirmation` manifests invariant to
 input row order). `prepare-clean-corpus` freezes a disjoint `clean_reference`
 preservation corpus (either the built-in 32-item MIT corpus or a custom MIT/CC0
-JSONL, quarantined against supplied run manifests). `admit-runtime` exits
-non-zero if checkpoint keysets, MTP counts, BF16 target dtypes, chat-template
-SHA-256, `<think>\n` opening, or live EOS stopping drift. `generate-records`
-validates existing checkpoint JSONL lines before resuming, refuses partial items
-or identity/prompt drift, and flushes/fsyncs completed chunks so interrupted runs
-resume cleanly. On the locked CPU leg, `grade-records` attaches health
-observations (`RepetitionSpec` + optional `TokenTailSpec`) and pinned
-`math-verify@0.9.0` grading to raw NGC JSONLs before `compare-records`,
+JSONL, quarantined against supplied run manifests). `admit-runtime` exits non-zero if checkpoint keysets, MTP counts, BF16 target
+dtypes, chat-template SHA-256, `<think>\n` opening, or live EOS stopping drift.
+Both `admit-runtime` and `generate-records` accept optional
+`--gpu-memory-utilization` and `--enforce-eager` flags for tight 12 GB VRAM /
+WSL2 hosts. `generate-records` validates existing checkpoint JSONL lines before
+resuming, refuses partial items or identity/prompt drift, and flushes/fsyncs
+completed chunks so interrupted runs resume cleanly. `localize-candidates`
+materializes unvalidated trial candidate checkpoints and post-cast Frobenius
+norm-matched controls from recorded `diagnostic` outputs while preserving all
+untouched/MTP safetensors byte-for-byte. On the locked CPU leg, `grade-records`
+attaches health observations (`RepetitionSpec` + optional `TokenTailSpec`) and
+pinned `math-verify@0.9.0` grading to raw NGC JSONLs before `compare-records`,
 `select-development`, and `confirm-repair`; `measure-perplexity` measures
 stored-dtype clean-reference perplexity for preservation gating
 (`export_validated_checkpoint` and `run` remain disabled). Live RTX A3000

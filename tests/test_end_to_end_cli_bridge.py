@@ -361,3 +361,27 @@ def test_builtin_mit_clean_items_grade_with_real_math_verify(tmp_path: Path):
     assert summary["counts"]["graded"] == 32
     assert summary["counts"]["correct"] == 32
     assert summary["counts"]["accuracy_graded"] == 1.0
+
+
+def test_runner_vllm_runtime_options_validation():
+    from llm_loop_fix.runner import _validate_vllm_runtime_options
+
+    assert _validate_vllm_runtime_options(None, False) is None
+    assert _validate_vllm_runtime_options(0.8, True) is None
+    assert _validate_vllm_runtime_options(0.1, False) is None
+    assert _validate_vllm_runtime_options(0.98, True) is None
+
+    for bad_util in (0.05, 0.99, -0.5, float("nan"), float("inf"), True, "0.8"):
+        try:
+            _validate_vllm_runtime_options(bad_util, False)  # type: ignore[arg-type]
+            raise AssertionError(f"Expected ValueError for gpu_memory_utilization={bad_util!r}")
+        except ValueError:
+            pass
+
+    for bad_eager in (1, 0, "true", None):
+        try:
+            _validate_vllm_runtime_options(0.8, bad_eager)  # type: ignore[arg-type]
+            raise AssertionError(f"Expected ValueError for enforce_eager={bad_eager!r}")
+        except ValueError:
+            pass
+

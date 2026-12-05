@@ -204,8 +204,28 @@ def _default_inspect_tokenizer(checkpoint_path: Path) -> dict[str, Any]:
     }
 
 
+def _validate_vllm_runtime_options(
+    gpu_memory_utilization: float | None,
+    enforce_eager: bool,
+) -> None:
+    if type(enforce_eager) is not bool:
+        raise ValueError("enforce_eager must be a boolean")
+    if gpu_memory_utilization is not None:
+        if (
+            isinstance(gpu_memory_utilization, bool)
+            or not isinstance(gpu_memory_utilization, (int, float))
+            or not (0.1 <= float(gpu_memory_utilization) <= 0.98)
+        ):
+            raise ValueError("gpu_memory_utilization must be a finite float between 0.1 and 0.98")
+
+
 def _default_run_vllm_probe(
-    checkpoint_path: Path, expected_eos_token_ids: tuple[int, ...], probe_max_tokens: int,
+    checkpoint_path: Path,
+    expected_eos_token_ids: tuple[int, ...],
+    probe_max_tokens: int,
+    *,
+    gpu_memory_utilization: float | None = None,
+    enforce_eager: bool = False,
 ) -> dict[str, Any]:
     from transformers import AutoTokenizer
     from vllm import LLM, SamplingParams
@@ -218,13 +238,20 @@ def _default_run_vllm_probe(
         add_generation_prompt=True,
         enable_thinking=True,
     )
-    llm = LLM(
-        model=os.fspath(checkpoint_path),
-        dtype="bfloat16",
-        max_model_len=max(512, len(prompt_token_ids) + probe_max_tokens + 64),
-        seed=0,
-        trust_remote_code=False,
-    )
+    if isinstance(prompt_token_ids, dict) or hasattr(prompt_token_ids, "get"):
+        prompt_token_ids = prompt_token_ids.get("input_ids")
+    llm_kwargs: dict[str, Any] = {
+        "model": os.fspath(checkpoint_path),
+        "dtype": "bfloat16",
+        "max_model_len": max(512, len(prompt_token_ids) + probe_max_tokens + 64),
+        "seed": 0,
+        "trust_remote_code": False,
+    }
+    if gpu_memory_utilization is not None:
+        llm_kwargs["gpu_memory_utilization"] = float(gpu_memory_utilization)
+    if enforce_eager:
+        llm_kwargs["enforce_eager"] = True
+    llm = LLM(**llm_kwargs)
     sampling = SamplingParams(
         n=1,
         temperature=0.0,
@@ -270,6 +297,8 @@ def admit_ngc_runtime(
     expected_target_dtype: str = QWEN35_EXPECTED_TARGET_DTYPE,
     expected_chat_template_sha256: str | None = SOURCE_CHAT_TEMPLATE_SHA256,
     probe_max_tokens: int = 16,
+    gpu_memory_utilization: float | None = None,
+    enforce_eager: bool = False,
     inspect_checkpoint_fn: Callable[[Path], dict[str, dict[str, Any]]] | None = None,
     inspect_tokenizer_fn: Callable[[Path], dict[str, Any]] | None = None,
     run_probe_fn: Callable[[Path, tuple[int, ...], int], dict[str, Any]] | None = None,
@@ -284,6 +313,7 @@ def admit_ngc_runtime(
         raise ValueError("expected_mtp_count must be a nonnegative integer")
     if type(probe_max_tokens) is not int or not 1 <= probe_max_tokens <= 256:
         raise ValueError("probe_max_tokens must be an integer between 1 and 256")
+    _validate_vllm_runtime_options(gpu_memory_utilization, enforce_eager)
     if expected_chat_template_sha256 is not None and (
         type(expected_chat_template_sha256) is not str
         or len(expected_chat_template_sha256) != 64
@@ -293,7 +323,17 @@ def admit_ngc_runtime(
 
     ckpt_inspector = inspect_safetensors_checkpoint if inspect_checkpoint_fn is None else inspect_checkpoint_fn
     tok_inspector = _default_inspect_tokenizer if inspect_tokenizer_fn is None else inspect_tokenizer_fn
-    probe_runner = _default_run_vllm_probe if run_probe_fn is None else run_probe_fn
+    if run_probe_fn is None:
+        def probe_runner(path: Path, eos_ids: tuple[int, ...], max_tok: int) -> dict[str, Any]:
+            return _default_run_vllm_probe(
+                path,
+                eos_ids,
+                max_tok,
+                gpu_memory_utilization=gpu_memory_utilization,
+                enforce_eager=enforce_eager,
+            )
+    else:
+        probe_runner = run_probe_fn
     env_collector = _default_runtime_env if runtime_env_fn is None else runtime_env_fn
 
     reasons: list[str] = []
@@ -385,18 +425,27 @@ class _BoundVllmOutput:
 
 
 def _build_default_vllm_batch_fn(
-    model_path: Path, run_identity: EvaluationRunIdentity,
+    model_path: Path,
+    run_identity: EvaluationRunIdentity,
+    *,
+    gpu_memory_utilization: float | None = None,
+    enforce_eager: bool = False,
 ) -> Callable[[tuple[tuple[EvaluationItem, str, tuple[int, ...]], ...], dict[str, Any]], Sequence[VllmRequestOutput]]:
     from vllm import LLM, SamplingParams
 
     profile = run_identity.profile
-    llm = LLM(
-        model=os.fspath(model_path),
-        dtype=profile.dtype,
-        max_model_len=profile.max_model_len,
-        seed=profile.engine_seed,
-        trust_remote_code=False,
-    )
+    llm_kwargs: dict[str, Any] = {
+        "model": os.fspath(model_path),
+        "dtype": profile.dtype,
+        "max_model_len": profile.max_model_len,
+        "seed": profile.engine_seed,
+        "trust_remote_code": False,
+    }
+    if gpu_memory_utilization is not None:
+        llm_kwargs["gpu_memory_utilization"] = float(gpu_memory_utilization)
+    if enforce_eager:
+        llm_kwargs["enforce_eager"] = True
+    llm = LLM(**llm_kwargs)
 
     def generate_chunk(
         requests: tuple[tuple[EvaluationItem, str, tuple[int, ...]], ...],
@@ -498,6 +547,8 @@ def run_resumable_generation(
     chunk_size: int = 8,
     limits: BatchLimits | None = None,
     model_path: str | Path | None = None,
+    gpu_memory_utilization: float | None = None,
+    enforce_eager: bool = False,
     generate_batch_fn: Callable[
         [tuple[tuple[EvaluationItem, str, tuple[int, ...]], ...], dict[str, Any]],
         Sequence[VllmRequestOutput],
@@ -512,6 +563,7 @@ def run_resumable_generation(
         raise ValueError("candidate_id must be nonempty and at most 256 UTF-8 bytes")
     if type(chunk_size) is not int or not 1 <= chunk_size <= 256:
         raise ValueError("chunk_size must be an integer between 1 and 256")
+    _validate_vllm_runtime_options(gpu_memory_utilization, enforce_eager)
     effective_limits = BatchLimits.for_run(run_identity) if limits is None else limits
     if type(effective_limits) is not BatchLimits:
         raise ValueError("Resumable generation limits must be a BatchLimits instance")
@@ -575,7 +627,12 @@ def run_resumable_generation(
         if generate_batch_fn is None:
             if model_path is None:
                 raise ValueError("model_path is required when using the default vLLM backend")
-            batch_fn = _build_default_vllm_batch_fn(Path(model_path), run_identity)
+            batch_fn = _build_default_vllm_batch_fn(
+                Path(model_path),
+                run_identity,
+                gpu_memory_utilization=gpu_memory_utilization,
+                enforce_eager=enforce_eager,
+            )
         else:
             batch_fn = generate_batch_fn
 
