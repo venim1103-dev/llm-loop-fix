@@ -344,6 +344,51 @@ except Exception:
 PY
 }
 
+confirmation_report_matches() {
+    local conf_path=$1
+    local sel_path=$2
+    local expected_dev_sha=$3
+    local expected_conf_sha=$4
+    local expected_clean_sha=$5
+    [[ -s "$conf_path" && -s "$sel_path" ]] || return 1
+    "$CPU_PYTHON" - "$conf_path" "$sel_path" "$expected_dev_sha" "$expected_conf_sha" "$expected_clean_sha" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+conf_path, sel_path, expected_dev_sha, expected_conf_sha, expected_clean_sha = sys.argv[1:6]
+try:
+    sel = json.loads(Path(sel_path).read_text(encoding="utf-8"))
+    conf = json.loads(Path(conf_path).read_text(encoding="utf-8"))
+    if sel.get("record_type") != "wp07_development_selection":
+        raise SystemExit(1)
+    if sel.get("outcome") != "selected":
+        raise SystemExit(1)
+    if conf.get("record_type") != "wp07_confirmation_report":
+        raise SystemExit(1)
+    sel_sha = sel.get("artifact_sha256")
+    sel_cand = sel.get("selected_candidate_id")
+    if not isinstance(sel_sha, str) or len(sel_sha) != 64 or not isinstance(sel_cand, str) or not sel_cand:
+        raise SystemExit(1)
+    if conf.get("selection_artifact_sha256") != sel_sha:
+        raise SystemExit(1)
+    if conf.get("selected_candidate_id") != sel_cand:
+        raise SystemExit(1)
+    if sel.get("development_run_sha256") != expected_dev_sha:
+        raise SystemExit(1)
+    if conf.get("development_run_sha256") != expected_dev_sha:
+        raise SystemExit(1)
+    if conf.get("confirmation_run_sha256") != expected_conf_sha:
+        raise SystemExit(1)
+    if expected_clean_sha and conf.get("clean_run_sha256") != expected_clean_sha:
+        raise SystemExit(1)
+except SystemExit:
+    raise
+except Exception:
+    raise SystemExit(1)
+PY
+}
+
 generate_and_grade_split() {
     local split_rel=$1
     local run_sha=$2
@@ -712,6 +757,12 @@ stage_select() {
     printf '[WP07 Stage 3] Running WP07 select-development -> %s\n' "$SELECTION_JSON"
     run_cpu_cli "${sel_args[@]}"
 
+    local conf_sha_for_check
+    conf_sha_for_check=$(read_json_field "$SPLITS_RECEIPT" "artifacts.confirmation.run_sha256")
+    if [[ -f "$CONFIRMATION_JSON" ]] && ! confirmation_report_matches "$CONFIRMATION_JSON" "$SELECTION_JSON" "$dev_sha" "$conf_sha_for_check" "$clean_sha"; then
+        rm -f "$CONFIRMATION_JSON"
+    fi
+
     local cmp_args=(
         compare-causal-controls
         --dev-run-manifest "$SPLITS_DIR/development/run.json"
@@ -762,6 +813,7 @@ stage_confirm() {
     local sel_outcome
     sel_outcome=$(read_json_field "$SELECTION_JSON" "outcome")
     if [[ "$sel_outcome" != "selected" ]]; then
+        rm -f "$CONFIRMATION_JSON"
         printf '[WP07 Stage 4] Development selection outcome=%s; confirmation holdout remains untouched.\n' "$sel_outcome"
         build_consolidated_summary
         return 0
@@ -833,7 +885,13 @@ stage_confirm() {
 stage_prune() {
     require_file "trial receipt" "$TRIAL_RECEIPT"
     local protect_id=""
-    if [[ -f "$SELECTION_JSON" && ! -f "$CONFIRMATION_JSON" ]]; then
+    local b_dev_sha="" b_conf_sha="" b_clean_sha=""
+    if [[ -f "$BUDGET_CONTRACT" ]]; then
+        b_dev_sha=$(read_json_field "$BUDGET_CONTRACT" "development_run_sha256" 2>/dev/null || printf '')
+        b_conf_sha=$(read_json_field "$BUDGET_CONTRACT" "confirmation_run_sha256" 2>/dev/null || printf '')
+        b_clean_sha=$(read_json_field "$BUDGET_CONTRACT" "clean_run_sha256" 2>/dev/null || printf '')
+    fi
+    if [[ -f "$SELECTION_JSON" ]] && ! confirmation_report_matches "$CONFIRMATION_JSON" "$SELECTION_JSON" "$b_dev_sha" "$b_conf_sha" "$b_clean_sha"; then
         protect_id=$(read_json_field "$SELECTION_JSON" "selected_candidate_id")
     fi
     local line cand_id
@@ -849,6 +907,10 @@ build_consolidated_summary() {
     if [[ ! -f "$BUDGET_CONTRACT" || ! -f "$TRIAL_RECEIPT" ]]; then
         return 0
     fi
+    local b_dev_sha b_conf_sha b_clean_sha
+    b_dev_sha=$(read_json_field "$BUDGET_CONTRACT" "development_run_sha256" 2>/dev/null || printf '')
+    b_conf_sha=$(read_json_field "$BUDGET_CONTRACT" "confirmation_run_sha256" 2>/dev/null || printf '')
+    b_clean_sha=$(read_json_field "$BUDGET_CONTRACT" "clean_run_sha256" 2>/dev/null || printf '')
     local sum_args=(
         summarize-discovery
         --budget-contract "$BUDGET_CONTRACT"
@@ -859,7 +921,9 @@ build_consolidated_summary() {
     [[ -f "$ADMISSION_RECEIPT_PATH" ]] && sum_args+=(--admission-receipt "$ADMISSION_RECEIPT_PATH")
     [[ -f "$CAUSAL_JSON" ]] && sum_args+=(--causal-report "$CAUSAL_JSON")
     [[ -f "$SELECTION_JSON" ]] && sum_args+=(--selection-artifact "$SELECTION_JSON")
-    [[ -f "$CONFIRMATION_JSON" ]] && sum_args+=(--confirmation-report "$CONFIRMATION_JSON")
+    if confirmation_report_matches "$CONFIRMATION_JSON" "$SELECTION_JSON" "$b_dev_sha" "$b_conf_sha" "$b_clean_sha"; then
+        sum_args+=(--confirmation-report "$CONFIRMATION_JSON")
+    fi
 
     local f
     while IFS= read -r f; do

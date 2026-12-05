@@ -957,3 +957,96 @@ def test_runner_telemetry_is_completed_binds_identity_and_raw_records(tmp_path: 
     raw_path.write_text(rec_a + '\n{"broken', encoding="utf-8")
     for script in scripts:
         assert _run_check(script) != 0
+
+
+def test_runner_confirmation_report_matches_binds_selection_and_runs(tmp_path: Path):
+    """Both runner scripts must reject stale confirmation_report.json when selection or run hashes differ."""
+    import re
+    import subprocess
+
+    dev_sha = "1" * 64
+    conf_sha = "2" * 64
+    clean_sha = "3" * 64
+    sel_sha = "4" * 64
+    stale_sha = "5" * 64
+
+    sel_path = tmp_path / "selection_artifact.json"
+    conf_path = tmp_path / "confirmation_report.json"
+
+    def _write_sel(*, outcome: str = "selected", artifact_sha: str = sel_sha, cand: str | None = "targeted_a1") -> None:
+        sel_path.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "record_type": "wp07_development_selection",
+                "outcome": outcome,
+                "artifact_sha256": artifact_sha,
+                "development_run_sha256": dev_sha,
+                "selected_candidate_id": cand,
+            })
+            + "\n",
+            encoding="utf-8",
+        )
+
+    def _write_conf(
+        *,
+        selection_sha: str = sel_sha,
+        cand: str = "targeted_a1",
+        c_dev_sha: str = dev_sha,
+        c_conf_sha: str = conf_sha,
+        c_clean_sha: str = clean_sha,
+    ) -> None:
+        conf_path.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "record_type": "wp07_confirmation_report",
+                "selection_artifact_sha256": selection_sha,
+                "selected_candidate_id": cand,
+                "development_run_sha256": c_dev_sha,
+                "confirmation_run_sha256": c_conf_sha,
+                "clean_run_sha256": c_clean_sha,
+                "outcome": "confirmed",
+            })
+            + "\n",
+            encoding="utf-8",
+        )
+
+    def _run_check(script_path: Path) -> int:
+        text = script_path.read_text(encoding="utf-8")
+        match = re.search(r"(confirmation_report_matches\(\) \{.*?\n\})", text, flags=re.DOTALL)
+        assert match is not None, f"confirmation_report_matches missing from {script_path}"
+        harness = (
+            "set -euo pipefail\n"
+            f"PYTHON_BIN={json.dumps(sys.executable)}\n"
+            f"CPU_PYTHON={json.dumps(sys.executable)}\n"
+            f"{match.group(1)}\n"
+            f"confirmation_report_matches {json.dumps(str(conf_path))} {json.dumps(str(sel_path))} "
+            f"{json.dumps(dev_sha)} {json.dumps(conf_sha)} {json.dumps(clean_sha)}\n"
+        )
+        return subprocess.run(["bash", "-c", harness], capture_output=True, text=True, check=False).returncode
+
+    scripts = (_RUNNER_SCRIPT, _REPO_ROOT / "scripts" / "run_wp07_discovery.sh")
+
+    # 1. Exact matching selection + confirmation report passes
+    _write_sel()
+    _write_conf()
+    for script in scripts:
+        assert _run_check(script) == 0
+
+    # 2. Current selection is no_patch -> stale confirmation report is rejected
+    _write_sel(outcome="no_patch", cand=None)
+    for script in scripts:
+        assert _run_check(script) != 0
+
+    # 3. Current selection is selected with a new artifact_sha256 -> stale confirmation report is rejected
+    _write_sel(outcome="selected", artifact_sha=sel_sha, cand="targeted_a1")
+    _write_conf(selection_sha=stale_sha)
+    for script in scripts:
+        assert _run_check(script) != 0
+
+    # 4. Mismatched confirmation_run_sha256 or clean_run_sha256 is rejected
+    _write_conf(c_conf_sha="9" * 64)
+    for script in scripts:
+        assert _run_check(script) != 0
+    _write_conf(c_clean_sha="8" * 64)
+    for script in scripts:
+        assert _run_check(script) != 0

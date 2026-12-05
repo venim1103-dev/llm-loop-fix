@@ -668,3 +668,106 @@ def test_summarize_wp07_discovery_abstained_and_confirmed(tmp_path: Path, monkey
     native_md_text = native_sum_md.read_text(encoding="utf-8")
     assert "native:strict-bf16:vllm:0.10.0" in native_md_text
     assert "**NGC Image**" not in native_md_text
+
+
+def test_summarize_wp07_discovery_refuses_stale_or_mismatched_confirmation_report(tmp_path: Path):
+    dev_sha = "1" * 64
+    conf_sha = "2" * 64
+    clean_sha = "3" * 64
+    sel_sha = "4" * 64
+    stale_sel_sha = "5" * 64
+
+    budget_path = tmp_path / "budget.json"
+    budget_path.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "record_type": "wp07_discovery_budget_contract",
+            "experiment_id": "wp07-bind-test",
+            "gpu_target": "NVIDIA L4",
+            "ngc_image": None,
+            "runtime_label": "native:strict-bf16:vllm:0.10.0",
+            "development_run_sha256": dev_sha,
+            "confirmation_run_sha256": conf_sha,
+            "clean_run_sha256": clean_sha,
+        }),
+        encoding="utf-8",
+    )
+    trial_path = tmp_path / "trial.json"
+    trial_path.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "record_type": "trial_candidate_grid_receipt",
+            "outcome": "materialized",
+            "candidates": [{"candidate_id": "targeted_a1", "arm": "targeted"}],
+        }),
+        encoding="utf-8",
+    )
+    stale_conf = tmp_path / "confirmation_report.json"
+    stale_conf.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "record_type": "wp07_confirmation_report",
+            "selection_artifact_sha256": stale_sel_sha,
+            "development_run_sha256": dev_sha,
+            "confirmation_run_sha256": conf_sha,
+            "clean_run_sha256": clean_sha,
+            "selected_candidate_id": "targeted_a1",
+            "outcome": "confirmed",
+            "failure_reasons": [],
+        }),
+        encoding="utf-8",
+    )
+
+    # 1. Selection outcome == no_patch refuses stale confirmation report
+    no_patch_sel = tmp_path / "sel_no_patch.json"
+    no_patch_sel.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "record_type": "wp07_development_selection",
+            "artifact_sha256": sel_sha,
+            "development_run_sha256": dev_sha,
+            "outcome": "no_patch",
+            "selected_candidate_id": None,
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="outcome is 'no_patch'"):
+        summarize_wp07_discovery(
+            budget_contract_path=budget_path,
+            trial_receipt_path=trial_path,
+            selection_artifact_path=no_patch_sel,
+            confirmation_report_path=stale_conf,
+            output_json_path=tmp_path / "out_err.json",
+        )
+    # Without stale confirmation report, summary cleanly reports development_no_patch
+    clean_no_patch = summarize_wp07_discovery(
+        budget_contract_path=budget_path,
+        trial_receipt_path=trial_path,
+        selection_artifact_path=no_patch_sel,
+        output_json_path=tmp_path / "out_no_patch.json",
+    )
+    assert clean_no_patch["overall_outcome"] == "development_no_patch"
+    assert clean_no_patch["confirmation_outcome"] == "not_run"
+
+    # 2. Selection outcome == selected refuses confirmation report from a different selection artifact
+    selected_sel = tmp_path / "sel_selected.json"
+    selected_sel.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "record_type": "wp07_development_selection",
+            "artifact_sha256": sel_sha,
+            "development_run_sha256": dev_sha,
+            "outcome": "selected",
+            "selected_candidate_id": "targeted_a1",
+            "selected_alpha": 1.0,
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="selection_artifact_sha256"):
+        summarize_wp07_discovery(
+            budget_contract_path=budget_path,
+            trial_receipt_path=trial_path,
+            selection_artifact_path=selected_sel,
+            confirmation_report_path=stale_conf,
+            output_json_path=tmp_path / "out_err2.json",
+        )

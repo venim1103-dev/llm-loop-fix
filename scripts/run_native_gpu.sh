@@ -217,6 +217,51 @@ except Exception:
 PY
 }
 
+confirmation_report_matches() {
+    local conf_path=$1
+    local sel_path=$2
+    local expected_dev_sha=$3
+    local expected_conf_sha=$4
+    local expected_clean_sha=$5
+    [[ -s "$conf_path" && -s "$sel_path" ]] || return 1
+    "$PYTHON_BIN" - "$conf_path" "$sel_path" "$expected_dev_sha" "$expected_conf_sha" "$expected_clean_sha" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+conf_path, sel_path, expected_dev_sha, expected_conf_sha, expected_clean_sha = sys.argv[1:6]
+try:
+    sel = json.loads(Path(sel_path).read_text(encoding="utf-8"))
+    conf = json.loads(Path(conf_path).read_text(encoding="utf-8"))
+    if sel.get("record_type") != "wp07_development_selection":
+        raise SystemExit(1)
+    if sel.get("outcome") != "selected":
+        raise SystemExit(1)
+    if conf.get("record_type") != "wp07_confirmation_report":
+        raise SystemExit(1)
+    sel_sha = sel.get("artifact_sha256")
+    sel_cand = sel.get("selected_candidate_id")
+    if not isinstance(sel_sha, str) or len(sel_sha) != 64 or not isinstance(sel_cand, str) or not sel_cand:
+        raise SystemExit(1)
+    if conf.get("selection_artifact_sha256") != sel_sha:
+        raise SystemExit(1)
+    if conf.get("selected_candidate_id") != sel_cand:
+        raise SystemExit(1)
+    if sel.get("development_run_sha256") != expected_dev_sha:
+        raise SystemExit(1)
+    if conf.get("development_run_sha256") != expected_dev_sha:
+        raise SystemExit(1)
+    if conf.get("confirmation_run_sha256") != expected_conf_sha:
+        raise SystemExit(1)
+    if expected_clean_sha and conf.get("clean_run_sha256") != expected_clean_sha:
+        raise SystemExit(1)
+except SystemExit:
+    raise
+except Exception:
+    raise SystemExit(1)
+PY
+}
+
 detect_backend_version() {
     local backend_name=$1
     "$PYTHON_BIN" - "$backend_name" <<'PY'
@@ -744,6 +789,10 @@ PY
     sel_outcome=$(read_json_field "$sel_json" "outcome")
     winner_id=$(read_json_field "$sel_json" "selected_candidate_id")
 
+    if [[ -f "$conf_json" ]] && ! confirmation_report_matches "$conf_json" "$sel_json" "$dev_sha" "$conf_sha" "$clean_sha"; then
+        rm -f "$conf_json"
+    fi
+
     if [[ "$CLEANUP_POLICY" != "keep_all" ]]; then
         while IFS= read -r line; do
             [[ -z "$line" ]] && continue
@@ -850,7 +899,7 @@ PY
         --output-json "$RUN_DIR/wp07_discovery_summary.json"
         --output-md "$RUN_DIR/wp07_discovery_summary.md"
     )
-    if [[ -f "$conf_json" ]]; then
+    if confirmation_report_matches "$conf_json" "$sel_json" "$dev_sha" "$conf_sha" "$clean_sha"; then
         sum_args+=(--confirmation-report "$conf_json")
     fi
     local f
