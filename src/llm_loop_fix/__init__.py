@@ -4,9 +4,16 @@ from importlib import import_module as _import_module
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from . import detector as detector, localize as localize, manifest as manifest, patch as patch, prepare as prepare, probe as probe, records as records, runner as runner, verify as verify
+    from . import detector as detector, localize as localize, manifest as manifest, patch as patch, prepare as prepare, probe as probe, records as records, runner as runner, selection as selection, verify as verify
     from .detector import LoopAnalysis, detect_loop_onset
-    from .localize import CulpritMatrix, LocalizationReport, localize_loop_culprits
+    from .localize import (
+        CulpritMatrix,
+        LocalizationReport,
+        NormMatchedControlResult,
+        build_norm_matched_random_column_control,
+        build_norm_matched_random_direction_control,
+        localize_loop_culprits,
+    )
     from .manifest import (
         MANIFEST_SCHEMA,
         build_edit_manifest,
@@ -45,6 +52,20 @@ if TYPE_CHECKING:
         admit_ngc_runtime,
         run_resumable_generation,
     )
+    from .selection import (
+        CandidateDecision,
+        CandidateSelectionSpec,
+        ConfirmationPolicy,
+        ConfirmationReport,
+        DevelopmentSelectionPolicy,
+        FrozenSelectionArtifact,
+        ProblemClusteredStats,
+        compute_problem_clustered_stats,
+        evaluate_confirmation_gate,
+        select_development_candidate,
+        student_t_cdf,
+        student_t_quantile,
+    )
     from .verify import SweepCandidate, SweepResult, patch_trial, run_alpha_sweep, run_recorded_alpha_sweep
 
 __all__ = [
@@ -54,6 +75,9 @@ __all__ = [
     "collect_contrastive_activations",
     "CulpritMatrix",
     "LocalizationReport",
+    "NormMatchedControlResult",
+    "build_norm_matched_random_direction_control",
+    "build_norm_matched_random_column_control",
     "localize_loop_culprits",
     "BaselineTensorIdentity",
     "ModelBaseline",
@@ -91,6 +115,18 @@ __all__ = [
     "prepare_gsm8k_pilot",
     "prepare_gsm8k_train_splits",
     "run_recorded_alpha_sweep",
+    "ProblemClusteredStats",
+    "DevelopmentSelectionPolicy",
+    "CandidateSelectionSpec",
+    "CandidateDecision",
+    "FrozenSelectionArtifact",
+    "ConfirmationPolicy",
+    "ConfirmationReport",
+    "student_t_cdf",
+    "student_t_quantile",
+    "compute_problem_clustered_stats",
+    "select_development_candidate",
+    "evaluate_confirmation_gate",
 ]
 
 _EXPORT_MODULES = {
@@ -100,6 +136,9 @@ _EXPORT_MODULES = {
     "collect_contrastive_activations": "probe",
     "CulpritMatrix": "localize",
     "LocalizationReport": "localize",
+    "NormMatchedControlResult": "localize",
+    "build_norm_matched_random_direction_control": "localize",
+    "build_norm_matched_random_column_control": "localize",
     "localize_loop_culprits": "localize",
     "BaselineTensorIdentity": "patch",
     "ModelBaseline": "patch",
@@ -137,6 +176,18 @@ _EXPORT_MODULES = {
     "prepare_gsm8k_pilot": "prepare",
     "prepare_gsm8k_train_splits": "prepare",
     "run_recorded_alpha_sweep": "verify",
+    "ProblemClusteredStats": "selection",
+    "DevelopmentSelectionPolicy": "selection",
+    "CandidateSelectionSpec": "selection",
+    "CandidateDecision": "selection",
+    "FrozenSelectionArtifact": "selection",
+    "ConfirmationPolicy": "selection",
+    "ConfirmationReport": "selection",
+    "student_t_cdf": "selection",
+    "student_t_quantile": "selection",
+    "compute_problem_clustered_stats": "selection",
+    "select_development_candidate": "selection",
+    "evaluate_confirmation_gate": "selection",
 }
 _SUBMODULES = frozenset(_EXPORT_MODULES.values())
 

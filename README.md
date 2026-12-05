@@ -133,8 +133,10 @@ counts, BF16 target dtypes, chat-template SHA-256, `<think>\n` opening, or live
 EOS stopping drift. `generate-records` validates existing checkpoint JSONL lines
 before resuming, refuses partial items or identity/prompt drift, and
 flushes/fsyncs completed chunks so interrupted runs resume cleanly before
-offline CPU grading via `compare-records`. Live RTX A3000 admission and pilot
-execution remain pending.
+offline CPU grading via `compare-records`, development selection via
+`select-development`, and calibrated problem-clustered confirmation via
+`confirm-repair` (`export_validated_checkpoint` and `run` remain disabled). Live
+RTX A3000 admission and pilot execution remain pending.
 
 ## Implementation Owners
 
@@ -147,9 +149,10 @@ The separate [replay utility](src/llm_loop_fix/replay.py) reconstructs the pinne
 | [runner.py](src/llm_loop_fix/runner.py) | NGC runtime admission checks and resumable vLLM generation runner |
 | [detector.py](src/llm_loop_fix/detector.py) | Independent generation-health observations and calibrated spans |
 | [probe.py](src/llm_loop_fix/probe.py) | Explicit model adapters and bounded matched-context statistics |
-| [localize.py](src/llm_loop_fix/localize.py) | Candidate directions, signed attribution, controls, and abstention |
+| [localize.py](src/llm_loop_fix/localize.py) | Candidate directions, signed attribution, post-cast norm-matched controls, and abstention |
 | [patch.py](src/llm_loop_fix/patch.py) | Validated numerical edits, actual-dtype auditing, and exact rollback |
-| [verify.py](src/llm_loop_fix/verify.py) | Complete paired utility evaluation, frozen selection, and preservation |
+| [selection.py](src/llm_loop_fix/selection.py) | Pure-Python WP07 development selection, calibrated problem-clustered confirmation, and preservation gating |
+| [verify.py](src/llm_loop_fix/verify.py) | Complete paired utility evaluation, norm-certified control auditing, and transactional trials |
 | [manifest.py](src/llm_loop_fix/manifest.py) | Strict provenance bound to the actual accepted artifact |
 | [cli.py](src/llm_loop_fix/cli.py) | Structured profiles/records, explicit outcomes, and atomic orchestration |
 | [test_pipeline.py](tests/test_pipeline.py) | Synthetic numerical/lifecycle checks, distinct from empirical repair evidence |

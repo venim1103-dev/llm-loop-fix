@@ -29,6 +29,14 @@ from .runner import (
     admit_ngc_runtime,
     run_resumable_generation,
 )
+from .selection import (
+    CandidateSelectionSpec,
+    ConfirmationPolicy,
+    DevelopmentSelectionPolicy,
+    FrozenSelectionArtifact,
+    evaluate_confirmation_gate,
+    select_development_candidate,
+)
 
 _MAX_PROFILE_MANIFEST_BYTES = 64 * 1048576
 
@@ -89,6 +97,34 @@ def _parse_eos_ids(raw: str) -> tuple[int, ...]:
     if any(value < 0 for value in values) or len(set(values)) != len(values):
         raise ValueError("Expected unique nonnegative integer EOS token IDs")
     return values
+
+
+def _write_json_atomic(path: str, text: str) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+    with open(tmp_path, "wb") as handle:
+        handle.write(text.encode("utf-8"))
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp_path, target)
+
+
+def _load_run_manifest(
+    path: str,
+    expected_sha256: str,
+    *,
+    envelope: str,
+) -> tuple[EvaluationRunIdentity, BatchLimits | None]:
+    manifest_budget = _MAX_PROFILE_MANIFEST_BYTES if envelope == "profile" else 1048576
+    run_text = _read_record_input(path, manifest_budget)
+    identity = EvaluationRunIdentity.from_json(
+        run_text, expected_sha256=expected_sha256, max_bytes=manifest_budget,
+    )
+    limits = BatchLimits.for_run(identity) if envelope == "profile" else None
+    if limits is not None and len(run_text.encode("utf-8")) > limits.max_run_manifest_bytes:
+        raise ValueError("Recorded input exceeds its byte budget")
+    return identity, limits
 
 
 def load_prompts(path: str) -> List[str]:
@@ -199,6 +235,67 @@ def main() -> None:
     prep.add_argument("--quarantined-prompt-sha256", action="append", default=[])
     prep.add_argument("--quarantined-normalized-prompt-sha256", action="append", default=[])
 
+    sel = subparsers.add_parser(
+        "select-development",
+        help="Deterministic WP07 development selection over pinned baseline and candidate JSONLs",
+    )
+    sel.add_argument("--run-manifest", required=True)
+    sel.add_argument("--expected-run-sha256", required=True)
+    sel.add_argument("--baseline-candidate-id", required=True)
+    sel.add_argument("--baseline-generations", required=True)
+    sel.add_argument(
+        "--candidates-json",
+        required=True,
+        help="JSON list of {candidate_id, alpha, generations_path, proposal_sha256?, stored_delta_frobenius_norm?, clean_perplexity?}",
+    )
+    sel.add_argument("--expected-prompt-contexts")
+    sel.add_argument("--expected-prompt-contexts-sha256")
+    sel.add_argument("--envelope", choices=("strict", "profile"), default="strict")
+    sel.add_argument("--baseline-clean-perplexity", type=float)
+    sel.add_argument("--min-net-accuracy-gain", type=float, default=0.0)
+    sel.add_argument("--max-correctness-regression-rate", type=float, default=0.05)
+    sel.add_argument("--max-usability-regressions", type=int, default=0)
+    sel.add_argument("--max-new-tail-degenerations", type=int, default=0)
+    sel.add_argument("--allow-unavailable-tail-health", action="store_true")
+    sel.add_argument("--require-clean-perplexity", action="store_true")
+    sel.add_argument("--max-clean-perplexity-ratio", type=float, default=1.25)
+    sel.add_argument("--output-json", help="Optional atomic output path for the FrozenSelectionArtifact JSON")
+
+    conf = subparsers.add_parser(
+        "confirm-repair",
+        help="Calibrated WP07 problem-clustered confirmation and clean-preservation gate (export remains disabled)",
+    )
+    conf.add_argument("--selection-artifact", required=True)
+    conf.add_argument("--expected-selection-sha256", required=True)
+    conf.add_argument("--development-run-manifest", required=True)
+    conf.add_argument("--expected-development-run-sha256", required=True)
+    conf.add_argument("--confirmation-run-manifest", required=True)
+    conf.add_argument("--expected-confirmation-run-sha256", required=True)
+    conf.add_argument("--confirmation-baseline-generations", required=True)
+    conf.add_argument("--confirmation-candidate-generations", required=True)
+    conf.add_argument("--confirmation-prompt-contexts")
+    conf.add_argument("--confirmation-prompt-contexts-sha256")
+    conf.add_argument("--clean-run-manifest")
+    conf.add_argument("--expected-clean-run-sha256")
+    conf.add_argument("--clean-baseline-generations")
+    conf.add_argument("--clean-candidate-generations")
+    conf.add_argument("--clean-prompt-contexts")
+    conf.add_argument("--clean-prompt-contexts-sha256")
+    conf.add_argument("--baseline-clean-perplexity", type=float)
+    conf.add_argument("--candidate-clean-perplexity", type=float)
+    conf.add_argument("--envelope", choices=("strict", "profile"), default="strict")
+    conf.add_argument("--min-problems", type=int, default=32)
+    conf.add_argument("--min-ci-lower-bound", type=float, default=0.0)
+    conf.add_argument("--permutation-replicates", type=int, default=4096)
+    conf.add_argument("--permutation-seed", type=int, default=0)
+    conf.add_argument("--max-permutation-p-value", type=float, default=0.025)
+    conf.add_argument("--max-confirmation-new-tail-degenerations", type=int, default=0)
+    conf.add_argument("--allow-unavailable-tail-health", action="store_true")
+    conf.add_argument("--no-require-clean-preservation", action="store_true")
+    conf.add_argument("--require-clean-perplexity", action="store_true")
+    conf.add_argument("--max-clean-perplexity-ratio", type=float, default=1.25)
+    conf.add_argument("--output-json", help="Optional atomic output path for the ConfirmationReport JSON")
+
     for cmd in ("diagnose", "run"):
         sub = subparsers.add_parser(cmd)
         sub.add_argument("--model", required=True, help="Hugging Face model ID or path")
@@ -303,6 +400,165 @@ def main() -> None:
                     **common_kwargs,
                 )
             print(json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "select-development":
+        try:
+            if (args.expected_prompt_contexts is None) != (args.expected_prompt_contexts_sha256 is None):
+                raise ValueError("Expected prompt contexts require both file and SHA-256 arguments")
+            identity, limits = _load_run_manifest(
+                args.run_manifest, args.expected_run_sha256, envelope=args.envelope
+            )
+            prompt_contexts = None
+            if args.expected_prompt_contexts is not None:
+                prompt_contexts = _load_prompt_contexts(
+                    args.expected_prompt_contexts,
+                    args.expected_prompt_contexts_sha256,
+                    identity,
+                    limits=limits,
+                )
+            baseline = _read_generation_records(args.baseline_generations, limits=limits)
+            raw_specs = json.loads(
+                _read_record_input(args.candidates_json, 1048576),
+                object_pairs_hook=_unique_object,
+                parse_constant=_reject_constant,
+            )
+            if type(raw_specs) is not list or not raw_specs:
+                raise ValueError("candidates-json must be a nonempty JSON array")
+            candidates = []
+            for entry in raw_specs:
+                if type(entry) is not dict or "generations_path" not in entry:
+                    raise ValueError("Each candidate entry requires candidate_id, alpha, and generations_path")
+                gen_path = entry["generations_path"]
+                if type(gen_path) is not str or not gen_path.strip():
+                    raise ValueError("Each candidate entry requires a nonempty generations_path")
+                spec = CandidateSelectionSpec(
+                    candidate_id=entry.get("candidate_id"),
+                    alpha=entry.get("alpha"),
+                    proposal_sha256=entry.get("proposal_sha256"),
+                    stored_delta_frobenius_norm=entry.get("stored_delta_frobenius_norm"),
+                    clean_perplexity=entry.get("clean_perplexity"),
+                )
+                candidates.append((spec, _read_generation_records(gen_path, limits=limits)))
+            policy = DevelopmentSelectionPolicy(
+                min_net_accuracy_gain=args.min_net_accuracy_gain,
+                max_correctness_regression_rate=args.max_correctness_regression_rate,
+                max_usability_regressions=args.max_usability_regressions,
+                max_new_tail_degenerations=args.max_new_tail_degenerations,
+                allow_unavailable_tail_health=args.allow_unavailable_tail_health,
+                require_clean_perplexity=args.require_clean_perplexity,
+                max_clean_perplexity_ratio=args.max_clean_perplexity_ratio,
+            )
+            artifact = select_development_candidate(
+                identity,
+                baseline,
+                baseline_candidate_id=args.baseline_candidate_id,
+                candidates=candidates,
+                policy=policy,
+                baseline_clean_perplexity=args.baseline_clean_perplexity,
+                expected_prompt_contexts=prompt_contexts,
+                limits=limits,
+            )
+            output_text = artifact.to_json()
+            if args.output_json:
+                _write_json_atomic(args.output_json, output_text + "\n")
+            print(output_text)
+        except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "confirm-repair":
+        try:
+            if (args.confirmation_prompt_contexts is None) != (args.confirmation_prompt_contexts_sha256 is None):
+                raise ValueError("Confirmation prompt contexts require both file and SHA-256 arguments")
+            if (args.clean_prompt_contexts is None) != (args.clean_prompt_contexts_sha256 is None):
+                raise ValueError("Clean prompt contexts require both file and SHA-256 arguments")
+            selection = FrozenSelectionArtifact.from_json(
+                _read_record_input(args.selection_artifact, 4 * 1048576),
+                expected_sha256=args.expected_selection_sha256,
+            )
+            dev_run, _ = _load_run_manifest(
+                args.development_run_manifest, args.expected_development_run_sha256, envelope=args.envelope
+            )
+            conf_run, conf_limits = _load_run_manifest(
+                args.confirmation_run_manifest, args.expected_confirmation_run_sha256, envelope=args.envelope
+            )
+            conf_contexts = None
+            if args.confirmation_prompt_contexts is not None:
+                conf_contexts = _load_prompt_contexts(
+                    args.confirmation_prompt_contexts,
+                    args.confirmation_prompt_contexts_sha256,
+                    conf_run,
+                    limits=conf_limits,
+                )
+            conf_base = _read_generation_records(args.confirmation_baseline_generations, limits=conf_limits)
+            conf_cand = _read_generation_records(args.confirmation_candidate_generations, limits=conf_limits)
+
+            clean_args = (
+                args.clean_run_manifest,
+                args.expected_clean_run_sha256,
+                args.clean_baseline_generations,
+                args.clean_candidate_generations,
+            )
+            clean_run = None
+            clean_limits = None
+            clean_base = None
+            clean_cand = None
+            clean_contexts = None
+            if any(val is not None for val in clean_args):
+                if any(val is None for val in clean_args):
+                    raise ValueError(
+                        "Clean preservation requires --clean-run-manifest, --expected-clean-run-sha256, "
+                        "--clean-baseline-generations, and --clean-candidate-generations together"
+                    )
+                clean_run, clean_limits = _load_run_manifest(
+                    args.clean_run_manifest, args.expected_clean_run_sha256, envelope=args.envelope
+                )
+                if args.clean_prompt_contexts is not None:
+                    clean_contexts = _load_prompt_contexts(
+                        args.clean_prompt_contexts,
+                        args.clean_prompt_contexts_sha256,
+                        clean_run,
+                        limits=clean_limits,
+                    )
+                clean_base = _read_generation_records(args.clean_baseline_generations, limits=clean_limits)
+                clean_cand = _read_generation_records(args.clean_candidate_generations, limits=clean_limits)
+
+            policy = ConfirmationPolicy(
+                min_problems=args.min_problems,
+                min_ci_lower_bound=args.min_ci_lower_bound,
+                permutation_replicates=args.permutation_replicates,
+                permutation_seed=args.permutation_seed,
+                max_permutation_p_value=args.max_permutation_p_value,
+                max_confirmation_new_tail_degenerations=args.max_confirmation_new_tail_degenerations,
+                allow_unavailable_tail_health=args.allow_unavailable_tail_health,
+                require_clean_preservation=not args.no_require_clean_preservation,
+                require_clean_perplexity=args.require_clean_perplexity,
+                max_clean_perplexity_ratio=args.max_clean_perplexity_ratio,
+            )
+            report = evaluate_confirmation_gate(
+                selection,
+                development_run=dev_run,
+                confirmation_run=conf_run,
+                confirmation_baseline_records=conf_base,
+                confirmation_candidate_records=conf_cand,
+                policy=policy,
+                clean_run=clean_run,
+                clean_baseline_records=clean_base,
+                clean_candidate_records=clean_cand,
+                baseline_clean_perplexity=args.baseline_clean_perplexity,
+                candidate_clean_perplexity=args.candidate_clean_perplexity,
+                confirmation_prompt_contexts=conf_contexts,
+                clean_prompt_contexts=clean_contexts,
+                limits=conf_limits,
+                clean_limits=clean_limits,
+            )
+            output_text = report.to_json()
+            if args.output_json:
+                _write_json_atomic(args.output_json, output_text + "\n")
+            print(output_text)
         except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
             parser.error(str(error))
         return

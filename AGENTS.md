@@ -243,7 +243,7 @@ force-push. A blocked push does not invalidate local work or authorize expansion
 ## Current State (2026-12-04)
 
 - Following the [2026-12-04 deep project review][deep-review] (findings
-  R01–R08), two offline engineering increments are implemented: (1) P0-1/P0-2
+  R01–R08), three offline engineering increments are implemented: (1) P0-1/P0-2
   code & CI (`BatchLimits`, streaming JSONL, `--envelope profile`, opt-in
   `--allow-gsm8k-projection-bridge`, `runner.py` `admit-runtime` /
   `generate-records`, legacy `diagnose` `DeprecationWarning`, and upgraded
@@ -253,9 +253,16 @@ force-push. A blocked push does not invalidate local work or authorize expansion
   layer discovery, post-recovery clean spans & per-`item_id` balancing,
   `TokenTailSpec` / flexible `min_positive_columns` / `run_recorded_alpha_sweep`,
   hardened `validate_edit_manifest`, and `tests/test_prepare.py` +
-  `tests/test_p12_and_manifest.py`). Pure-Python checks passed locally; full
-  `pytest`/`ruff`/`shellcheck`/`packaging` await GitHub Actions execution on
-  push. The [advisory pilot][harness-pilot] remains fixture-tested only;
+  `tests/test_p12_and_manifest.py`); (3) P1-3 norm-matched controls & WP07
+  selection/confirmation engine (post-cast Frobenius norm-matched orthogonal
+  random-direction and random-column controls in `localize.py`, `norm_rel_tol`
+  certification and profile-scaled WP07 grids in `verify.py`, pure-Python
+  development selection and calibrated Studentized-t + sign-flip permutation
+  confirmation in `selection.py`, `select-development` / `confirm-repair` CLIs
+  with validated export still disabled, and `tests/test_wp07_selection.py` +
+  `tests/test_norm_matched_controls.py`). Pure-Python checks passed locally;
+  full `pytest`/`ruff`/`shellcheck`/`packaging` await GitHub Actions execution
+  on push. The [advisory pilot][harness-pilot] remains fixture-tested only;
   instruction-level controls still apply.
 - WP00 and WP01 declared gates pass, including exact published-artifact replay.
   Substantial offline/recorded/toy infrastructure exists across WP03–WP09, but

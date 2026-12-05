@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import math
-from typing import TYPE_CHECKING, Dict, List, Literal, Optional
+from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Sequence
 import torch
 import torch.nn as nn
 
@@ -401,3 +401,508 @@ class ControlConstructionIdentity:
                    "seed": self.seed, "layer_idx": self.layer_idx,
                    "control_proposal_sha256": self.control_proposal.sha256}
         return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")).hexdigest()
+
+
+@dataclass(frozen=True)
+class NormMatchedControlResult:
+    """Calibrated control proposal matched on actual post-cast stored-dtype Frobenius delta norm."""
+
+    targeted_proposal_sha256: str
+    control_proposal: "PatchProposal"
+    kind: Literal["orthogonal_random_direction", "random_columns"]
+    seed: int
+    norm_rel_tol: float
+    target_stored_frobenius_norm: float
+    control_stored_frobenius_norm: float
+    total_relative_error: float
+    per_matrix_relative_errors: tuple[tuple[str, float], ...]
+    draws_attempted: int
+
+    @property
+    def scope(self) -> str:
+        return "post_cast_stored_norm_matched_control_only"
+
+    @property
+    def sha256(self) -> str:
+        payload = {
+            "schema_version": 1,
+            "scope": self.scope,
+            "targeted_proposal_sha256": self.targeted_proposal_sha256,
+            "control_proposal_sha256": self.control_proposal.sha256,
+            "kind": self.kind,
+            "seed": self.seed,
+            "norm_rel_tol": float(self.norm_rel_tol),
+            "target_stored_frobenius_norm": float(self.target_stored_frobenius_norm),
+            "control_stored_frobenius_norm": float(self.control_stored_frobenius_norm),
+            "total_relative_error": float(self.total_relative_error),
+            "per_matrix_relative_errors": [
+                [name, float(err)] for name, err in self.per_matrix_relative_errors
+            ],
+            "draws_attempted": self.draws_attempted,
+        }
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+        ).hexdigest()
+
+
+@torch.no_grad()
+def _stored_delta_frob_norm(
+    weight: torch.Tensor,
+    direction: torch.Tensor,
+    columns: tuple[int, ...],
+    alpha: float,
+) -> float:
+    """Compute exact post-cast stored-dtype Frobenius delta norm without mutating weight."""
+    col_idx = torch.tensor(columns, dtype=torch.long, device=weight.device)
+    sub_orig = weight.detach().index_select(1, col_idx).cpu()
+    sub_f32 = sub_orig.float()
+    u = direction.detach().float().cpu()
+    proj = torch.mv(sub_f32.t(), u)
+    edited_f32 = sub_f32 - float(alpha) * torch.outer(u, proj)
+    edited_stored = edited_f32.to(dtype=weight.dtype)
+    delta = edited_stored.float() - sub_f32
+    return float(torch.linalg.norm(delta.double()).item())
+
+
+@torch.no_grad()
+def _orthogonalize_unit(vector: torch.Tensor, reference: torch.Tensor) -> Optional[torch.Tensor]:
+    """Return a float32 unit vector orthogonal to reference, or None if degenerate."""
+    v = vector.detach().double().cpu()
+    ref = reference.detach().double().cpu()
+    ref_norm = float(torch.linalg.vector_norm(ref).item())
+    if not math.isfinite(ref_norm) or ref_norm <= 1e-12:
+        return None
+    ref = ref / ref_norm
+    v = v - torch.dot(v, ref) * ref
+    v = v - torch.dot(v, ref) * ref
+    norm = float(torch.linalg.vector_norm(v).item())
+    if not math.isfinite(norm) or norm <= 1e-8:
+        return None
+    v_f32 = (v / norm).float()
+    final_norm = float(torch.linalg.vector_norm(v_f32).item())
+    if not math.isfinite(final_norm) or final_norm <= 1e-8:
+        return None
+    return v_f32 / final_norm
+
+
+@torch.no_grad()
+def _validate_norm_match_inputs(
+    model: nn.Module,
+    proposal: "PatchProposal",
+    *,
+    seed: int,
+    norm_rel_tol: float,
+    max_draws: int,
+) -> tuple[Dict[str, torch.Tensor], Dict[str, float], float]:
+    from .patch import PatchProposal, capture_model_baseline
+
+    if not isinstance(model, nn.Module) or type(proposal) is not PatchProposal:
+        raise ValueError("Norm-matched control requires a model and immutable PatchProposal")
+    if not proposal.alpha or not proposal.targets:
+        raise ValueError("Norm-matched control requires a nonzero proposal with declared targets")
+    if type(seed) is not int or not 0 <= seed < 2 ** 32:
+        raise ValueError("Norm-matched control requires a bounded plain integer seed")
+    if isinstance(norm_rel_tol, bool) or not isinstance(norm_rel_tol, (int, float)) or not math.isfinite(norm_rel_tol) or not 0.0 < norm_rel_tol <= 1.0:
+        raise ValueError("norm_rel_tol must be finite and in (0, 1]")
+    if type(max_draws) is not int or not 1 <= max_draws <= 1024:
+        raise ValueError("max_draws must be an integer in [1, 1024]")
+    if capture_model_baseline(model) != proposal.baseline:
+        raise ValueError("Norm-matched control model does not match the registered baseline")
+
+    weights: Dict[str, torch.Tensor] = {}
+    target_norms: Dict[str, float] = {}
+    sq_total = 0.0
+    for target in proposal.targets:
+        mod_name = target.parameter.name.removesuffix(".weight")
+        mod = model.get_submodule(mod_name)
+        weight = mod.weight
+        weights[target.parameter.name] = weight
+        u = torch.tensor(target.direction, dtype=torch.float32, device="cpu")
+        norm = _stored_delta_frob_norm(weight, u, target.columns, proposal.alpha)
+        target_norms[target.parameter.name] = norm
+        sq_total += norm * norm
+    total_target_norm = math.sqrt(sq_total)
+    if not math.isfinite(total_target_norm) or total_target_norm <= 0.0:
+        raise ValueError("Targeted proposal has zero post-cast stored Frobenius norm; cannot norm-match a no-op")
+    return weights, target_norms, total_target_norm
+
+
+@torch.no_grad()
+def _calibrate_layer_direction_for_alpha(
+    layer_targets: Sequence,
+    weights: Dict[str, torch.Tensor],
+    target_norms: Dict[str, float],
+    *,
+    alpha: float,
+    gen: torch.Generator,
+    orthogonalize: bool,
+) -> Optional[torch.Tensor]:
+    """Find a unit vector (orthogonal to u_target if requested) matching layer stored Frobenius norm."""
+    first = layer_targets[0]
+    d_out = first.parameter.shape[0]
+    u_ref = torch.tensor(first.direction, dtype=torch.float32, device="cpu")
+
+    def layer_stored_norm(vec: torch.Tensor) -> float:
+        return math.sqrt(
+            sum(
+                _stored_delta_frob_norm(weights[t.parameter.name], vec, t.columns, alpha) ** 2
+                for t in layer_targets
+            )
+        )
+
+    goal = math.sqrt(sum(target_norms[t.parameter.name] ** 2 for t in layer_targets))
+    raw = torch.randn((d_out,), generator=gen, dtype=torch.float32)
+    if orthogonalize:
+        if d_out < 2:
+            return None
+        base = _orthogonalize_unit(raw, u_ref)
+    else:
+        n = float(torch.linalg.vector_norm(raw).item())
+        base = raw / n if math.isfinite(n) and n > 1e-8 else None
+    if base is None:
+        return None
+
+    base_norm = layer_stored_norm(base)
+    if goal > 0.0 and abs(base_norm - goal) / goal <= 1e-6:
+        return base
+
+    # Build concatenated selected-column matrix in float64 to locate high/low energy orthogonal directions
+    cols_list = [
+        weights[t.parameter.name].detach().index_select(
+            1, torch.tensor(t.columns, dtype=torch.long, device=weights[t.parameter.name].device)
+        ).cpu().double()
+        for t in layer_targets
+    ]
+    mat = torch.cat(cols_list, dim=1)  # [d_out, K_total]
+    u_ref_d = u_ref.double()
+    if orthogonalize:
+        mat_proj = mat - torch.outer(u_ref_d, torch.mv(mat.t(), u_ref_d))
+    else:
+        mat_proj = mat
+
+    u_svd, s_svd, _ = torch.linalg.svd(mat_proj, full_matrices=False)
+    if base_norm < goal:
+        # Rotate toward the highest-energy direction in the allowed subspace
+        partner = u_svd[:, 0].float()
+        if orthogonalize:
+            partner = _orthogonalize_unit(partner, u_ref)
+            if partner is None:
+                return base
+        else:
+            partner = partner / float(torch.linalg.vector_norm(partner).item())
+    else:
+        # Rotate toward a low-energy (or nullspace) direction in the allowed subspace
+        r_alt = torch.randn((d_out,), generator=gen, dtype=torch.float32).double()
+        if orthogonalize:
+            r_alt = r_alt - torch.dot(r_alt, u_ref_d) * u_ref_d
+        # Project out active column span of mat_proj to enter nullspace if available
+        active = s_svd > 1e-10
+        if bool(active.any()):
+            u_act = u_svd[:, active]
+            null_cand = r_alt - u_act @ (u_act.t() @ r_alt)
+        else:
+            null_cand = r_alt
+        null_norm = float(torch.linalg.vector_norm(null_cand).item())
+        if math.isfinite(null_norm) and null_norm > 1e-8:
+            partner = (null_cand / null_norm).float()
+        else:
+            # Full-rank subspace: use smallest singular vector
+            partner = u_svd[:, -1].float()
+        if orthogonalize:
+            partner = _orthogonalize_unit(partner, u_ref)
+            if partner is None:
+                return base
+        else:
+            p_n = float(torch.linalg.vector_norm(partner).item())
+            if not math.isfinite(p_n) or p_n <= 1e-8:
+                return base
+            partner = partner / p_n
+
+    # Orthogonalize partner against base to span a clean 2D rotation circle
+    e1 = base.double()
+    e2_raw = partner.double() - torch.dot(partner.double(), e1) * e1
+    if orthogonalize:
+        e2_raw = e2_raw - torch.dot(e2_raw, u_ref_d) * u_ref_d
+    e2_norm = float(torch.linalg.vector_norm(e2_raw).item())
+    if not math.isfinite(e2_norm) or e2_norm <= 1e-8:
+        return base
+    e2 = e2_raw / e2_norm
+
+    def at_angle(theta: float) -> torch.Tensor:
+        vec = (math.cos(theta) * e1 + math.sin(theta) * e2).float()
+        return vec / float(torch.linalg.vector_norm(vec).item())
+
+    end_norm = layer_stored_norm(at_angle(math.pi / 2.0))
+    if (base_norm < goal and end_norm < goal) or (base_norm > goal and end_norm > goal):
+        # Pick whichever endpoint is closer to goal
+        return at_angle(math.pi / 2.0) if abs(end_norm - goal) < abs(base_norm - goal) else base
+
+    lo, hi = 0.0, math.pi / 2.0
+    increasing = end_norm >= base_norm
+    best_vec = base
+    best_err = abs(base_norm - goal)
+    if abs(end_norm - goal) < best_err:
+        best_vec = at_angle(hi)
+        best_err = abs(end_norm - goal)
+    for _ in range(44):
+        mid = 0.5 * (lo + hi)
+        vec = at_angle(mid)
+        val = layer_stored_norm(vec)
+        err = abs(val - goal)
+        if err < best_err:
+            best_vec = vec
+            best_err = err
+        if (val < goal) == increasing:
+            lo = mid
+        else:
+            hi = mid
+    return best_vec
+
+
+@torch.no_grad()
+def _bisect_alpha_for_stored_norm(
+    targets: Sequence,
+    weights: Dict[str, torch.Tensor],
+    goal_total_norm: float,
+    max_alpha: float,
+) -> tuple[float, float]:
+    """Bisect scalar alpha in (0, max_alpha] to minimize |stored_total_norm - goal_total_norm|."""
+    dirs = [torch.tensor(t.direction, dtype=torch.float32, device="cpu") for t in targets]
+
+    def total_norm(alpha: float) -> float:
+        return math.sqrt(
+            sum(
+                _stored_delta_frob_norm(weights[t.parameter.name], u, t.columns, alpha) ** 2
+                for t, u in zip(targets, dirs)
+            )
+        )
+
+    hi_val = total_norm(max_alpha)
+    if hi_val <= goal_total_norm:
+        return float(max_alpha), hi_val
+    lo, hi = 0.0, float(max_alpha)
+    best_alpha = hi
+    best_val = hi_val
+    best_err = abs(hi_val - goal_total_norm)
+    for _ in range(48):
+        mid = 0.5 * (lo + hi)
+        if mid <= 0.0:
+            break
+        val = total_norm(mid)
+        err = abs(val - goal_total_norm)
+        if err < best_err:
+            best_alpha = mid
+            best_val = val
+            best_err = err
+        if val < goal_total_norm:
+            lo = mid
+        else:
+            hi = mid
+    return best_alpha, best_val
+
+
+def _evaluate_control_norm_errors(
+    targets: Sequence,
+    weights: Dict[str, torch.Tensor],
+    target_norms: Dict[str, float],
+    total_target_norm: float,
+    alpha: float,
+) -> tuple[float, float, tuple[tuple[str, float], ...]]:
+    sq_total = 0.0
+    per_matrix: List[tuple[str, float]] = []
+    for t in targets:
+        u = torch.tensor(t.direction, dtype=torch.float32, device="cpu")
+        c_norm = _stored_delta_frob_norm(weights[t.parameter.name], u, t.columns, alpha)
+        sq_total += c_norm * c_norm
+        t_norm = target_norms[t.parameter.name]
+        rel_err = abs(c_norm - t_norm) / t_norm if t_norm > 0.0 else (0.0 if c_norm == 0.0 else math.inf)
+        per_matrix.append((t.parameter.name.removesuffix(".weight"), rel_err))
+    total_ctrl = math.sqrt(sq_total)
+    total_rel = abs(total_ctrl - total_target_norm) / total_target_norm
+    return total_ctrl, total_rel, tuple(per_matrix)
+
+
+@torch.no_grad()
+def build_norm_matched_random_direction_control(
+    model: nn.Module,
+    proposal: "PatchProposal",
+    *,
+    seed: int,
+    norm_rel_tol: float = 0.02,
+    orthogonalize: bool = True,
+    max_draws: int = 64,
+) -> NormMatchedControlResult:
+    """Build a seeded (optionally orthogonal) random-direction control calibrated on post-cast stored Frobenius norm."""
+    from .patch import PatchProposal, PatchTarget
+
+    if type(orthogonalize) is not bool:
+        raise ValueError("orthogonalize must be a boolean")
+    weights, target_norms, total_target_norm = _validate_norm_match_inputs(
+        model, proposal, seed=seed, norm_rel_tol=norm_rel_tol, max_draws=max_draws
+    )
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+
+    # Group targets by layer_idx preserving order
+    layer_groups: Dict[int, List] = {}
+    for target in proposal.targets:
+        layer_groups.setdefault(target.layer_idx, []).append(target)
+
+    best_attempt: Optional[tuple[float, float, NormMatchedControlResult]] = None
+    for draw in range(1, max_draws + 1):
+        layer_dirs: Dict[int, tuple[float, ...]] = {}
+        failed_layer = False
+        for layer_idx, group in layer_groups.items():
+            vec = _calibrate_layer_direction_for_alpha(
+                group, weights, target_norms,
+                alpha=proposal.alpha, gen=gen, orthogonalize=orthogonalize,
+            )
+            if vec is None:
+                failed_layer = True
+                break
+            layer_dirs[layer_idx] = tuple(vec.tolist())
+        if failed_layer:
+            continue
+
+        control_targets = tuple(
+            PatchTarget(
+                parameter=target.parameter,
+                layer_idx=target.layer_idx,
+                direction=layer_dirs[target.layer_idx],
+                columns=target.columns,
+            )
+            for target in proposal.targets
+        )
+        ctrl_alpha = proposal.alpha
+        ctrl_total, total_rel, per_mat = _evaluate_control_norm_errors(
+            control_targets, weights, target_norms, total_target_norm, ctrl_alpha
+        )
+        max_mat_err = max(err for _, err in per_mat)
+        # If fixed-alpha rotation fell short (e.g., 1D orthogonal complement at d_out=2), bisect alpha within budget
+        if total_rel > norm_rel_tol or max_mat_err > norm_rel_tol:
+            cal_alpha, _ = _bisect_alpha_for_stored_norm(
+                control_targets, weights, total_target_norm, proposal.budget.max_alpha
+            )
+            if cal_alpha > 0.0:
+                cal_total, cal_rel, cal_per_mat = _evaluate_control_norm_errors(
+                    control_targets, weights, target_norms, total_target_norm, cal_alpha
+                )
+                cal_max_mat = max(err for _, err in cal_per_mat)
+                if max(cal_rel, cal_max_mat) < max(total_rel, max_mat_err):
+                    ctrl_alpha, ctrl_total, total_rel, per_mat, max_mat_err = (
+                        cal_alpha, cal_total, cal_rel, cal_per_mat, cal_max_mat
+                    )
+
+        if ctrl_alpha <= 0.0 or ctrl_alpha > proposal.budget.max_alpha:
+            continue
+        candidate = PatchProposal(
+            baseline=proposal.baseline,
+            budget=proposal.budget,
+            alpha=ctrl_alpha,
+            targets=control_targets,
+            working_dtype=proposal.working_dtype,
+        )
+        result = NormMatchedControlResult(
+            targeted_proposal_sha256=proposal.sha256,
+            control_proposal=candidate,
+            kind="orthogonal_random_direction",
+            seed=seed,
+            norm_rel_tol=float(norm_rel_tol),
+            target_stored_frobenius_norm=total_target_norm,
+            control_stored_frobenius_norm=ctrl_total,
+            total_relative_error=total_rel,
+            per_matrix_relative_errors=per_mat,
+            draws_attempted=draw,
+        )
+        if total_rel <= norm_rel_tol and max_mat_err <= norm_rel_tol:
+            return result
+        worst = max(total_rel, max_mat_err)
+        if best_attempt is None or worst < best_attempt[0]:
+            best_attempt = (worst, total_rel, result)
+
+    detail = (
+        f"best achieved total_rel_err={best_attempt[2].total_relative_error:.4f}, "
+        f"max_matrix_rel_err={best_attempt[0]:.4f}"
+        if best_attempt is not None
+        else "no valid orthogonal direction found"
+    )
+    raise ValueError(
+        f"Failed to calibrate random-direction control within norm_rel_tol={norm_rel_tol} "
+        f"over {max_draws} draws ({detail})"
+    )
+
+
+@torch.no_grad()
+def build_norm_matched_random_column_control(
+    model: nn.Module,
+    proposal: "PatchProposal",
+    *,
+    seed: int,
+    norm_rel_tol: float = 0.02,
+    max_draws: int = 64,
+) -> NormMatchedControlResult:
+    """Build a seeded random-column control calibrated on post-cast stored Frobenius norm within budget."""
+    from .patch import PatchProposal, PatchTarget
+
+    weights, target_norms, total_target_norm = _validate_norm_match_inputs(
+        model, proposal, seed=seed, norm_rel_tol=norm_rel_tol, max_draws=max_draws
+    )
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+
+    best_attempt: Optional[tuple[float, NormMatchedControlResult]] = None
+    for draw in range(1, max_draws + 1):
+        control_targets = tuple(
+            PatchTarget(
+                parameter=target.parameter,
+                layer_idx=target.layer_idx,
+                direction=target.direction,
+                columns=tuple(
+                    int(idx) for idx in torch.randperm(target.parameter.shape[1], generator=gen)[: len(target.columns)].tolist()
+                ),
+            )
+            for target in proposal.targets
+        )
+        cal_alpha, _ = _bisect_alpha_for_stored_norm(
+            control_targets, weights, total_target_norm, proposal.budget.max_alpha
+        )
+        if cal_alpha <= 0.0 or cal_alpha > proposal.budget.max_alpha:
+            continue
+        ctrl_total, total_rel, per_mat = _evaluate_control_norm_errors(
+            control_targets, weights, target_norms, total_target_norm, cal_alpha
+        )
+        max_mat_err = max(err for _, err in per_mat)
+        candidate = PatchProposal(
+            baseline=proposal.baseline,
+            budget=proposal.budget,
+            alpha=cal_alpha,
+            targets=control_targets,
+            working_dtype=proposal.working_dtype,
+        )
+        result = NormMatchedControlResult(
+            targeted_proposal_sha256=proposal.sha256,
+            control_proposal=candidate,
+            kind="random_columns",
+            seed=seed,
+            norm_rel_tol=float(norm_rel_tol),
+            target_stored_frobenius_norm=total_target_norm,
+            control_stored_frobenius_norm=ctrl_total,
+            total_relative_error=total_rel,
+            per_matrix_relative_errors=per_mat,
+            draws_attempted=draw,
+        )
+        if total_rel <= norm_rel_tol and max_mat_err <= norm_rel_tol:
+            return result
+        worst = max(total_rel, max_mat_err)
+        if best_attempt is None or worst < best_attempt[0]:
+            best_attempt = (worst, result)
+
+    detail = (
+        f"best achieved total_rel_err={best_attempt[1].total_relative_error:.4f}, "
+        f"max_matrix_rel_err={best_attempt[0]:.4f}"
+        if best_attempt is not None
+        else "no valid random column subset found"
+    )
+    raise ValueError(
+        f"Failed to calibrate random-column control within norm_rel_tol={norm_rel_tol} "
+        f"over {max_draws} draws ({detail})"
+    )
+

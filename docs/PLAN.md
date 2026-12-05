@@ -283,9 +283,9 @@ Findings: F16, F18. Deferred until WP10 and an explicit scope decision.
 
 ## 4. Immediate Implementation Queue
 
-### Deep review and WP02a / P1-2 engineering increments (2026-12-04)
+### Deep review and WP02a / P1-2 / P1-3 engineering increments (2026-12-04)
 
-Following the 2026-12-04 deep review ([REVIEW.md Section 10][deep-review]), two
+Following the 2026-12-04 deep review ([REVIEW.md Section 10][deep-review]), three
 offline engineering increments are complete:
 1. **P0-1 / P0-2 code + CI upgrades:** `BatchLimits`, streaming JSONL,
    incremental evidence hashing, opt-in GSM8K projection bridge, NGC
@@ -304,25 +304,43 @@ offline engineering increments are complete:
    in legacy `validate_edit_manifest` ([manifest.py](../src/llm_loop_fix/manifest.py)),
    and unit tests in [test_prepare.py](../tests/test_prepare.py) and
    [test_p12_and_manifest.py](../tests/test_p12_and_manifest.py).
+3. **P1-3 norm-matched controls + WP07 selection/confirmation engine:** post-cast
+   stored-dtype Frobenius norm-matched orthogonal random-direction and
+   random-column control builders (`build_norm_matched_random_direction_control`,
+   `build_norm_matched_random_column_control` in
+   [localize.py](../src/llm_loop_fix/localize.py)), optional `norm_rel_tol`
+   certification in `audit_control_perturbations` and profile-scaled WP07
+   containers in [verify.py](../src/llm_loop_fix/verify.py), pure-Python WP07
+   development selection and calibrated problem-clustered confirmation
+   (exact Studentized-t CI + sign-flip permutation test + `min_problems >= 16`
+   guard + overlap/preservation/perplexity gating in
+   [selection.py](../src/llm_loop_fix/selection.py)), recorded
+   `select-development` and `confirm-repair` CLI commands in
+   [cli.py](../src/llm_loop_fix/cli.py) (keeping `export_validated_checkpoint`
+   and `run` disabled), and tests in
+   [test_wp07_selection.py](../tests/test_wp07_selection.py) and
+   [test_norm_matched_controls.py](../tests/test_norm_matched_controls.py).
 
 No dependency locks or experiment allowances changed.
 
 **Verification boundary (2026-12-04):** local bare Python 3.11 checks passed
-(`py_compile` across all 25 `.py` files, AST static/whitespace checks, `bash -n`
-on `.devcontainer` scripts and extracted CI blocks, all 5 tests in
-`test_prepare.py`, all 21 pure-Python test cases in `test_runner_and_scale.py`,
-all 8 hardened defect cases in `manifest.validate_edit_manifest`, and mocked
-20-sample GSM8K bridge grading). Full `pytest` (including all 1,461 prior tests
-and the real `torch`/`math-verify` tests in `test_p12_and_manifest.py` and
+(`py_compile` across all `.py` files, AST static/whitespace/Markdown checks,
+`bash -n` on `.devcontainer` scripts and extracted CI blocks, all tests in
+`test_prepare.py` and `test_wp07_selection.py`, all 21 pure-Python tests in
+`test_runner_and_scale.py`, all 8 hardened defect cases in
+`manifest.validate_edit_manifest`, and mocked 20-sample GSM8K bridge grading).
+Full `pytest` (including all 1,461 prior tests and the PyTorch-backed tests in
+`test_p12_and_manifest.py`, `test_norm_matched_controls.py`, and
 `test_runner_and_scale.py`), `ruff`, `shellcheck`, and the `packaging` job are
 pending GitHub Actions execution upon push.
 
 **Two-environment workflow (R06):** prepare frozen manifests via
 `prepare-gsm8k`, verify the NGC container via `admit-runtime`, generate inside
 the NGC GPU container via `generate-records` (writing versioned
-`GenerationRecord` JSONL under `.runs/<experiment_id>/`), and grade/compare
-offline in the locked CPU environment via `diagnose-records --envelope profile`
-and `compare-records --envelope profile --allow-gsm8k-projection-bridge`.
+`GenerationRecord` JSONL under `.runs/<experiment_id>/`), and grade/select/confirm
+offline in the locked CPU environment via `diagnose-records --envelope profile`,
+`compare-records --envelope profile --allow-gsm8k-projection-bridge`,
+`select-development --envelope profile`, and `confirm-repair --envelope profile`.
 
 ### Active outcome and prioritized next slices
 
@@ -338,10 +356,19 @@ adding peripheral offline helpers or static audits:
 | **P0-3** | **WP02a bounded MIT GSM8K pilot (R03)** — *CLI prep kit implemented offline, live GPU pilot pending* | `prepare-gsm8k --mode pilot` freezes deterministic MIT `openai/gsm8k:main/test` manifests + prompts with quarantine checks; zero real-model runs executed yet. | Under a prospectively recorded budget, run 16–32 GSM8K test problems (`samples_per_item=2`) on immutable base vs. WP01 replay in NGC via `generate-records`; grade offline in locked CPU env via `compare-records --envelope profile --allow-gsm8k-projection-bridge`. Record VRAM, tokens/s, wall time, cap-hit share, and accuracy delta. |
 | **P1-1** | **WP02a full GSM8K reproduction** | Full 1,319-item (`2,638` samples/arm) comparison under frozen `source_reproduction` if P0-3 confirms hardware feasibility on RTX A3000. | Complete paired GSM8K reproduction report with discrepancies vs. `source_reported` metrics and exact uncertainty. |
 | **P1-2** | **Unify legacy & recorded pipelines (R04)** — *implemented offline, pending CI* | Legacy `diagnose` emits `DeprecationWarning`; `probe.py` enforces fail-closed layer discovery (`allow_fallback=False`), complement post-recovery clean spans, and per-`item_id` balancing; `verify.py` adds `TokenTailSpec`, `BatchLimits`, flexible `min_positive_columns`, and `run_recorded_alpha_sweep`. | Green GitHub Actions `pytest` across `test_p12_and_manifest.py` and existing `test_pipeline.py` suite. |
-| **P1-3** | **Norm-matched controls & WP07 selection/confirmation engine (R05)** | `localize.py` / `verify.py:706` lack post-cast Frobenius norm matching (`norm_matching_validated: False`); `verify.py` lacks frozen selection, clean-preservation gating, and calibrated confirmation; an admitted MIT/CC0 clean non-math preservation corpus is not yet assembled (`prepare-gsm8k --mode train-splits` now supplies disjoint MIT GSM8K train splits). | Post-cast norm-calibrated random controls, deterministic development selection, calibrated problem-clustered confirmation test, and an admitted MIT/CC0 clean non-math preservation corpus. |
+| **P1-3** | **Norm-matched controls & WP07 selection/confirmation engine (R05)** — *engine implemented offline, clean non-math corpus & CI pending* | Post-cast Frobenius norm-matched controls (`localize.py`), norm-certified control auditing & profile-scaled WP07 grids (`verify.py`), pure-Python selection & calibrated Studentized-t/permutation confirmation (`selection.py`), and `select-development`/`confirm-repair` CLIs implemented offline; an admitted MIT/CC0 clean non-math preservation corpus and real-model confirmation runs remain pending. | Green GitHub Actions `pytest` on `test_wp07_selection.py` + `test_norm_matched_controls.py`, plus an admitted MIT/CC0 clean non-math preservation corpus. |
 | **P2** | **Legacy manifest invariants & maintenance (R07, R08)** — *manifest invariants closed offline, pending CI* | Hardened `validate_edit_manifest` now checks aggregate parameter sums, `modified_modules` parity, digest-change consistency, and intervention bounds; optional `docs/PLAN.md` history archiving remains deferred. | Green GitHub Actions `pytest` on `test_validate_edit_manifest_hardened_invariants`. |
 
 **Recent completed offline increments (retained):**
+- **2026-12-04 (Sprint 3 — P1-3 controls & WP07 engine):** added post-cast
+  Frobenius norm-matched orthogonal random-direction and random-column controls
+  in [localize.py](../src/llm_loop_fix/localize.py), `norm_rel_tol` certification
+  and profile-scaled WP07 grids in [verify.py](../src/llm_loop_fix/verify.py),
+  pure-Python WP07 development selection and calibrated Studentized-t +
+  sign-flip permutation confirmation in
+  [selection.py](../src/llm_loop_fix/selection.py), `select-development` /
+  `confirm-repair` CLI subcommands, and `test_wp07_selection.py` /
+  `test_norm_matched_controls.py` (awaiting GitHub Actions CI).
 - **2026-12-04 (Sprint 2 — P0-3 prep, P1-2, P2 manifest):** added `prepare.py`
   (`prepare-gsm8k` pilot + disjoint train-splits CLI), fail-closed layer
   discovery, post-recovery clean spans & per-`item_id` balancing, `TokenTailSpec`

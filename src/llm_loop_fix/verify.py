@@ -18,6 +18,12 @@ from .localize import LocalizationReport, localize_loop_culprits
 from .patch import ModelBaseline, PatchConfig, PatchProposal, PatchResult, RestorationError, _tensor_sha256, _validate_patch_config, apply_patch_proposal, apply_surgical_patch, capture_model_baseline, freeze_patch_proposal, restore_weights
 from .probe import ProbeCaptureBudget, collect_recorded_contrastive_activations, find_output_projections
 from .records import BatchLimits, EvaluationRunIdentity, GenerationRecord, pair_generation_records, record_to_json
+from .selection import (
+    CandidateSelectionSpec,
+    DevelopmentSelectionPolicy,
+    FrozenSelectionArtifact,
+    select_development_candidate,
+)
 
 
 _PROBLEM_RESAMPLING_MAX_CELLS = 524288
@@ -79,43 +85,48 @@ class ProposalEvaluationIdentity:
     def pair_records(
         self, baseline: Sequence[GenerationRecord], candidate: Sequence[GenerationRecord], *,
         expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]] | None = None,
+        limits: BatchLimits | None = None,
     ) -> tuple[tuple[GenerationRecord, GenerationRecord], ...]:
-        contexts = self.run_identity.snapshot_prompt_contexts(expected_prompt_contexts)
+        contexts = self.run_identity.snapshot_prompt_contexts(expected_prompt_contexts, limits=limits)
         original = self.run_identity.validate_generations(baseline, candidate_id=self.baseline_candidate_id,
-                                                         expected_prompt_contexts=contexts)
+                                                         expected_prompt_contexts=contexts, limits=limits)
         edited = self.run_identity.validate_generations(candidate, candidate_id=self.proposal_candidate_id,
-                                                       expected_prompt_contexts=contexts)
+                                                       expected_prompt_contexts=contexts, limits=limits)
         return pair_generation_records(original, edited, expected_keys=self.run_identity.expected_keys)
 
     def summarize_quality(
         self, baseline: Sequence[GenerationRecord], candidate: Sequence[GenerationRecord], *,
         expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]] | None = None,
+        limits: BatchLimits | None = None,
     ) -> dict:
         """Count recorded quality transitions without accepting or selecting an edit."""
-        pairs = self.pair_records(baseline, candidate, expected_prompt_contexts=expected_prompt_contexts)
+        pairs = self.pair_records(baseline, candidate, expected_prompt_contexts=expected_prompt_contexts, limits=limits)
         return {"scope": "recorded_quality_counts_only", "proposal_evaluation_sha256": self.sha256,
                 **_paired_quality_counts(pairs)}
 
     def summarize_quality_by_item(
         self, baseline: Sequence[GenerationRecord], candidate: Sequence[GenerationRecord], *,
         expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]] | None = None,
+        limits: BatchLimits | None = None,
     ) -> tuple[dict, ...]:
         """Keep descriptive sample counts grouped by problem, without uncertainty claims."""
-        pairs = self.pair_records(baseline, candidate, expected_prompt_contexts=expected_prompt_contexts)
+        pairs = self.pair_records(baseline, candidate, expected_prompt_contexts=expected_prompt_contexts, limits=limits)
         return _paired_quality_by_item(pairs, self.sha256)
 
     def summarize_outcomes(
         self, baseline: Sequence[GenerationRecord], candidate: Sequence[GenerationRecord], *,
         expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]] | None = None,
+        limits: BatchLimits | None = None,
     ) -> dict:
         """Keep reported usability and health distinct from recorded correctness."""
-        pairs = self.pair_records(baseline, candidate, expected_prompt_contexts=expected_prompt_contexts)
+        pairs = self.pair_records(baseline, candidate, expected_prompt_contexts=expected_prompt_contexts, limits=limits)
         return _paired_outcome_summary(pairs, self.sha256)
 
     def summarize_quality_resampling(
         self, baseline: Sequence[GenerationRecord], candidate: Sequence[GenerationRecord], *,
         resampling_spec: ProblemResamplingSpec,
         expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]] | None = None,
+        limits: BatchLimits | None = None,
     ) -> dict:
         """Resample complete recorded problems without coverage or acceptance claims."""
         if type(resampling_spec) is not ProblemResamplingSpec:
@@ -124,7 +135,7 @@ class ProposalEvaluationIdentity:
         item_count = len(self.run_identity.dataset.items)
         if item_count * resampling_spec.replicates > _PROBLEM_RESAMPLING_MAX_CELLS:
             raise ValueError("Problem resampling exceeds the sampled-problem work budget")
-        pairs = self.pair_records(baseline, candidate, expected_prompt_contexts=expected_prompt_contexts)
+        pairs = self.pair_records(baseline, candidate, expected_prompt_contexts=expected_prompt_contexts, limits=limits)
         rows = _paired_quality_by_item(pairs, self.sha256)
         result = {"scope": "recorded_problem_resampling_only", "proposal_evaluation_sha256": self.sha256,
                   "resampling_spec_sha256": resampling_spec.sha256, "method": resampling_spec.method,
@@ -163,17 +174,21 @@ class DevelopmentGridIdentity:
 
     run_identity: EvaluationRunIdentity
     proposals: tuple[PatchProposal, ...]
+    limits: BatchLimits | None = None
 
     def __post_init__(self) -> None:
         if (type(self.run_identity) is not EvaluationRunIdentity
                 or self.run_identity.profile.track != "validated_repair"
                 or any(item.role != "development" for item in self.run_identity.dataset.items)):
             raise ValueError("Development grid requires one frozen repair run with only development roles")
+        if self.limits is not None and type(self.limits) is not BatchLimits:
+            raise ValueError("Development grid limits must be a BatchLimits instance")
         if (type(self.proposals) is not tuple or not 0 < len(self.proposals) <= 16
                 or any(type(proposal) is not PatchProposal for proposal in self.proposals)):
             raise ValueError("Development grid requires 1 to 16 immutable numerical proposals")
         planned_samples = len(self.run_identity.expected_keys) * (len(self.proposals) + 1)
-        if planned_samples > 4096:
+        max_planned = 4096 if self.limits is None else self.limits.max_samples * (len(self.proposals) + 1)
+        if planned_samples > max_planned:
             raise ValueError("Development grid exceeds the total planned-sample envelope")
         if any(proposal.alpha == 0.0 or not proposal.targets for proposal in self.proposals):
             raise ValueError("Development candidates require nonzero alpha and nonempty support; baseline is separate")
@@ -209,9 +224,10 @@ class DevelopmentGridIdentity:
     def summarize_quality(
         self, baseline: Sequence[GenerationRecord], candidates: dict[str, Sequence[GenerationRecord]], *,
         expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]] | None = None,
+        limits: BatchLimits | None = None,
     ) -> dict:
         """Join every recorded candidate before reporting descriptive quality."""
-        paired_batches = self._pair_batches(baseline, candidates, expected_prompt_contexts=expected_prompt_contexts)
+        paired_batches = self._pair_batches(baseline, candidates, expected_prompt_contexts=expected_prompt_contexts, limits=limits)
         rows = tuple({
             "alpha": identity.proposal.alpha, "candidate_id": identity.proposal_candidate_id,
             "quality": {"scope": "recorded_quality_counts_only", "proposal_evaluation_sha256": identity.sha256,
@@ -225,9 +241,10 @@ class DevelopmentGridIdentity:
     def summarize_outcomes(
         self, baseline: Sequence[GenerationRecord], candidates: dict[str, Sequence[GenerationRecord]], *,
         expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]] | None = None,
+        limits: BatchLimits | None = None,
     ) -> dict:
         """Report all recorded outcomes without selecting or accepting an edit."""
-        paired_batches = self._pair_batches(baseline, candidates, expected_prompt_contexts=expected_prompt_contexts)
+        paired_batches = self._pair_batches(baseline, candidates, expected_prompt_contexts=expected_prompt_contexts, limits=limits)
         rows = tuple({"alpha": identity.proposal.alpha, "candidate_id": identity.proposal_candidate_id,
                       "outcomes": _paired_outcome_summary(pairs, identity.sha256)}
                      for identity, pairs in paired_batches)
@@ -235,18 +252,67 @@ class DevelopmentGridIdentity:
                 "baseline_candidate_id": self.baseline_candidate_id, "candidates": rows,
                 "selection_decision": None, "repair_acceptance_validated": False}
 
+    def select_candidate(
+        self,
+        baseline: Sequence[GenerationRecord],
+        candidates: dict[str, Sequence[GenerationRecord]],
+        *,
+        policy: DevelopmentSelectionPolicy | None = None,
+        stored_norms: dict[str, float] | None = None,
+        clean_perplexities: dict[str, float] | None = None,
+        baseline_clean_perplexity: float | None = None,
+        expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]] | None = None,
+        limits: BatchLimits | None = None,
+    ) -> FrozenSelectionArtifact:
+        """Run deterministic WP07 development selection across this grid and emit a frozen selection artifact."""
+        identities = self.candidate_identities
+        expected_ids = {identity.proposal_candidate_id for identity in identities}
+        if type(candidates) is not dict or set(candidates) != expected_ids:
+            raise ValueError("Development grid selection requires exactly the declared candidate batches")
+        effective_limits = limits if limits is not None else self.limits
+        entries = [
+            (
+                CandidateSelectionSpec(
+                    candidate_id=identity.proposal_candidate_id,
+                    alpha=identity.proposal.alpha,
+                    proposal_sha256=identity.proposal.sha256,
+                    stored_delta_frobenius_norm=(
+                        None if stored_norms is None else stored_norms.get(identity.proposal_candidate_id)
+                    ),
+                    clean_perplexity=(
+                        None if clean_perplexities is None else clean_perplexities.get(identity.proposal_candidate_id)
+                    ),
+                ),
+                candidates[identity.proposal_candidate_id],
+            )
+            for identity in identities
+        ]
+        return select_development_candidate(
+            self.run_identity,
+            baseline,
+            baseline_candidate_id=self.baseline_candidate_id,
+            candidates=entries,
+            policy=policy,
+            baseline_clean_perplexity=baseline_clean_perplexity,
+            expected_prompt_contexts=expected_prompt_contexts,
+            limits=effective_limits,
+            development_grid_sha256=self.sha256,
+        )
+
     def _pair_batches(
         self, baseline: Sequence[GenerationRecord], candidates: dict[str, Sequence[GenerationRecord]], *,
         expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]] | None,
+        limits: BatchLimits | None = None,
     ) -> tuple[tuple[ProposalEvaluationIdentity, tuple[tuple[GenerationRecord, GenerationRecord], ...]], ...]:
         identities = self.candidate_identities
         if (type(candidates) is not dict or any(type(key) is not str for key in candidates)
                 or set(candidates) != {identity.proposal_candidate_id for identity in identities}):
             raise ValueError("Development grid requires exactly the declared candidate batches")
+        effective_limits = limits if limits is not None else self.limits
         batches = dict(candidates)
-        contexts = self.run_identity.snapshot_prompt_contexts(expected_prompt_contexts)
+        contexts = self.run_identity.snapshot_prompt_contexts(expected_prompt_contexts, limits=effective_limits)
         paired_batches = tuple(identity.pair_records(baseline, batches[identity.proposal_candidate_id],
-                                                     expected_prompt_contexts=contexts)
+                                                     expected_prompt_contexts=contexts, limits=effective_limits)
                                for identity in identities)
         return tuple(zip(identities, paired_batches))
 
@@ -259,6 +325,7 @@ class RecordedBaseline:
     baseline: ModelBaseline
     records: tuple[GenerationRecord, ...]
     prompt_contexts: tuple[tuple[str, tuple[int, ...], bool], ...]
+    limits: BatchLimits | None = None
     records_sha256: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -266,23 +333,28 @@ class RecordedBaseline:
                 or self.run_identity.profile.track != "validated_repair"
                 or any(item.role != "development" for item in self.run_identity.dataset.items)):
             raise ValueError("Recorded baseline requires a frozen development run and registered baseline")
-        if (type(self.records) is not tuple or not 0 < len(self.records) <= 16
+        if self.limits is not None and type(self.limits) is not BatchLimits:
+            raise ValueError("Recorded baseline limits must be a BatchLimits instance")
+        max_records = 16 if self.limits is None else self.limits.max_samples
+        max_serialized = 8 * 1024 * 1024 if self.limits is None else max(8 * 1024 * 1024, self.limits.max_jsonl_bytes)
+        if (type(self.records) is not tuple or not 0 < len(self.records) <= max_records
                 or any(type(record) is not GenerationRecord for record in self.records)):
-            raise ValueError("Recorded baseline requires at most 16 immutable generation records")
-        if (type(self.prompt_contexts) is not tuple or not 0 < len(self.prompt_contexts) <= 16
+            raise ValueError(f"Recorded baseline requires at most {max_records} immutable generation records")
+        if (type(self.prompt_contexts) is not tuple or not 0 < len(self.prompt_contexts) <= max_records
                 or any(type(context) is not tuple or len(context) != 3 or type(context[0]) is not str
                        for context in self.prompt_contexts)
                 or len({context[0] for context in self.prompt_contexts}) != len(self.prompt_contexts)):
             raise ValueError("Recorded baseline requires unique immutable independent prompt contexts")
         contexts = {item_id: (tokens, thinking) for item_id, tokens, thinking in self.prompt_contexts}
         records = self.run_identity.validate_generations(
-            self.records, candidate_id="baseline:" + self.baseline.sha256, expected_prompt_contexts=contexts)
+            self.records, candidate_id="baseline:" + self.baseline.sha256,
+            expected_prompt_contexts=contexts, limits=self.limits)
         digest = hashlib.sha256()
         serialized_bytes = 0
         for record in records:
             encoded = record_to_json(record).encode("utf-8")
             serialized_bytes += 8 + len(encoded)
-            if serialized_bytes > 8 * 1024 * 1024:
+            if serialized_bytes > max_serialized:
                 raise ValueError("Recorded baseline exceeds the serialized-record byte envelope")
             digest.update(len(encoded).to_bytes(8, "big"))
             digest.update(encoded)
@@ -316,7 +388,7 @@ class RecordedBaseline:
             raise ValueError("Recorded baseline content digest does not match the independent pin")
         if self.run_identity.sha256 != grid.run_identity.sha256 or self.baseline != grid.baseline_proposal.baseline:
             raise ValueError("Recorded baseline does not match the full grid run/numerical identity")
-        contexts = self.run_identity.snapshot_prompt_contexts(expected_prompt_contexts)
+        contexts = self.run_identity.snapshot_prompt_contexts(expected_prompt_contexts, limits=self.limits)
         if contexts is None or tuple(sorted((item_id, tokens, thinking) for item_id, (tokens, thinking) in contexts.items())) != self.prompt_contexts:
             raise ValueError("Recorded baseline does not match independent grid prompt contexts")
         return self.records
@@ -666,15 +738,25 @@ def patch_trial(model: nn.Module, proposal: PatchProposal) -> Iterator[PatchResu
 
 
 def audit_control_perturbations(
-    model: nn.Module, targeted: PatchProposal, controls: dict[str, PatchProposal],
+    model: nn.Module,
+    targeted: PatchProposal,
+    controls: dict[str, PatchProposal],
+    *,
+    norm_rel_tol: float | None = None,
+    require_per_matrix_match: bool = True,
 ) -> dict:
-    """Measure stored numerical controls without forwards, selection or matching claims."""
+    """Measure stored numerical controls serially with guaranteed rollback; optionally verify post-cast norm matching."""
     if (not isinstance(model, nn.Module) or type(targeted) is not PatchProposal
             or type(controls) is not dict or not 0 < len(controls) <= 8):
         raise ValueError("Control comparison requires a model, target and 1 to 8 declared controls")
     if (any(type(label) is not str or not 0 < len(label) <= 64 or label != label.strip() for label in controls)
             or any(type(proposal) is not PatchProposal for proposal in controls.values())):
         raise ValueError("Control comparison requires bounded plain labels and frozen proposals")
+    if norm_rel_tol is not None:
+        if isinstance(norm_rel_tol, bool) or not isinstance(norm_rel_tol, (int, float)) or not math.isfinite(norm_rel_tol) or not 0.0 < norm_rel_tol <= 1.0:
+            raise ValueError("Control norm_rel_tol must be finite and in (0, 1]")
+    if type(require_per_matrix_match) is not bool:
+        raise ValueError("require_per_matrix_match must be a boolean")
     declarations = dict(controls)
     proposals = (targeted, *declarations.values())
     if any(proposal.alpha == 0.0 or not proposal.targets for proposal in proposals):
@@ -712,18 +794,67 @@ def audit_control_perturbations(
         return snapshot
 
     target_audit = audit(targeted)
+    target_total = target_audit["stored_delta_frobenius_norm"]
+    target_by_module = {
+        metric["module_name"]: metric["stored_delta_frobenius_norm"]
+        for metric in target_audit["matrix_metrics"]
+    }
     rows = []
+    all_within_tol = norm_rel_tol is not None and target_total > 0.0
     for label in sorted(declarations):
         control_audit = audit(declarations[label])
-        rows.append({
+        ctrl_total = control_audit["stored_delta_frobenius_norm"]
+        row = {
             "label": label, "audit": control_audit,
-            "stored_norm_difference": control_audit["stored_delta_frobenius_norm"] - target_audit["stored_delta_frobenius_norm"],
+            "stored_norm_difference": ctrl_total - target_total,
             "support_entries_difference": control_audit["support_entries"] - target_audit["support_entries"],
             "bitwise_changed_entries_difference": control_audit["bitwise_changed_entries"] - target_audit["bitwise_changed_entries"],
-        })
-    return {"scope": "registered_stored_control_comparison_only", "baseline_sha256": targeted.baseline.sha256,
-            "targeted": target_audit, "controls": tuple(rows), "norm_matching_validated": False,
-            "causal_utility_measured": False, "repair_acceptance_validated": False}
+        }
+        if norm_rel_tol is not None:
+            total_rel_err = (
+                abs(ctrl_total - target_total) / target_total
+                if target_total > 0.0
+                else (0.0 if ctrl_total == 0.0 else math.inf)
+            )
+            ctrl_by_module = {
+                metric["module_name"]: metric["stored_delta_frobenius_norm"]
+                for metric in control_audit["matrix_metrics"]
+            }
+            same_modules = set(ctrl_by_module) == set(target_by_module)
+            per_mat_errors: dict[str, float] = {}
+            for mod_name in sorted(target_by_module):
+                t_val = target_by_module[mod_name]
+                if mod_name not in ctrl_by_module:
+                    per_mat_errors[mod_name] = math.inf
+                else:
+                    c_val = ctrl_by_module[mod_name]
+                    per_mat_errors[mod_name] = (
+                        abs(c_val - t_val) / t_val
+                        if t_val > 0.0
+                        else (0.0 if c_val == 0.0 else math.inf)
+                    )
+            within_total = target_total > 0.0 and total_rel_err <= norm_rel_tol
+            within_mats = same_modules and all(err <= norm_rel_tol for err in per_mat_errors.values())
+            within = within_total and (within_mats if require_per_matrix_match else True)
+            row["stored_norm_relative_error"] = total_rel_err
+            row["per_matrix_relative_errors"] = per_mat_errors
+            row["within_norm_tolerance"] = within
+            if not within:
+                all_within_tol = False
+        rows.append(row)
+    report = {
+        "scope": "registered_stored_control_comparison_only",
+        "baseline_sha256": targeted.baseline.sha256,
+        "targeted": target_audit,
+        "controls": tuple(rows),
+        "norm_matching_validated": all_within_tol if norm_rel_tol is not None else False,
+        "causal_utility_measured": False,
+        "repair_acceptance_validated": False,
+    }
+    if norm_rel_tol is not None:
+        report["norm_rel_tol"] = float(norm_rel_tol)
+        report["require_per_matrix_match"] = require_per_matrix_match
+    return report
 
 
 def _freeze_record_prompt_contexts(
