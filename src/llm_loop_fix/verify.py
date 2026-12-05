@@ -647,6 +647,104 @@ def compute_sequence_perplexity(
         raise ValueError("Measured perplexity is not representable as a finite float") from error
 
 
+@dataclass(frozen=True)
+class CleanPerplexityReceipt:
+    """Canonical receipt for clean-reference perplexity measured on a frozen prompt bundle."""
+
+    run_sha256: str
+    prompts_sha256: str
+    model_label: str
+    dtype: str
+    sequence_count: int
+    total_predicted_tokens: int
+    clean_perplexity: float
+    schema_version: int = field(default=1, init=False)
+    record_type: str = field(default="clean_perplexity_receipt", init=False)
+
+    def __post_init__(self) -> None:
+        for name in ("run_sha256", "prompts_sha256"):
+            digest = getattr(self, name)
+            if type(digest) is not str or len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+                raise ValueError(f"{name} must be a 64-character lowercase SHA-256")
+        if not isinstance(self.model_label, str) or not self.model_label.strip():
+            raise ValueError("model_label must be a nonempty string")
+        if not isinstance(self.dtype, str) or not self.dtype.strip():
+            raise ValueError("dtype must be a nonempty string")
+        if type(self.sequence_count) is not int or self.sequence_count < 1:
+            raise ValueError("sequence_count must be a positive integer")
+        if type(self.total_predicted_tokens) is not int or self.total_predicted_tokens < 1:
+            raise ValueError("total_predicted_tokens must be a positive integer")
+        if type(self.clean_perplexity) not in (int, float) or not math.isfinite(self.clean_perplexity) or self.clean_perplexity < 1.0:
+            raise ValueError("clean_perplexity must be a finite float >= 1.0")
+
+    def to_dict(self) -> Dict[str, object]:
+        return asdict(self)
+
+    @property
+    def sha256(self) -> str:
+        encoded = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    def to_json(self) -> str:
+        payload = dict(self.to_dict())
+        payload["receipt_sha256"] = self.sha256
+        return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+@torch.no_grad()
+def measure_recorded_clean_perplexity(
+    model: nn.Module,
+    run_identity: EvaluationRunIdentity,
+    prompt_contexts: Dict[str, tuple[tuple[int, ...], bool]],
+    *,
+    limits: BatchLimits | None = None,
+    model_label: str = "in_memory",
+    prompts_sha256: str | None = None,
+) -> CleanPerplexityReceipt:
+    """Measure deterministic clean-reference perplexity on a pinned clean_reference bundle."""
+    if not isinstance(run_identity, EvaluationRunIdentity):
+        raise ValueError("measure_recorded_clean_perplexity requires a frozen EvaluationRunIdentity")
+    if run_identity.profile.track != "validated_repair":
+        raise ValueError("Clean perplexity measurement requires a validated_repair run profile")
+    if any(item.role != "clean_reference" for item in run_identity.dataset.items):
+        raise ValueError("Clean perplexity measurement requires a pure clean_reference run manifest")
+    validated = run_identity.snapshot_prompt_contexts(prompt_contexts, limits=limits)
+    if validated is None:
+        raise ValueError("Clean perplexity measurement requires complete pinned prompt contexts")
+
+    ordered_ids = sorted(item.item_id for item in run_identity.dataset.items)
+    sequences: List[torch.Tensor] = []
+    total_predicted_tokens = 0
+    for item_id in ordered_ids:
+        token_ids, _thinking_open = validated[item_id]
+        if len(token_ids) < 2:
+            raise ValueError(f"Clean reference item {item_id} requires at least 2 prompt tokens for perplexity")
+        sequences.append(torch.tensor(token_ids, dtype=torch.int64))
+        total_predicted_tokens += len(token_ids) - 1
+
+    perplexity = float(compute_sequence_perplexity(model, sequences))
+    if not math.isfinite(perplexity) or perplexity < 1.0:
+        raise ValueError("Measured clean perplexity must be finite and >= 1.0")
+
+    if prompts_sha256 is None:
+        serialized = {item_id: [list(validated[item_id][0]), validated[item_id][1]] for item_id in ordered_ids}
+        prompts_sha256 = hashlib.sha256(
+            json.dumps(serialized, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        ).hexdigest()
+
+    first_param = next(model.parameters(), None)
+    dtype_name = str(first_param.dtype) if first_param is not None else "unknown"
+    return CleanPerplexityReceipt(
+        run_sha256=run_identity.sha256,
+        prompts_sha256=prompts_sha256,
+        model_label=model_label,
+        dtype=dtype_name,
+        sequence_count=len(sequences),
+        total_predicted_tokens=total_predicted_tokens,
+        clean_perplexity=perplexity,
+    )
+
+
 def _build_trial_restorer(model: nn.Module, backup: Dict[str, torch.Tensor]) -> Callable[[], None]:
     """Retain whole-model identity and return the common fatal cleanup guard."""
     original_modules = dict(model.named_modules(remove_duplicate=False))

@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Callable, Mapping, Protocol, Sequence
 
-from .detector import observe_generation_health
+from .detector import RepetitionSpec, TokenTailSpec, observe_generation_health
 from .records import BatchLimits, EvaluationItem, EvaluationProfile, EvaluationRunIdentity, GenerationHealth, GenerationRecord, QualityObservation
 
 
@@ -250,6 +250,153 @@ def evaluate_generation_batch(
             raise ValueError("Invalid grading result transformation or missing observations")
         _grading_health(result, profile)
     return run_identity.validate_generations(results, candidate_id=candidate_id, limits=limits)
+
+
+def summarize_graded_batch(records: Sequence[GenerationRecord]) -> dict[str, object]:
+    """Summarize quality and health observations for a graded generation batch."""
+    total = len(records)
+    graded = 0
+    correct = 0
+    incorrect = 0
+    usable = 0
+    non_usable = 0
+    cap_hits = 0
+    repetition_detected = 0
+    tail_degeneration_detected = 0
+    tail_health_complete = 0
+    thinking_closed = 0
+    for rec in records:
+        if rec.quality is not None:
+            if rec.quality.usability == "usable":
+                usable += 1
+            else:
+                non_usable += 1
+            if rec.quality.grader_status == "graded":
+                graded += 1
+                if rec.quality.correctness is True:
+                    correct += 1
+                elif rec.quality.correctness is False:
+                    incorrect += 1
+        if rec.health is not None:
+            if rec.health.cap_hit:
+                cap_hits += 1
+            if rec.health.repetition_detected is True:
+                repetition_detected += 1
+            if rec.health.token_tail is not None and rec.health.token_tail.status == "complete":
+                tail_health_complete += 1
+                if rec.health.token_tail.meets_threshold is True:
+                    tail_degeneration_detected += 1
+            if rec.health.thinking.closure_complete is True and rec.health.thinking.malformed is False:
+                thinking_closed += 1
+    return {
+        "total": total,
+        "graded": graded,
+        "ungraded": total - graded,
+        "correct": correct,
+        "incorrect": incorrect,
+        "usable": usable,
+        "non_usable": non_usable,
+        "cap_hits": cap_hits,
+        "repetition_detected": repetition_detected,
+        "tail_degeneration_detected": tail_degeneration_detected,
+        "tail_health_complete": tail_health_complete,
+        "thinking_closed": thinking_closed,
+        "accuracy_graded": (correct / graded) if graded > 0 else None,
+    }
+
+
+def grade_and_observe_batch(
+    run_identity: EvaluationRunIdentity,
+    generations: Sequence[GenerationRecord],
+    *,
+    candidate_id: str,
+    expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]] | None = None,
+    repetition_spec: RepetitionSpec | None = None,
+    tail_spec: TokenTailSpec | None = None,
+    attach_default_repetition: bool = True,
+    reobserve_health: bool = False,
+    registry: InstructionRegistry | None = None,
+    limits: BatchLimits | None = None,
+    allow_gsm8k_projection_bridge: bool = False,
+) -> tuple[tuple[GenerationRecord, ...], dict[str, object]]:
+    """Attach deterministic health observations and grade a pinned generation batch."""
+    if not isinstance(run_identity, EvaluationRunIdentity):
+        raise ValueError("grade_and_observe_batch requires a frozen EvaluationRunIdentity")
+    if type(attach_default_repetition) is not bool or type(reobserve_health) is not bool:
+        raise ValueError("attach_default_repetition and reobserve_health must be booleans")
+    if repetition_spec is not None and not isinstance(repetition_spec, RepetitionSpec):
+        raise ValueError("repetition_spec must be a RepetitionSpec or None")
+    if tail_spec is not None and not isinstance(tail_spec, TokenTailSpec):
+        raise ValueError("tail_spec must be a TokenTailSpec or None")
+
+    validated = run_identity.validate_generations(
+        generations,
+        candidate_id=candidate_id,
+        expected_prompt_contexts=expected_prompt_contexts,
+        limits=limits,
+    )
+    profile = run_identity.profile
+    effective_rep_spec = (
+        repetition_spec
+        if repetition_spec is not None
+        else (
+            RepetitionSpec(max_tokens=max(9, min(profile.max_new_tokens, 32768)))
+            if attach_default_repetition
+            else None
+        )
+    )
+    observed_records: list[GenerationRecord] = []
+    for record in validated:
+        needs_observe = (
+            reobserve_health
+            or record.health is None
+            or (effective_rep_spec is not None and record.health.repetition is None)
+            or (tail_spec is not None and record.health.token_tail is None)
+        )
+        if needs_observe:
+            if record.health is not None and not reobserve_health:
+                _grading_health(record, profile)
+            health = observe_generation_health(
+                record,
+                thinking_required=profile.thinking,
+                repetition_spec=effective_rep_spec,
+                tail_spec=tail_spec,
+                profile=profile,
+            )
+            if (
+                record.health is not None
+                and not reobserve_health
+                and tail_spec is None
+                and record.health.token_tail is not None
+            ):
+                health = replace(
+                    health,
+                    token_tail=record.health.token_tail,
+                    observation_version="finish-thinking-patterns-v3",
+                )
+            observed_records.append(replace(record, health=health))
+        else:
+            _grading_health(record, profile)
+            observed_records.append(record)
+
+    graded = evaluate_generation_batch(
+        run_identity,
+        tuple(observed_records),
+        candidate_id=candidate_id,
+        registry=registry,
+        limits=limits,
+        allow_gsm8k_projection_bridge=allow_gsm8k_projection_bridge,
+    )
+    summary: dict[str, object] = {
+        "schema_version": 1,
+        "record_type": "graded_generation_summary",
+        "run_sha256": run_identity.sha256,
+        "candidate_id": candidate_id,
+        "repetition_spec_sha256": effective_rep_spec.sha256 if effective_rep_spec is not None else None,
+        "tail_spec_sha256": tail_spec.sha256 if tail_spec is not None else None,
+        "counts": summarize_graded_batch(graded),
+    }
+    return graded, summary
 
 
 def evaluate_math_generation(

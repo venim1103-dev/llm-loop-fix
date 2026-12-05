@@ -50,13 +50,26 @@ jobs:
           python -m pip install --no-deps -e '.[dev]'
           python -m pip check
       - name: Ruff
-        run: ruff check src tests .devcontainer/smoke.py .devcontainer/gpu-ngc/smoke.py .github/hooks/outcome_checkpoint.py
+        run: >-
+          python .github/scripts/run_with_annotations.py
+          --title "Ruff (Python ${{ matrix.python }})" --
+          ruff check src tests .devcontainer/smoke.py .devcontainer/gpu-ngc/smoke.py
+          .github/hooks/outcome_checkpoint.py .github/scripts/run_with_annotations.py
       - name: Pytest
-        run: python -m pytest -q
+        run: >-
+          python .github/scripts/run_with_annotations.py
+          --title "Pytest (Python ${{ matrix.python }})" --
+          python -m pytest -q
       - name: Shellcheck
-        run: shellcheck .devcontainer/prepare-build.sh .devcontainer/gpu-ngc/check.sh
+        run: >-
+          python .github/scripts/run_with_annotations.py
+          --title "Shellcheck (Python ${{ matrix.python }})" --
+          shellcheck .devcontainer/prepare-build.sh .devcontainer/gpu-ngc/check.sh
       - name: Offline Tiny-Model Smoke
-        run: python .devcontainer/smoke.py
+        run: >-
+          python .github/scripts/run_with_annotations.py
+          --title "Offline Smoke (Python ${{ matrix.python }})" --
+          python .devcontainer/smoke.py
 
   packaging:
     name: Wheel & Sdist Build Check
@@ -118,20 +131,27 @@ jobs:
             /tmp/wheel-smoke/bin/llm-loop-fix generate-records --help
             /tmp/wheel-smoke/bin/llm-loop-fix admit-runtime --help
             /tmp/wheel-smoke/bin/llm-loop-fix prepare-gsm8k --help
+            /tmp/wheel-smoke/bin/llm-loop-fix prepare-clean-corpus --help
+            /tmp/wheel-smoke/bin/llm-loop-fix grade-records --help
+            /tmp/wheel-smoke/bin/llm-loop-fix measure-perplexity --help
             /tmp/wheel-smoke/bin/llm-loop-fix select-development --help
             /tmp/wheel-smoke/bin/llm-loop-fix confirm-repair --help
             /tmp/wheel-smoke/bin/python -c '
           import llm_loop_fix
           from llm_loop_fix import (
+              BUILTIN_MIT_CLEAN_ITEMS,
               BatchLimits,
               admit_ngc_runtime,
               evaluate_confirmation_gate,
+              grade_and_observe_batch,
+              prepare_clean_corpus,
               prepare_gsm8k_pilot,
               run_resumable_generation,
               select_development_candidate,
           )
           assert llm_loop_fix.__file__.startswith("/tmp/wheel-smoke/")
           assert BatchLimits.strict_default().max_samples == 16
+          assert len(BUILTIN_MIT_CLEAN_ITEMS) == 32
           print("Wheel smoke passed:", llm_loop_fix.__file__)
           '
           )

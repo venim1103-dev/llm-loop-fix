@@ -11,7 +11,8 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import List
 
-from .detector import diagnose_generation_batch
+from .detector import TokenTailSpec, diagnose_generation_batch
+from .evaluation import grade_and_observe_batch
 from .records import (
     BatchLimits,
     EvaluationRunIdentity,
@@ -20,8 +21,9 @@ from .records import (
     _reject_constant,
     _unique_object,
     load_generation_records_jsonl,
+    record_to_json,
 )
-from .prepare import prepare_gsm8k_pilot, prepare_gsm8k_train_splits
+from .prepare import prepare_clean_corpus, prepare_gsm8k_pilot, prepare_gsm8k_train_splits
 from .runner import (
     QWEN35_EXPECTED_EOS_TOKEN_IDS,
     QWEN35_EXPECTED_MTP_TENSOR_COUNT,
@@ -235,6 +237,68 @@ def main() -> None:
     prep.add_argument("--quarantined-prompt-sha256", action="append", default=[])
     prep.add_argument("--quarantined-normalized-prompt-sha256", action="append", default=[])
 
+    clean_prep = subparsers.add_parser(
+        "prepare-clean-corpus",
+        help="Freeze a deterministic MIT/custom clean_reference corpus for WP07 preservation checks",
+    )
+    clean_prep.add_argument("--output-dir", required=True, help="Directory to write pinned run.json, prompts.json, and receipt")
+    clean_prep.add_argument("--builtin-mit-corpus", action="store_true", help="Use the built-in 32-item MIT clean preservation corpus")
+    clean_prep.add_argument("--input-jsonl", help="Custom local MIT/CC0 clean corpus JSONL file")
+    clean_prep.add_argument("--source-name", help="Source identifier required when using --input-jsonl")
+    clean_prep.add_argument("--source-revision", help="Optional 40-char lowercase hex revision for --input-jsonl")
+    clean_prep.add_argument("--license-id", default="MIT")
+    clean_prep.add_argument("--tokenizer", required=True, help="Local pinned tokenizer directory")
+    clean_prep.add_argument("--item-count", type=int, help="Optional subset count (omit for all items)")
+    clean_prep.add_argument("--seed", type=int, default=0)
+    clean_prep.add_argument("--samples-per-item", type=int, default=1)
+    clean_prep.add_argument("--backend-version", default="0.20.1+7124b12a.nv26.5.50625635")
+    clean_prep.add_argument("--dependency-lock-sha256", default="0" * 64)
+    clean_prep.add_argument("--git-commit", default="0" * 40)
+    clean_prep.add_argument("--expected-chat-template-sha256", default=SOURCE_CHAT_TEMPLATE_SHA256)
+    clean_prep.add_argument("--allow-unpinned-chat-template", action="store_true")
+    clean_prep.add_argument(
+        "--expected-eos-token-ids",
+        default=",".join(str(token) for token in QWEN35_EXPECTED_EOS_TOKEN_IDS),
+    )
+    clean_prep.add_argument("--quarantined-run-manifest", action="append", default=[])
+    clean_prep.add_argument("--quarantined-prompt-sha256", action="append", default=[])
+    clean_prep.add_argument("--quarantined-normalized-prompt-sha256", action="append", default=[])
+
+    grade = subparsers.add_parser(
+        "grade-records",
+        help="Attach health observations and pinned math-verify@0.9.0 grading to raw NGC GenerationRecord JSONL",
+    )
+    grade.add_argument("--run-manifest", required=True)
+    grade.add_argument("--expected-run-sha256", required=True)
+    grade.add_argument("--candidate-id", required=True)
+    grade.add_argument("--generations", required=True, help="Raw GenerationRecord JSONL from generate-records")
+    grade.add_argument("--output-jsonl", required=True, help="Atomic output path for graded + health-observed JSONL")
+    grade.add_argument("--expected-prompt-contexts")
+    grade.add_argument("--expected-prompt-contexts-sha256")
+    grade.add_argument("--envelope", choices=("strict", "profile"), default="profile")
+    grade.add_argument("--allow-gsm8k-projection-bridge", action="store_true")
+    grade.add_argument(
+        "--whitespace-token-ids",
+        help="Optional comma-separated whitespace token IDs to attach complete TokenTailSpec health observations",
+    )
+    grade.add_argument("--tail-min-run-tokens", type=int, default=16)
+    grade.add_argument("--no-repetition-scan", action="store_true")
+    grade.add_argument("--reobserve-health", action="store_true")
+    grade.add_argument("--summary-out", help="Optional atomic JSON output path for the grading summary receipt")
+
+    ppl = subparsers.add_parser(
+        "measure-perplexity",
+        help="Measure deterministic clean-reference perplexity on a frozen clean_reference bundle (stored dtype)",
+    )
+    ppl.add_argument("--run-manifest", required=True)
+    ppl.add_argument("--expected-run-sha256", required=True)
+    ppl.add_argument("--expected-prompt-contexts", required=True)
+    ppl.add_argument("--expected-prompt-contexts-sha256", required=True)
+    ppl.add_argument("--model", required=True, help="Local checkpoint directory (loaded with trust_remote_code=False, torch_dtype=auto)")
+    ppl.add_argument("--envelope", choices=("strict", "profile"), default="profile")
+    ppl.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    ppl.add_argument("--output-json", help="Optional atomic JSON output path for the CleanPerplexityReceipt")
+
     sel = subparsers.add_parser(
         "select-development",
         help="Deterministic WP07 development selection over pinned baseline and candidate JSONLs",
@@ -400,6 +464,137 @@ def main() -> None:
                     **common_kwargs,
                 )
             print(json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "prepare-clean-corpus":
+        try:
+            eos_ids = _parse_eos_ids(args.expected_eos_token_ids)
+            receipt = prepare_clean_corpus(
+                args.output_dir,
+                use_builtin_mit_corpus=args.builtin_mit_corpus,
+                input_jsonl=args.input_jsonl,
+                source_name=args.source_name,
+                source_revision=args.source_revision,
+                license_id=args.license_id,
+                tokenizer_path=args.tokenizer,
+                item_count=args.item_count,
+                seed=args.seed,
+                samples_per_item=args.samples_per_item,
+                backend_version=args.backend_version,
+                dependency_lock_sha256=args.dependency_lock_sha256,
+                git_commit=args.git_commit,
+                chat_template_sha256=args.expected_chat_template_sha256,
+                allow_unpinned_chat_template=args.allow_unpinned_chat_template,
+                eos_token_ids=eos_ids,
+                quarantined_run_manifests=tuple(args.quarantined_run_manifest),
+                quarantined_prompt_sha256=tuple(args.quarantined_prompt_sha256),
+                quarantined_normalized_prompt_sha256=tuple(args.quarantined_normalized_prompt_sha256),
+            )
+            print(json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "grade-records":
+        try:
+            if not args.candidate_id.strip() or len(args.candidate_id.encode("utf-8")) > 256:
+                raise ValueError("Expected candidate must be nonempty and at most 256 UTF-8 bytes")
+            if (args.expected_prompt_contexts is None) != (args.expected_prompt_contexts_sha256 is None):
+                raise ValueError("Expected prompt contexts require both file and SHA-256 arguments")
+            identity, limits = _load_run_manifest(
+                args.run_manifest, args.expected_run_sha256, envelope=args.envelope
+            )
+            if identity.profile.task == "ifeval":
+                raise ValueError("grade-records supports pinned math grading only; no official IFEval registry is loaded")
+            prompt_contexts = None
+            if args.expected_prompt_contexts is not None:
+                prompt_contexts = _load_prompt_contexts(
+                    args.expected_prompt_contexts,
+                    args.expected_prompt_contexts_sha256,
+                    identity,
+                    limits=limits,
+                )
+            raw_records = _read_generation_records(args.generations, limits=limits)
+            tail_spec = None
+            if args.whitespace_token_ids is not None:
+                ws_ids = _parse_eos_ids(args.whitespace_token_ids)
+                tail_spec = TokenTailSpec(
+                    tokenizer_repo=identity.profile.tokenizer_repo,
+                    tokenizer_revision=identity.profile.tokenizer_revision,
+                    whitespace_token_ids=ws_ids,
+                    eos_token_ids=identity.profile.eos_token_ids,
+                    min_run_tokens=args.tail_min_run_tokens,
+                    max_tokens=max(args.tail_min_run_tokens, min(identity.profile.max_new_tokens, 32768)),
+                )
+            graded, summary = grade_and_observe_batch(
+                identity,
+                raw_records,
+                candidate_id=args.candidate_id,
+                expected_prompt_contexts=prompt_contexts,
+                tail_spec=tail_spec,
+                attach_default_repetition=not args.no_repetition_scan,
+                reobserve_health=args.reobserve_health,
+                limits=limits,
+                allow_gsm8k_projection_bridge=args.allow_gsm8k_projection_bridge,
+            )
+            jsonl_text = "\n".join(record_to_json(rec) for rec in graded) + "\n"
+            _write_json_atomic(args.output_jsonl, jsonl_text)
+            summary = dict(summary)
+            summary["output_jsonl"] = str(args.output_jsonl)
+            summary["output_jsonl_sha256"] = hashlib.sha256(jsonl_text.encode("utf-8")).hexdigest()
+            summary_text = json.dumps(summary, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            if args.summary_out:
+                _write_json_atomic(args.summary_out, summary_text + "\n")
+            print(summary_text)
+        except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "measure-perplexity":
+        try:
+            model_target = Path(args.model)
+            if model_target.is_symlink():
+                raise ValueError(f"Model checkpoint path must not be a symlink: {model_target}")
+            identity, limits = _load_run_manifest(
+                args.run_manifest, args.expected_run_sha256, envelope=args.envelope
+            )
+            prompt_contexts = _load_prompt_contexts(
+                args.expected_prompt_contexts,
+                args.expected_prompt_contexts_sha256,
+                identity,
+                limits=limits,
+            )
+            import torch
+            from transformers import AutoModelForCausalLM
+            from .verify import measure_recorded_clean_perplexity
+
+            device = (
+                "cuda"
+                if (args.device == "cuda" or (args.device == "auto" and torch.cuda.is_available()))
+                else "cpu"
+            )
+            model = AutoModelForCausalLM.from_pretrained(
+                os.fspath(model_target),
+                local_files_only=True,
+                trust_remote_code=False,
+                torch_dtype="auto",
+            )
+            model.to(device)
+            model.eval()
+            receipt = measure_recorded_clean_perplexity(
+                model,
+                identity,
+                prompt_contexts,
+                limits=limits,
+                model_label=str(model_target),
+                prompts_sha256=args.expected_prompt_contexts_sha256,
+            )
+            receipt_text = receipt.to_json()
+            if args.output_json:
+                _write_json_atomic(args.output_json, receipt_text + "\n")
+            print(receipt_text)
         except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
             parser.error(str(error))
         return

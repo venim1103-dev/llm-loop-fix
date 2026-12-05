@@ -320,25 +320,38 @@ offline engineering increments are complete:
    and `run` disabled), and tests in
    [test_wp07_selection.py](../tests/test_wp07_selection.py) and
    [test_norm_matched_controls.py](../tests/test_norm_matched_controls.py).
+4. **Two-environment CLI bridge + WP07 clean preservation prep + CI failure
+   annotations:** `grade_and_observe_batch` / `grade-records` in
+   [evaluation.py](../src/llm_loop_fix/evaluation.py) + [cli.py](../src/llm_loop_fix/cli.py)
+   (attaching `RepetitionSpec` + optional `TokenTailSpec` health and pinned
+   `math-verify@0.9.0` grading to raw NGC JSONLs before `select-development` /
+   `confirm-repair`), `prepare_clean_corpus` / `prepare-clean-corpus` with the
+   32-item MIT built-in clean non-math preservation corpus and run-manifest
+   overlap quarantine in [prepare.py](../src/llm_loop_fix/prepare.py),
+   `measure_recorded_clean_perplexity` / `measure-perplexity` in
+   [verify.py](../src/llm_loop_fix/verify.py) (stored-dtype `torch_dtype="auto"`),
+   GitHub Actions `::error::` annotation wrapper in
+   [.github/scripts/run_with_annotations.py](../.github/scripts/run_with_annotations.py),
+   and tests in [test_end_to_end_cli_bridge.py](../tests/test_end_to_end_cli_bridge.py).
 
 No dependency locks or experiment allowances changed.
 
-**Verification boundary (2026-12-04):** local bare Python 3.11 checks passed
-(`py_compile` across all `.py` files, AST static/whitespace/Markdown checks,
-`bash -n` on `.devcontainer` scripts and extracted CI blocks, all tests in
-`test_prepare.py` and `test_wp07_selection.py`, all 21 pure-Python tests in
-`test_runner_and_scale.py`, all 8 hardened defect cases in
-`manifest.validate_edit_manifest`, and mocked 20-sample GSM8K bridge grading).
-Full `pytest` (including all 1,461 prior tests and the PyTorch-backed tests in
-`test_p12_and_manifest.py`, `test_norm_matched_controls.py`, and
-`test_runner_and_scale.py`), `ruff`, `shellcheck`, and the `packaging` job are
-pending GitHub Actions execution upon push.
+**Verification boundary (2026-12-05):** Increments 1–3 passed full GitHub
+Actions CI at commit `719a341` on `venim1103/llm-loop-fix` (Python 3.10 CPU +
+Python 3.12 CPU — 1,514 `pytest` tests, `ruff`, `shellcheck`, offline smoke —
+plus Wheel & Sdist Build Check and both `cpu`/`cu128` Container Images).
+Increment 4 pure-Python checks passed locally (`test_end_to_end_cli_bridge.py`,
+`test_prepare.py`, `test_wp07_selection.py`, `py_compile`, AST checks); full
+CI validation of Increment 4 (including `math-verify@0.9.0` grading of all 32
+built-in clean items and PyTorch `measure_recorded_clean_perplexity`) awaits
+push.
 
 **Two-environment workflow (R06):** prepare frozen manifests via
-`prepare-gsm8k`, verify the NGC container via `admit-runtime`, generate inside
-the NGC GPU container via `generate-records` (writing versioned
-`GenerationRecord` JSONL under `.runs/<experiment_id>/`), and grade/select/confirm
-offline in the locked CPU environment via `diagnose-records --envelope profile`,
+`prepare-gsm8k` and `prepare-clean-corpus`, verify the NGC container via
+`admit-runtime`, generate inside the NGC GPU container via `generate-records`
+(and optionally measure stored-dtype clean perplexity via `measure-perplexity`),
+and grade/select/confirm offline in the locked CPU environment via
+`grade-records --envelope profile`, `diagnose-records --envelope profile`,
 `compare-records --envelope profile --allow-gsm8k-projection-bridge`,
 `select-development --envelope profile`, and `confirm-repair --envelope profile`.
 

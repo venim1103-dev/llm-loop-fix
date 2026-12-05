@@ -267,3 +267,75 @@ def test_development_grid_profile_envelope_and_select_candidate_bridge():
     assert artifact.development_grid_sha256 == grid.sha256
     assert artifact.selected_candidate_id == id_b
     assert math.isclose(artifact.selected_alpha, 2.5)
+
+
+def test_measure_recorded_clean_perplexity_deterministic_and_fail_closed():
+    from llm_loop_fix.verify import measure_recorded_clean_perplexity
+
+    class _TinyCausalLM(nn.Module):
+        def __init__(self, vocab: int = 32, hidden: int = 16):
+            super().__init__()
+            torch.manual_seed(77)
+            self.embed = nn.Embedding(vocab, hidden)
+            self.head = nn.Linear(hidden, vocab)
+
+        def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+            return self.head(self.embed(input_ids))
+
+    model = _TinyCausalLM().eval()
+    profile = EvaluationProfile(
+        track="validated_repair",
+        task="gsm8k",
+        model_repo="Qwen/Qwen3.5-0.8B",
+        model_revision="2fc06364715b967f1860aea9cf38778875588b17",
+        tokenizer_repo="Qwen/Qwen3.5-0.8B",
+        tokenizer_revision="2fc06364715b967f1860aea9cf38778875588b17",
+        chat_template_sha256="a" * 64,
+        backend="vllm",
+        backend_version="0.20.1",
+        grader="math-verify",
+        grader_version="0.9.0",
+        dependency_lock_sha256="b" * 64,
+        eos_token_ids=(248046,),
+        max_new_tokens=64,
+        max_model_len=128,
+        samples_per_item=1,
+    )
+    clean_items = tuple(
+        EvaluationItem(
+            item_id=f"clean-{i:02d}",
+            source="llm-loop-fix:builtin-mit-clean-v1",
+            source_revision="d" * 40,
+            role="clean_reference",
+            prompt=f"Clean fact {i}",
+            reference_answer=str(i),
+            evaluator_id="math-verify",
+        )
+        for i in range(4)
+    )
+    clean_run = EvaluationRunIdentity(DatasetManifest(clean_items), profile, "e" * 40)
+    contexts = {f"clean-{i:02d}": ((1, 2, 3, 4 + i, 5), True) for i in range(4)}
+
+    r1 = measure_recorded_clean_perplexity(model, clean_run, contexts, model_label="tiny-offline")
+    r2 = measure_recorded_clean_perplexity(model, clean_run, contexts, model_label="tiny-offline")
+    assert r1.clean_perplexity == r2.clean_perplexity
+    assert math.isfinite(r1.clean_perplexity) and r1.clean_perplexity >= 1.0
+    assert r1.sequence_count == 4
+    assert r1.total_predicted_tokens == 16
+    assert r1.sha256 == r2.sha256
+    assert r1.run_sha256 == clean_run.sha256
+
+    # Non-clean_reference run must be refused fail-closed.
+    dev_item = EvaluationItem(
+        item_id="dev-00",
+        source="openai/gsm8k",
+        source_revision="e53f048856ff4f594e959d75785d2c2d37b678ee",
+        role="development",
+        prompt="Dev item",
+        reference_answer="1",
+        evaluator_id="math-verify",
+    )
+    dev_run = EvaluationRunIdentity(DatasetManifest((dev_item,)), profile, "e" * 40)
+    with pytest.raises(ValueError, match="clean_reference"):
+        measure_recorded_clean_perplexity(model, dev_run, {"dev-00": ((1, 2, 3), True)})
+

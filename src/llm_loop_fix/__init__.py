@@ -4,8 +4,9 @@ from importlib import import_module as _import_module
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from . import detector as detector, localize as localize, manifest as manifest, patch as patch, prepare as prepare, probe as probe, records as records, runner as runner, selection as selection, verify as verify
+    from . import detector as detector, evaluation as evaluation, localize as localize, manifest as manifest, patch as patch, prepare as prepare, probe as probe, records as records, runner as runner, selection as selection, verify as verify
     from .detector import LoopAnalysis, detect_loop_onset
+    from .evaluation import grade_and_observe_batch, summarize_graded_batch
     from .localize import (
         CulpritMatrix,
         LocalizationReport,
@@ -39,10 +40,15 @@ if TYPE_CHECKING:
     from .probe import TrajectoryActivations, collect_contrastive_activations
     from .records import BatchLimits, iter_generation_records_jsonl, load_generation_records_jsonl
     from .prepare import (
+        BUILTIN_MIT_CLEAN_ITEMS,
+        BUILTIN_MIT_CLEAN_REVISION,
+        BUILTIN_MIT_CLEAN_SOURCE,
+        CleanCorpusReceipt,
         PreparedPilotReceipt,
         PreparedRunArtifact,
         PreparedTrainSplitsReceipt,
         load_gsm8k_jsonl,
+        prepare_clean_corpus,
         prepare_gsm8k_pilot,
         prepare_gsm8k_train_splits,
     )
@@ -66,7 +72,15 @@ if TYPE_CHECKING:
         student_t_cdf,
         student_t_quantile,
     )
-    from .verify import SweepCandidate, SweepResult, patch_trial, run_alpha_sweep, run_recorded_alpha_sweep
+    from .verify import (
+        CleanPerplexityReceipt,
+        SweepCandidate,
+        SweepResult,
+        measure_recorded_clean_perplexity,
+        patch_trial,
+        run_alpha_sweep,
+        run_recorded_alpha_sweep,
+    )
 
 __all__ = [
     "LoopAnalysis",
@@ -111,9 +125,18 @@ __all__ = [
     "PreparedRunArtifact",
     "PreparedPilotReceipt",
     "PreparedTrainSplitsReceipt",
+    "BUILTIN_MIT_CLEAN_SOURCE",
+    "BUILTIN_MIT_CLEAN_REVISION",
+    "BUILTIN_MIT_CLEAN_ITEMS",
+    "CleanCorpusReceipt",
     "load_gsm8k_jsonl",
+    "prepare_clean_corpus",
     "prepare_gsm8k_pilot",
     "prepare_gsm8k_train_splits",
+    "grade_and_observe_batch",
+    "summarize_graded_batch",
+    "CleanPerplexityReceipt",
+    "measure_recorded_clean_perplexity",
     "run_recorded_alpha_sweep",
     "ProblemClusteredStats",
     "DevelopmentSelectionPolicy",
@@ -172,9 +195,18 @@ _EXPORT_MODULES = {
     "PreparedRunArtifact": "prepare",
     "PreparedPilotReceipt": "prepare",
     "PreparedTrainSplitsReceipt": "prepare",
+    "BUILTIN_MIT_CLEAN_SOURCE": "prepare",
+    "BUILTIN_MIT_CLEAN_REVISION": "prepare",
+    "BUILTIN_MIT_CLEAN_ITEMS": "prepare",
+    "CleanCorpusReceipt": "prepare",
     "load_gsm8k_jsonl": "prepare",
+    "prepare_clean_corpus": "prepare",
     "prepare_gsm8k_pilot": "prepare",
     "prepare_gsm8k_train_splits": "prepare",
+    "grade_and_observe_batch": "evaluation",
+    "summarize_graded_batch": "evaluation",
+    "CleanPerplexityReceipt": "verify",
+    "measure_recorded_clean_perplexity": "verify",
     "run_recorded_alpha_sweep": "verify",
     "ProblemClusteredStats": "selection",
     "DevelopmentSelectionPolicy": "selection",
