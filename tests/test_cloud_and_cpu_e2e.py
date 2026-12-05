@@ -929,7 +929,9 @@ def test_tiny_qwen2_pure_cpu_end_to_end_pipeline(tmp_path: Path):
         pruned_receipt_paths=pruned_receipts,
     )
     assert summary["repair_acceptance_validated"] is False
+    assert summary["ngc_image"] is not None
     assert sum_md.is_file()
+    assert summary["ngc_image"] in sum_md.read_text(encoding="utf-8")
 
     # Immutable base checkpoint remained completely untouched
     assert audit_safetensors(ckpt_dir / "model.safetensors")["file_sha256"] == before_base_audit["file_sha256"]

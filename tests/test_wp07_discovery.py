@@ -638,4 +638,33 @@ def test_summarize_wp07_discovery_abstained_and_confirmed(tmp_path: Path, monkey
     assert conf_summary["hardware_and_disk"]["peak_vram_mib"] == 7820.0
     assert conf_summary["hardware_and_disk"]["reclaimed_bytes"] == 1600000000
     assert hashlib.sha256(sum_json.read_bytes()).hexdigest() is not None
-    assert "Confirmation Statistics" in sum_md.read_text(encoding="utf-8")
+    conf_md_text = sum_md.read_text(encoding="utf-8")
+    assert "Confirmation Statistics" in conf_md_text
+    assert "nvcr.io/nvidia/vllm@sha256:" in conf_md_text
+
+    # Container-free budget contract carries runtime_label into summary JSON + Markdown
+    native_budget = tmp_path / "native_budget.json"
+    native_budget.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "record_type": "wp07_discovery_budget_contract",
+            "experiment_id": "wp07-native-test",
+            "gpu_target": "NVIDIA L4 (24 GB VRAM, Colab)",
+            "ngc_image": None,
+            "runtime_label": "native:strict-bf16:vllm:0.10.0",
+        }),
+        encoding="utf-8",
+    )
+    native_sum_json = tmp_path / "native_summary.json"
+    native_sum_md = tmp_path / "native_summary.md"
+    native_summary = summarize_wp07_discovery(
+        budget_contract_path=native_budget,
+        trial_receipt_path=abstained_trial,
+        output_json_path=native_sum_json,
+        output_md_path=native_sum_md,
+    )
+    assert native_summary["ngc_image"] is None
+    assert native_summary["runtime_label"] == "native:strict-bf16:vllm:0.10.0"
+    native_md_text = native_sum_md.read_text(encoding="utf-8")
+    assert "native:strict-bf16:vllm:0.10.0" in native_md_text
+    assert "**NGC Image**" not in native_md_text

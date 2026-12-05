@@ -847,6 +847,12 @@ def _render_wp07_summary_markdown(summary: dict[str, Any]) -> str:
         f"- **Experiment ID**: `{summary['experiment_id']}`",
         f"- **Validated Export Enabled**: `{summary['validated_export_enabled']}` (remains disabled until an empirical confirmation gate passes)",
         f"- **Target GPU**: {summary['gpu_target']}",
+    ]
+    if summary.get("runtime_label"):
+        lines.append(f"- **Runtime**: `{summary['runtime_label']}`")
+    if summary.get("ngc_image"):
+        lines.append(f"- **NGC Image**: `{summary['ngc_image']}`")
+    lines.extend([
         "",
         "## Stage Receipts",
         "",
@@ -864,7 +870,7 @@ def _render_wp07_summary_markdown(summary: dict[str, Any]) -> str:
             else ""
         ),
         f"- **Independent Confirmation**: `{summary['confirmation_outcome']}`",
-    ]
+    ])
     conf_stats = summary.get("confirmation_stats")
     if isinstance(conf_stats, dict):
         lines.extend([
@@ -998,7 +1004,8 @@ def summarize_wp07_discovery(
         "overall_outcome": overall,
         "experiment_id": budget["experiment_id"],
         "gpu_target": budget["gpu_target"],
-        "ngc_image": budget["ngc_image"],
+        "ngc_image": budget.get("ngc_image"),
+        "runtime_label": budget.get("runtime_label"),
         "runtime_admitted": admitted,
         "localization_outcome": loc_outcome,
         "localization_abstention_reason": loc_abstain,
