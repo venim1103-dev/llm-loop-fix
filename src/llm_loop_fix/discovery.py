@@ -886,7 +886,7 @@ def _render_wp07_summary_markdown(summary: dict[str, Any]) -> str:
     hw = summary["hardware_and_disk"]
     lines.extend([
         "",
-        "## RTX A3000 Telemetry & Disk Hygiene",
+        "## Hardware Telemetry & Disk Hygiene",
         "",
         f"- **Telemetry Files Aggregated**: {hw['telemetry_files_count']}",
         f"- **Total GPU Wall Time**: {hw['total_wall_seconds']:.1f} s ({hw['total_wall_seconds'] / 60.0:.2f} min)",
@@ -1016,11 +1016,17 @@ def summarize_wp07_discovery(
             continue
         t = _read_json_object(p)
         telem_count += 1
-        wall = t.get("wall_time_seconds")
-        if _is_plain_finite(wall):
+        wall = t.get("elapsed_seconds")
+        if not _is_plain_finite(wall):
+            wall = t.get("wall_time_seconds")
+        if _is_plain_finite(wall) and float(wall) >= 0.0:
             total_wall_s += float(wall)
         vram = t.get("peak_vram_mib")
-        if _is_plain_finite(vram):
+        if not _is_plain_finite(vram):
+            vram_bytes = t.get("peak_vram_bytes")
+            if type(vram_bytes) is int and vram_bytes >= 0:
+                vram = round(vram_bytes / (1024.0 * 1024.0), 2)
+        if _is_plain_finite(vram) and float(vram) >= 0.0:
             vram_f = float(vram)
             peak_vram_mib = vram_f if peak_vram_mib is None else max(peak_vram_mib, vram_f)
 

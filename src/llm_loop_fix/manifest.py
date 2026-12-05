@@ -1150,6 +1150,73 @@ def apply_exact_patch_distribution(
         staging.unlink(missing_ok=True)
 
 
+def _canonical_target_aliases(runtime_name: str) -> tuple[str, ...]:
+    """Return explicit canonical checkpoint key aliases for known text-tower prefixes."""
+    aliases: list[str] = [runtime_name]
+    if runtime_name.startswith("model.layers."):
+        suffix = runtime_name[len("model."):]
+        aliases.extend((f"model.language_model.{suffix}", f"language_model.{suffix}"))
+    elif runtime_name.startswith("layers."):
+        aliases.extend((
+            f"model.{runtime_name}",
+            f"model.language_model.{runtime_name}",
+            f"language_model.{runtime_name}",
+        ))
+    elif runtime_name.startswith("model.language_model."):
+        suffix = runtime_name[len("model.language_model."):]
+        aliases.extend((f"model.{suffix}", f"language_model.{suffix}", suffix))
+    elif runtime_name.startswith("language_model."):
+        suffix = runtime_name[len("language_model."):]
+        aliases.extend((f"model.{runtime_name}", f"model.{suffix}", suffix))
+    return tuple(dict.fromkeys(aliases))
+
+
+def _load_existing_trial_manifest(
+    out_dir: Path,
+    *,
+    candidate_id: str,
+    arm: str,
+    proposal: PatchProposal,
+) -> Dict[str, Any]:
+    """Validate an existing trial directory's manifest before reusing or rematerializing missing shards."""
+    if out_dir.is_symlink() or not out_dir.is_dir():
+        raise FileExistsError(f"Trial output path exists and is not a regular directory: {out_dir}")
+    manifest_path = out_dir / "trial_manifest.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise FileExistsError(
+            f"Trial output directory already exists without a valid trial_manifest.json: {out_dir}"
+        )
+    try:
+        raw = json.loads(
+            manifest_path.read_text(encoding="utf-8"),
+            object_pairs_hook=_unique_object_hook,
+            parse_constant=_reject_nonfinite,
+        )
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+        raise ValueError(f"Existing trial_manifest.json is unreadable or corrupt: {manifest_path}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"Existing trial_manifest.json must be a JSON object: {manifest_path}")
+    if raw.get("schema") != TRIAL_CHECKPOINT_SCHEMA:
+        raise ValueError(f"Existing trial_manifest.json has unexpected schema: {raw.get('schema')!r}")
+    if raw.get("trial_only_unvalidated") is not True or raw.get("repair_acceptance_validated") is not False:
+        raise ValueError(f"Refusing to touch non-trial or validated checkpoint directory: {out_dir}")
+    recorded_sha = raw.get("manifest_sha256")
+    body = {k: v for k, v in raw.items() if k != "manifest_sha256"}
+    if not isinstance(recorded_sha, str) or recorded_sha != digest_object(body):
+        raise ValueError(f"Existing trial_manifest.json SHA-256 verification failed: {manifest_path}")
+    if (
+        raw.get("candidate_id") != candidate_id
+        or raw.get("arm") != arm
+        or raw.get("proposal_sha256") != proposal.sha256
+        or raw.get("baseline_sha256") != proposal.baseline.sha256
+    ):
+        raise ValueError(
+            f"Existing trial directory identity mismatch for {candidate_id} in {out_dir}; "
+            "refusing to overwrite trial checkpoint from a different proposal or baseline"
+        )
+    return raw
+
+
 @torch.no_grad()
 def materialize_trial_checkpoint(
     *,
@@ -1159,6 +1226,7 @@ def materialize_trial_checkpoint(
     candidate_id: str,
     arm: Literal["targeted", "random_direction_control", "random_column_control"] = "targeted",
     extra_metadata: Optional[Mapping[str, Any]] = None,
+    rematerialize_missing_shards: bool = False,
 ) -> Dict[str, Any]:
     """Materialize an unvalidated trial checkpoint directory for NGC evaluation, preserving all untouched/MTP bytes."""
     if not isinstance(proposal, PatchProposal):
@@ -1169,15 +1237,45 @@ def materialize_trial_checkpoint(
         raise ValueError("candidate_id must be a nonempty string of at most 256 UTF-8 bytes")
     if arm not in ("targeted", "random_direction_control", "random_column_control"):
         raise ValueError("arm must be targeted, random_direction_control, or random_column_control")
+    if type(rematerialize_missing_shards) is not bool:
+        raise ValueError("rematerialize_missing_shards must be a boolean")
 
     base_dir = Path(base_checkpoint_dir)
     out_dir = Path(output_dir)
     if base_dir.is_symlink() or not base_dir.is_dir():
         raise ValueError(f"Base checkpoint directory must be a real non-symlink directory: {base_dir}")
-    if out_dir.exists() or out_dir.is_symlink():
-        raise FileExistsError(f"Trial output directory already exists; refusing overwrite: {out_dir}")
     if out_dir.resolve() == base_dir.resolve():
         raise FileExistsError("Trial output directory cannot collide with base checkpoint directory")
+
+    existing_manifest: Dict[str, Any] | None = None
+    if out_dir.exists() or out_dir.is_symlink():
+        if not rematerialize_missing_shards:
+            raise FileExistsError(f"Trial output directory already exists; refusing overwrite: {out_dir}")
+        existing_manifest = _load_existing_trial_manifest(
+            out_dir, candidate_id=candidate_id, arm=arm, proposal=proposal
+        )
+        pruned_receipt = out_dir / "pruned_receipt.json"
+        if pruned_receipt.is_file() and not pruned_receipt.is_symlink():
+            return existing_manifest
+        declared_shards = existing_manifest.get("shards")
+        if isinstance(declared_shards, dict) and declared_shards:
+            all_present_and_valid = True
+            for shard_name, shard_info in declared_shards.items():
+                shard_file = out_dir / shard_name
+                if shard_file.is_symlink() or not shard_file.is_file():
+                    all_present_and_valid = False
+                    break
+                expected_trial_sha = shard_info.get("trial_file_sha256") if isinstance(shard_info, dict) else None
+                if not isinstance(expected_trial_sha, str) or len(expected_trial_sha) != 64:
+                    all_present_and_valid = False
+                    break
+                with shard_file.open("rb") as fh:
+                    actual_sha = _hash_range(fh, 0, shard_file.stat().st_size)
+                if actual_sha != expected_trial_sha:
+                    all_present_and_valid = False
+                    break
+            if all_present_and_valid:
+                return existing_manifest
 
     entries = sorted(base_dir.iterdir(), key=lambda p: p.name)
     shard_paths = [p for p in entries if p.suffix == ".safetensors"]
@@ -1209,6 +1307,17 @@ def materialize_trial_checkpoint(
         if runtime_name in tensor_to_shard:
             candidates.append((tensor_to_shard[runtime_name], runtime_name))
         else:
+            for alias in _canonical_target_aliases(runtime_name):
+                if alias == runtime_name or alias not in tensor_to_shard:
+                    continue
+                shard_name = tensor_to_shard[alias]
+                info = shard_audits[shard_name]["tensors"][alias]
+                if (
+                    tuple(info["shape"]) == target.parameter.shape
+                    and info["sha256"] == target.parameter.sha256
+                ):
+                    candidates.append((shard_name, alias))
+        if not candidates:
             for ckpt_name, shard_name in tensor_to_shard.items():
                 if ckpt_name.endswith("." + runtime_name) or runtime_name.endswith("." + ckpt_name):
                     info = shard_audits[shard_name]["tensors"][ckpt_name]
@@ -1356,6 +1465,20 @@ def materialize_trial_checkpoint(
         if extra_metadata:
             manifest_body["extra_metadata"] = dict(extra_metadata)
         manifest_body["manifest_sha256"] = digest_object(manifest_body)
+        if existing_manifest is not None:
+            if (
+                existing_manifest.get("shards") != shard_digests
+                or existing_manifest.get("edited_tensors") != edited_entries
+            ):
+                raise ValueError(
+                    f"Rematerialized trial shards do not match hydrated trial_manifest.json for {candidate_id}"
+                )
+            for staged_entry in sorted(staging_dir.iterdir(), key=lambda p: p.name):
+                dest_entry = out_dir / staged_entry.name
+                if dest_entry.is_symlink():
+                    raise ValueError(f"Refusing to overwrite symlinked file in trial directory: {dest_entry}")
+                os.replace(staged_entry, dest_entry)
+            return existing_manifest
         (staging_dir / "trial_manifest.json").write_text(
             json.dumps(manifest_body, indent=2, sort_keys=True, allow_nan=False) + "\n",
             encoding="utf-8",

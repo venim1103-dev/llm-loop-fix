@@ -438,6 +438,11 @@ def main() -> None:
     loc_cand.add_argument("--envelope", choices=("strict", "profile"), default="profile")
     loc_cand.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     loc_cand.add_argument("--dev-generations-dir", default=".runs/wp07/dev")
+    loc_cand.add_argument(
+        "--rematerialize-missing-shards",
+        action="store_true",
+        help="Allow rebuilding missing .safetensors shards in existing trial dirs after verifying trial_manifest.json",
+    )
 
     sel = subparsers.add_parser(
         "select-development",
@@ -1021,6 +1026,7 @@ def main() -> None:
                 balance_by=args.balance_by,
                 limits=limits,
                 dev_generations_dir=args.dev_generations_dir,
+                rematerialize_missing_shards=args.rematerialize_missing_shards,
             )
             print(json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False))
         except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:

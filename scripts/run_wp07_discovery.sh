@@ -389,6 +389,33 @@ except Exception:
 PY
 }
 
+perplexity_cache_matches() {
+    local ppl_path=$1
+    local expected_clean_sha=$2
+    [[ -s "$ppl_path" ]] || return 1
+    "$CPU_PYTHON" - "$ppl_path" "$expected_clean_sha" <<'PY'
+import json
+import math
+from pathlib import Path
+import sys
+
+ppl_path, expected_clean_sha = sys.argv[1:3]
+try:
+    rec = json.loads(Path(ppl_path).read_text(encoding="utf-8"))
+    if rec.get("record_type") != "clean_perplexity_receipt":
+        raise SystemExit(1)
+    if rec.get("run_sha256") != expected_clean_sha:
+        raise SystemExit(1)
+    ppl = rec.get("clean_perplexity")
+    if isinstance(ppl, bool) or not isinstance(ppl, (int, float)) or not math.isfinite(ppl) or float(ppl) < 1.0:
+        raise SystemExit(1)
+except SystemExit:
+    raise
+except Exception:
+    raise SystemExit(1)
+PY
+}
+
 generate_and_grade_split() {
     local split_rel=$1
     local run_sha=$2
@@ -463,14 +490,14 @@ measure_clean_ppl_for_model() {
         return 0
     fi
     mkdir -p "$PPL_OUT_DIR"
-    local ppl_host="$PPL_OUT_DIR/${candidate_id}.perplexity.json"
-    if [[ -s "$ppl_host" ]]; then
-        printf '[WP07] Reusing existing clean perplexity receipt: %s\n' "$ppl_host"
-        return 0
-    fi
     local clean_sha clean_prompts_sha
     clean_sha=$(read_json_field "$CLEAN_RECEIPT" "artifact.run_sha256")
     clean_prompts_sha=$(read_json_field "$CLEAN_RECEIPT" "artifact.prompts_sha256")
+    local ppl_host="$PPL_OUT_DIR/${candidate_id}.perplexity.json"
+    if perplexity_cache_matches "$ppl_host" "$clean_sha"; then
+        printf '[WP07] Reusing verified clean perplexity receipt: %s\n' "$ppl_host"
+        return 0
+    fi
     printf '[WP07] NGC measure-perplexity candidate=%s\n' "$candidate_id"
     run_in_ngc "$host_model_dir" measure-perplexity \
         --run-manifest /run/clean_reference/run.json \

@@ -956,3 +956,250 @@ def test_tiny_qwen2_pure_cpu_end_to_end_pipeline(tmp_path: Path):
     sync_rec = sync_run_checkpoints(tmp_path / "trial_grid", drive_mirror, direction="mirror")
     assert any(p.endswith(".safetensors") for p in sync_rec.skipped_heavy_files)
     assert len(sync_rec.copied_files) >= 4
+
+
+def test_qwen35_conditional_generation_bf16_trial_materialization_and_drive_reconnect_resume(
+    tmp_path: Path,
+):
+    """Verify Qwen3_5ForCausalLM->Qwen3_5ForConditionalGeneration shard mapping, BF16 PPL, and Drive reconnect recovery."""
+    import torch
+    from transformers import (
+        Qwen3_5Config,
+        Qwen3_5ForConditionalGeneration,
+        Qwen3_5TextConfig,
+        Qwen3_5VisionConfig,
+    )
+
+    from llm_loop_fix.manifest import audit_safetensors
+    from llm_loop_fix.records import (
+        DatasetManifest,
+        EvaluationItem,
+        EvaluationProfile,
+        EvaluationRunIdentity,
+        GenerationRecord,
+        SampleKey,
+    )
+    from llm_loop_fix.runner import load_local_transformers_model
+    from llm_loop_fix.verify import build_trial_candidate_grid, measure_recorded_clean_perplexity
+
+    torch.manual_seed(0)
+    text_cfg = Qwen3_5TextConfig(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_conv_kernel_dim=4,
+        layer_types=["linear_attention", "full_attention"],
+    )
+    vision_cfg = Qwen3_5VisionConfig(
+        depth=1,
+        hidden_size=32,
+        intermediate_size=64,
+        num_heads=4,
+        out_hidden_size=32,
+    )
+    vlm_model = (
+        Qwen3_5ForConditionalGeneration(Qwen3_5Config(text_config=text_cfg, vision_config=vision_cfg))
+        .to(torch.bfloat16)
+        .eval()
+    )
+    base_dir = tmp_path / "qwen35_base"
+    vlm_model.save_pretrained(base_dir, safe_serialization=True)
+    before_audit = audit_safetensors(base_dir / "model.safetensors")
+    assert "model.language_model.layers.0.mlp.down_proj.weight" in before_audit["tensors"]
+
+    # Reload via production loader (loads Qwen3_5ForCausalLM with model.layers.* runtime names!)
+    reloaded = load_local_transformers_model(base_dir, torch_dtype="auto", device="cpu")
+    assert reloaded.config.model_type == "qwen3_5_text"
+
+    profile = EvaluationProfile(
+        track="validated_repair",
+        task="gsm8k",
+        model_repo="local/tiny-qwen35",
+        model_revision="1" * 40,
+        tokenizer_repo="local/tiny-qwen35",
+        tokenizer_revision="1" * 40,
+        chat_template_sha256="2" * 64,
+        thinking=False,
+        add_generation_prompt=True,
+        dtype="bfloat16",
+        backend="transformers",
+        backend_version="5.22.1",
+        grader="math-verify",
+        grader_version="0.9.0",
+        dependency_lock_sha256="b" * 64,
+        temperature=0.6,
+        top_p=0.95,
+        top_k=20,
+        presence_penalty=0.0,
+        max_new_tokens=64,
+        max_model_len=128,
+        samples_per_item=1,
+        engine_seed=0,
+        sampling_seed=0,
+        eos_token_ids=(2,),
+        stop_sequences=(),
+        prompt_template="raw",
+        extraction_version="raw",
+    )
+    diag_items = (
+        EvaluationItem(
+            item_id="diag-0",
+            source="toy:diag",
+            source_revision="1" * 40,
+            role="diagnostic",
+            prompt="What is 1 + 1?",
+            reference_answer="2",
+            evaluator_id="math-verify",
+        ),
+        EvaluationItem(
+            item_id="diag-1",
+            source="toy:diag",
+            source_revision="1" * 40,
+            role="diagnostic",
+            prompt="What is 2 + 2?",
+            reference_answer="4",
+            evaluator_id="math-verify",
+        ),
+    )
+    diag_run = EvaluationRunIdentity(DatasetManifest(diag_items), profile, "4" * 40)
+    prompt_contexts = {
+        "diag-0": ((5, 6, 7, 8), False),
+        "diag-1": ((9, 10, 11, 12), False),
+    }
+    diag_records = (
+        # Literal periodic repetition on diag-0 (period 3 repeated 4 times)
+        GenerationRecord(
+            experiment_id=diag_run.sha256,
+            candidate_id="base",
+            profile_id=profile.sha256,
+            key=SampleKey("diag-0", 0, 0),
+            prompt_tokens=4,
+            generated_token_ids=(20, 21, 22, 30, 31, 32, 30, 31, 32, 30, 31, 32, 30, 31, 32),
+            generated_text="loop",
+            finish_reason="length",
+            thinking_open_from_prompt=False,
+            prompt_token_ids=(5, 6, 7, 8),
+        ),
+        # Clean non-repetitive trajectory on diag-1
+        GenerationRecord(
+            experiment_id=diag_run.sha256,
+            candidate_id="base",
+            profile_id=profile.sha256,
+            key=SampleKey("diag-1", 0, 0),
+            prompt_tokens=4,
+            generated_token_ids=(40, 41, 42, 43, 44, 45, 46, 2),
+            generated_text="clean",
+            finish_reason="stop",
+            thinking_open_from_prompt=False,
+            prompt_token_ids=(9, 10, 11, 12),
+        ),
+    )
+
+    trial_grid = tmp_path / "trial_grid"
+    receipt = build_trial_candidate_grid(
+        reloaded,
+        base_checkpoint_dir=base_dir,
+        diagnostic_run=diag_run,
+        diagnostic_records=diag_records,
+        output_dir=trial_grid,
+        candidate_id="base",
+        expected_prompt_contexts=prompt_contexts,
+        alphas=(1.0,),
+        top_k_matrices=1,
+        top_k_columns=4,
+        min_positive_columns=1,
+        include_norm_matched_controls=True,
+        control_seed=0,
+    )
+    assert receipt["outcome"] == "materialized"
+    assert len(receipt["candidates"]) == 3
+
+    # Verify runtime model.layers.* mapped cleanly to checkpoint model.language_model.layers.*
+    targeted_dir = trial_grid / "trials" / "targeted_a1"
+    targeted_manifest = json.loads((targeted_dir / "trial_manifest.json").read_text(encoding="utf-8"))
+    edited_entry = targeted_manifest["edited_tensors"][0]
+    assert edited_entry["runtime_name"].startswith("model.layers.")
+    assert edited_entry["checkpoint_name"].startswith("model.language_model.layers.")
+    assert edited_entry["dtype"] == "BF16"
+
+    # Base checkpoint remained byte-for-byte untouched
+    assert audit_safetensors(base_dir / "model.safetensors")["file_sha256"] == before_audit["file_sha256"]
+
+    # Clean perplexity measurement works on the reloaded BF16 trial checkpoint
+    clean_items = (
+        EvaluationItem(
+            item_id="clean-0",
+            source="toy:clean",
+            source_revision="1" * 40,
+            role="clean_reference",
+            prompt="hello world",
+            reference_answer=None,
+            evaluator_id="none",
+        ),
+    )
+    clean_run = EvaluationRunIdentity(DatasetManifest(clean_items), profile, "4" * 40)
+    trial_model = load_local_transformers_model(targeted_dir, torch_dtype="auto", device="cpu")
+    ppl_rec = measure_recorded_clean_perplexity(
+        trial_model,
+        clean_run,
+        {"clean-0": ((5, 6, 7, 8, 9, 10), False)},
+        model_label="targeted_a1",
+    )
+    assert ppl_rec.clean_perplexity >= 1.0
+
+    # Simulate Colab disconnect: mirror metadata to Drive (no .safetensors), hydrate to fresh local SSD
+    drive_mirror = tmp_path / "drive_mirror"
+    sync_run_checkpoints(trial_grid, drive_mirror, direction="mirror")
+    fresh_trial_grid = tmp_path / "fresh_colab_trial_grid"
+    sync_run_checkpoints(fresh_trial_grid, drive_mirror, direction="hydrate")
+    fresh_targeted = fresh_trial_grid / "trials" / "targeted_a1"
+    assert (fresh_targeted / "trial_manifest.json").is_file()
+    assert not list(fresh_targeted.glob("*.safetensors"))
+
+    # Default rematerialize_missing_shards=False still refuses overwrite
+    with pytest.raises(FileExistsError):
+        build_trial_candidate_grid(
+            reloaded,
+            base_checkpoint_dir=base_dir,
+            diagnostic_run=diag_run,
+            diagnostic_records=diag_records,
+            output_dir=fresh_trial_grid,
+            candidate_id="base",
+            expected_prompt_contexts=prompt_contexts,
+            alphas=(1.0,),
+            top_k_matrices=1,
+            top_k_columns=4,
+            min_positive_columns=1,
+            include_norm_matched_controls=True,
+            control_seed=0,
+        )
+
+    # rematerialize_missing_shards=True restores bit-exact shards verified against hydrated trial_manifest.json
+    rebuilt = build_trial_candidate_grid(
+        reloaded,
+        base_checkpoint_dir=base_dir,
+        diagnostic_run=diag_run,
+        diagnostic_records=diag_records,
+        output_dir=fresh_trial_grid,
+        candidate_id="base",
+        expected_prompt_contexts=prompt_contexts,
+        alphas=(1.0,),
+        top_k_matrices=1,
+        top_k_columns=4,
+        min_positive_columns=1,
+        include_norm_matched_controls=True,
+        control_seed=0,
+        rematerialize_missing_shards=True,
+    )
+    assert rebuilt["outcome"] == "materialized"
+    rebuilt_shard_sha = audit_safetensors(fresh_targeted / "model.safetensors")["file_sha256"]
+    orig_shard_sha = audit_safetensors(targeted_dir / "model.safetensors")["file_sha256"]
+    assert rebuilt_shard_sha == orig_shard_sha

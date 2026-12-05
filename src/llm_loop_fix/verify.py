@@ -1398,6 +1398,7 @@ def build_trial_candidate_grid(
     balance_by: Literal["item", "sample"] = "item",
     limits: BatchLimits | None = None,
     dev_generations_dir: str = ".runs/wp07/dev",
+    rematerialize_missing_shards: bool = False,
 ) -> Dict[str, object]:
     """Localize on diagnostic records and materialize unvalidated trial checkpoints for NGC evaluation."""
     if type(diagnostic_run) is not EvaluationRunIdentity or diagnostic_run.profile.track != "validated_repair":
@@ -1406,8 +1407,14 @@ def build_trial_candidate_grid(
         raise ValueError("Trial candidate grid requires a pure diagnostic run manifest (zero leakage)")
     if not isinstance(model, nn.Module) or any(m.training for m in model.modules()):
         raise ValueError("Trial candidate grid requires an eval-mode model")
-    if type(include_norm_matched_controls) is not bool or type(include_post_recovery_clean) is not bool:
-        raise ValueError("include_norm_matched_controls and include_post_recovery_clean must be booleans")
+    if (
+        type(include_norm_matched_controls) is not bool
+        or type(include_post_recovery_clean) is not bool
+        or type(rematerialize_missing_shards) is not bool
+    ):
+        raise ValueError(
+            "include_norm_matched_controls, include_post_recovery_clean, and rematerialize_missing_shards must be booleans"
+        )
     if type(control_seed) is not int or control_seed < 0:
         raise ValueError("control_seed must be a nonnegative integer")
     if not alphas or len(alphas) > 16:
@@ -1595,6 +1602,7 @@ def build_trial_candidate_grid(
                 candidate_id=cand_id,
                 arm=arm_name,
                 extra_metadata=extra_meta,
+                rematerialize_missing_shards=rematerialize_missing_shards,
             )
             entry: Dict[str, object] = {
                 "candidate_id": cand_id,

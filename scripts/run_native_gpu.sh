@@ -262,6 +262,45 @@ except Exception:
 PY
 }
 
+perplexity_cache_matches() {
+    local ppl_path=$1
+    local expected_clean_sha=$2
+    [[ -s "$ppl_path" ]] || return 1
+    "$PYTHON_BIN" - "$ppl_path" "$expected_clean_sha" <<'PY'
+import json
+import math
+from pathlib import Path
+import sys
+
+ppl_path, expected_clean_sha = sys.argv[1:3]
+try:
+    rec = json.loads(Path(ppl_path).read_text(encoding="utf-8"))
+    if rec.get("record_type") != "clean_perplexity_receipt":
+        raise SystemExit(1)
+    if rec.get("run_sha256") != expected_clean_sha:
+        raise SystemExit(1)
+    ppl = rec.get("clean_perplexity")
+    if isinstance(ppl, bool) or not isinstance(ppl, (int, float)) or not math.isfinite(ppl) or float(ppl) < 1.0:
+        raise SystemExit(1)
+except SystemExit:
+    raise
+except Exception:
+    raise SystemExit(1)
+PY
+}
+
+trial_dir_has_shards() {
+    local ckpt_dir=$1
+    [[ -d "$ckpt_dir" ]] || return 1
+    local shard
+    for shard in "$ckpt_dir"/*.safetensors; do
+        if [[ -f "$shard" && ! -L "$shard" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 detect_backend_version() {
     local backend_name=$1
     "$PYTHON_BIN" - "$backend_name" <<'PY'
@@ -640,28 +679,28 @@ stage_discovery() {
     generate_and_grade "$splits_dir/diagnostic/run.json" "$diag_sha" "$splits_dir/diagnostic/prompts.json" "$diag_prompts_sha" "$BASE_MODEL_DIR" "base" "$diag_dir"
 
     local trial_rec="$trial_dir/trial_candidates_receipt.json"
+    local loc_args=(
+        localize-candidates
+        --diagnostic-run-manifest "$splits_dir/diagnostic/run.json"
+        --expected-diagnostic-run-sha256 "$diag_sha"
+        --diagnostic-generations "$diag_dir/base.graded.jsonl"
+        --diagnostic-candidate-id base
+        --expected-prompt-contexts "$splits_dir/diagnostic/prompts.json"
+        --expected-prompt-contexts-sha256 "$diag_prompts_sha"
+        --model "$BASE_MODEL_DIR"
+        --output-dir "$trial_dir"
+        --alphas "$ALPHAS"
+        --top-k-matrices "$TOP_K_MATRICES"
+        --top-k-columns "$TOP_K_COLUMNS"
+        --control-seed "$CONTROL_SEED"
+        --envelope profile
+        --device "$EFFECTIVE_DEVICE"
+        --dev-generations-dir "$dev_dir"
+    )
+    if [[ "$INCLUDE_CONTROLS" != "1" ]]; then
+        loc_args+=(--no-norm-matched-controls)
+    fi
     if [[ ! -s "$trial_rec" ]]; then
-        local loc_args=(
-            localize-candidates
-            --diagnostic-run-manifest "$splits_dir/diagnostic/run.json"
-            --expected-diagnostic-run-sha256 "$diag_sha"
-            --diagnostic-generations "$diag_dir/base.graded.jsonl"
-            --diagnostic-candidate-id base
-            --expected-prompt-contexts "$splits_dir/diagnostic/prompts.json"
-            --expected-prompt-contexts-sha256 "$diag_prompts_sha"
-            --model "$BASE_MODEL_DIR"
-            --output-dir "$trial_dir"
-            --alphas "$ALPHAS"
-            --top-k-matrices "$TOP_K_MATRICES"
-            --top-k-columns "$TOP_K_COLUMNS"
-            --control-seed "$CONTROL_SEED"
-            --envelope profile
-            --device "$EFFECTIVE_DEVICE"
-            --dev-generations-dir "$dev_dir"
-        )
-        if [[ "$INCLUDE_CONTROLS" != "1" ]]; then
-            loc_args+=(--no-norm-matched-controls)
-        fi
         printf '[Native] localize-candidates device=%s -> %s\n' "$EFFECTIVE_DEVICE" "$trial_dir"
         HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${loc_args[@]}" >/dev/null
         stage_mirror
@@ -681,7 +720,7 @@ stage_discovery() {
     fi
 
     generate_and_grade "$splits_dir/development/run.json" "$dev_sha" "$splits_dir/development/prompts.json" "$dev_prompts_sha" "$BASE_MODEL_DIR" "base" "$dev_dir"
-    if [[ "$MEASURE_PPL" == "1" && ! -s "$ppl_dir/base.perplexity.json" ]]; then
+    if [[ "$MEASURE_PPL" == "1" ]] && ! perplexity_cache_matches "$ppl_dir/base.perplexity.json" "$clean_sha"; then
         HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli measure-perplexity \
             --run-manifest "$clean_dir/run.json" \
             --expected-run-sha256 "$clean_sha" \
@@ -693,14 +732,29 @@ stage_discovery() {
             --output-json "$ppl_dir/base.perplexity.json" >/dev/null
     fi
 
+    local rematerialized_shards=0
     local line cand_id arm ckpt_dir
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
         cand_id=${line%%|*}
         arm=${line#*|}
         ckpt_dir="$trial_dir/trials/$cand_id"
+        local need_shards=0
+        if [[ ! -s "$dev_dir/${cand_id}.jsonl" ]] || ! telemetry_is_completed "$dev_dir/${cand_id}.telemetry.json" "$dev_sha" "$cand_id" "$dev_dir/${cand_id}.jsonl"; then
+            need_shards=1
+        fi
+        if [[ "$MEASURE_PPL" == "1" ]] && ! perplexity_cache_matches "$ppl_dir/${cand_id}.perplexity.json" "$clean_sha"; then
+            need_shards=1
+        fi
+        if [[ "$need_shards" == "1" ]] && ! trial_dir_has_shards "$ckpt_dir"; then
+            if [[ "$rematerialized_shards" == "0" ]]; then
+                printf '[Native] Restoring missing local trial .safetensors shards after Drive hydrate -> %s\n' "$trial_dir"
+                HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${loc_args[@]}" --rematerialize-missing-shards >/dev/null
+                rematerialized_shards=1
+            fi
+        fi
         generate_and_grade "$splits_dir/development/run.json" "$dev_sha" "$splits_dir/development/prompts.json" "$dev_prompts_sha" "$ckpt_dir" "$cand_id" "$dev_dir"
-        if [[ "$MEASURE_PPL" == "1" && ! -s "$ppl_dir/${cand_id}.perplexity.json" ]]; then
+        if [[ "$MEASURE_PPL" == "1" ]] && ! perplexity_cache_matches "$ppl_dir/${cand_id}.perplexity.json" "$clean_sha"; then
             HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli measure-perplexity \
                 --run-manifest "$clean_dir/run.json" \
                 --expected-run-sha256 "$clean_sha" \
@@ -830,6 +884,17 @@ PY
         local conf_clean_dir="$RUN_DIR/confirm_clean"
         local sel_sha
         sel_sha=$(read_json_field "$sel_json" "artifact_sha256")
+        local need_winner_shards=0
+        if [[ ! -s "$conf_dir/${winner_id}.jsonl" ]] || ! telemetry_is_completed "$conf_dir/${winner_id}.telemetry.json" "$conf_sha" "$winner_id" "$conf_dir/${winner_id}.jsonl"; then
+            need_winner_shards=1
+        fi
+        if [[ ! -s "$conf_clean_dir/${winner_id}.jsonl" ]] || ! telemetry_is_completed "$conf_clean_dir/${winner_id}.telemetry.json" "$clean_sha" "$winner_id" "$conf_clean_dir/${winner_id}.jsonl"; then
+            need_winner_shards=1
+        fi
+        if [[ "$need_winner_shards" == "1" ]] && ! trial_dir_has_shards "$winner_ckpt"; then
+            printf '[Native] Restoring missing winner trial .safetensors shards for confirmation -> %s\n' "$winner_ckpt"
+            HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${loc_args[@]}" --rematerialize-missing-shards >/dev/null
+        fi
         generate_and_grade "$splits_dir/confirmation/run.json" "$conf_sha" "$splits_dir/confirmation/prompts.json" "$conf_prompts_sha" "$BASE_MODEL_DIR" "base" "$conf_dir"
         generate_and_grade "$splits_dir/confirmation/run.json" "$conf_sha" "$splits_dir/confirmation/prompts.json" "$conf_prompts_sha" "$winner_ckpt" "$winner_id" "$conf_dir"
         generate_and_grade "$clean_dir/run.json" "$clean_sha" "$clean_dir/prompts.json" "$clean_prompts_sha" "$BASE_MODEL_DIR" "base" "$conf_clean_dir"

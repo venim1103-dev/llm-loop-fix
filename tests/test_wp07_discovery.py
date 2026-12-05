@@ -771,3 +771,28 @@ def test_summarize_wp07_discovery_refuses_stale_or_mismatched_confirmation_repor
             confirmation_report_path=stale_conf,
             output_json_path=tmp_path / "out_err2.json",
         )
+
+    # 3. Verify runner.py telemetry fields (elapsed_seconds + peak_vram_bytes) are aggregated accurately
+    runner_telem_1 = tmp_path / "arm1.telemetry.json"
+    runner_telem_2 = tmp_path / "arm2.telemetry.json"
+    runner_telem_1.write_text(
+        json.dumps({"elapsed_seconds": 42.5, "peak_vram_bytes": 4 * 1024 * 1024 * 1024}),
+        encoding="utf-8",
+    )
+    runner_telem_2.write_text(
+        json.dumps({"elapsed_seconds": 17.5, "peak_vram_bytes": 6 * 1024 * 1024 * 1024}),
+        encoding="utf-8",
+    )
+    telem_md = tmp_path / "out_telem.md"
+    telem_summary = summarize_wp07_discovery(
+        budget_contract_path=budget_path,
+        trial_receipt_path=trial_path,
+        selection_artifact_path=selected_sel,
+        telemetry_paths=(runner_telem_1, runner_telem_2),
+        output_json_path=tmp_path / "out_telem.json",
+        output_md_path=telem_md,
+    )
+    assert telem_summary["hardware_and_disk"]["telemetry_files_count"] == 2
+    assert telem_summary["hardware_and_disk"]["total_wall_seconds"] == 60.0
+    assert telem_summary["hardware_and_disk"]["peak_vram_mib"] == 6144.0
+    assert "## Hardware Telemetry & Disk Hygiene" in telem_md.read_text(encoding="utf-8")
