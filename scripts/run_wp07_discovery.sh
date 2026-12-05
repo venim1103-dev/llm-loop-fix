@@ -43,6 +43,8 @@ BACKEND_VERSION=${BACKEND_VERSION:-0.20.1+7124b12a.nv26.5.50625635}
 RUN_DOCTOR=${RUN_DOCTOR:-1}
 MEASURE_PPL=${MEASURE_PPL:-1}
 LOCALIZE_DEVICE=${LOCALIZE_DEVICE:-cuda}
+WHITESPACE_TOKEN_IDS=${WHITESPACE_TOKEN_IDS:-}
+TAIL_MIN_RUN_TOKENS=${TAIL_MIN_RUN_TOKENS:-16}
 
 DATA_DIR="$RUN_DIR/data"
 GSM8K_TRAIN_JSONL="$DATA_DIR/gsm8k_train.jsonl"
@@ -233,6 +235,64 @@ telemetry_is_completed() {
     [[ "$status" == "completed" ]]
 }
 
+graded_cache_matches() {
+    local manifest=$1
+    local run_sha=$2
+    local candidate_id=$3
+    local graded_jsonl=$4
+    local summary_json=$5
+    [[ -s "$graded_jsonl" && -s "$summary_json" ]] || return 1
+    PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$CPU_PYTHON" - \
+        "$manifest" "$run_sha" "$candidate_id" "$graded_jsonl" "$summary_json" \
+        "$WHITESPACE_TOKEN_IDS" "$TAIL_MIN_RUN_TOKENS" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+from llm_loop_fix.cli import _parse_eos_ids
+from llm_loop_fix.detector import TokenTailSpec
+from llm_loop_fix.records import EvaluationRunIdentity
+
+manifest_path, expected_run_sha, candidate_id, graded_path, summary_path, ws_raw, min_run_raw = sys.argv[1:8]
+try:
+    summary = json.loads(Path(summary_path).read_text(encoding="utf-8"))
+    if summary.get("record_type") != "graded_generation_summary":
+        raise SystemExit(1)
+    if summary.get("run_sha256") != expected_run_sha or summary.get("candidate_id") != candidate_id:
+        raise SystemExit(1)
+    expected_tail_sha = None
+    if ws_raw.strip():
+        min_run = int(min_run_raw)
+        identity = EvaluationRunIdentity.from_json(
+            Path(manifest_path).read_text(encoding="utf-8"),
+            expected_sha256=expected_run_sha,
+            max_bytes=64 * 1048576,
+        )
+        tail_spec = TokenTailSpec(
+            tokenizer_repo=identity.profile.tokenizer_repo,
+            tokenizer_revision=identity.profile.tokenizer_revision,
+            whitespace_token_ids=_parse_eos_ids(ws_raw),
+            eos_token_ids=identity.profile.eos_token_ids,
+            min_run_tokens=min_run,
+            max_tokens=max(min_run, min(identity.profile.max_new_tokens, 32768)),
+        )
+        expected_tail_sha = tail_spec.sha256
+    if summary.get("tail_spec_sha256") != expected_tail_sha:
+        raise SystemExit(1)
+    recorded_out_sha = summary.get("output_jsonl_sha256")
+    if not isinstance(recorded_out_sha, str) or len(recorded_out_sha) != 64:
+        raise SystemExit(1)
+    actual_out_sha = hashlib.sha256(Path(graded_path).read_bytes()).hexdigest()
+    if actual_out_sha != recorded_out_sha:
+        raise SystemExit(1)
+except SystemExit:
+    raise
+except Exception:
+    raise SystemExit(1)
+PY
+}
+
 generate_and_grade_split() {
     local split_rel=$1
     local run_sha=$2
@@ -272,7 +332,7 @@ generate_and_grade_split() {
         printf '[WP07] Reusing completed raw records: %s\n' "$raw_host"
     fi
 
-    if [[ ! -s "$graded_host" || ! -s "$summary_host" ]]; then
+    if ! graded_cache_matches "$RUN_DIR/$split_rel/run.json" "$run_sha" "$candidate_id" "$graded_host" "$summary_host"; then
         printf '[WP07] CPU grade-records split=%s candidate=%s\n' "$split_rel" "$candidate_id"
         local grade_args=(
             grade-records
@@ -286,13 +346,17 @@ generate_and_grade_split() {
             --summary-out "$summary_host"
             --envelope profile
             --allow-gsm8k-projection-bridge
+            --reobserve-health
         )
-        if [[ -n "${WHITESPACE_TOKEN_IDS:-}" ]]; then
-            grade_args+=(--whitespace-token-ids "$WHITESPACE_TOKEN_IDS")
+        if [[ -n "$WHITESPACE_TOKEN_IDS" ]]; then
+            grade_args+=(
+                --whitespace-token-ids "$WHITESPACE_TOKEN_IDS"
+                --tail-min-run-tokens "$TAIL_MIN_RUN_TOKENS"
+            )
         fi
         run_cpu_cli "${grade_args[@]}"
     else
-        printf '[WP07] Reusing existing graded records: %s\n' "$graded_host"
+        printf '[WP07] Reusing verified graded records: %s\n' "$graded_host"
     fi
 }
 

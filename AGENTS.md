@@ -243,31 +243,22 @@ force-push. A blocked push does not invalidate local work or authorize expansion
 ## Current State (2026-12-05)
 
 - Following the [2026-12-04 deep project review][deep-review] (findings
-  R01–R08), nine offline engineering increments are implemented on the active
-  working repository `venim1103-dev/llm-loop-fix` (public
-  `venim1103/llm-loop-fix` remains at the 2026-11-19 pre-increment baseline
-  `719a341`):
-  - **Increments 1–8:** passed full GitHub Actions CI (`Development Baseline`:
-    Python 3.10 + 3.12 CPU `pytest`, `ruff`, `shellcheck`, offline smoke, and
-    Wheel & Sdist packaging) at commit `440b9b8` on
-    `venim1103-dev/llm-loop-fix`. Includes scale limits, NGC `admit-runtime` /
-    `generate-records`, `prepare-gsm8k` / `prepare-clean-corpus`, `grade-records`
-    / `measure-perplexity`, norm-matched controls, WP07 `selection.py` /
-    `discovery.py`, unvalidated trial materializer (`localize-candidates`),
-    pure-CPU `transformers` wiring backend (`record_transformers_generations`),
-    container-free `doctor-env` + metadata-only Drive `sync-checkpoints`
-    (`cloud.py`), turnkey runners (`scripts/wsl_gpu_doctor.sh`,
-    `scripts/run_wp02a_pilot.sh`, `scripts/run_wp07_discovery.sh`,
-    `scripts/run_native_gpu.sh`), and verbatim `docs/PLAN_HISTORY.md` archival.
-  - **Increment 9:** added hash-pinned `Qwen/Qwen3.5-0.8B` acquisition +
-    idempotent bit-exact WP01 sparse BF16 replay staging (`staging.py` /
-    `stage-wp01`), self-contained offline HTML + Markdown paired comparison
-    dashboard with inline SVG charts and strict XSS escaping (`report.py` /
-    `render-report`), `.html` Drive mirroring (`cloud.py`), runner dashboard
-    wiring (`scripts/run_native_gpu.sh`), ready-to-run Colab L4/A100 notebook
-    (`notebooks/colab_l4_a100_runner.ipynb`), and unit/notebook integrity tests
-    (`tests/test_colab_and_report.py`), awaiting push to
-    `venim1103-dev/llm-loop-fix` for full GitHub Actions CI validation.
+  R01–R08), nine offline engineering increments passed full GitHub Actions CI
+  (`Development Baseline`: Python 3.10 + 3.12 CPU `pytest`, `ruff`,
+  `shellcheck`, offline smoke, and Wheel & Sdist packaging) and merged to
+  `venim1103/llm-loop-fix:main` at `c73273f` (Dev PR 0 / #1).
+- Follow-up hardening is active on branch `pr-1-fixes` (Dev PR 1 / #2): removes
+  accidental `public/assets/aistudio/` scratch files, unifies Transformers v5 +
+  `AutoModelForImageTextToText` local loading across `runner.py` and `cli.py`,
+  adds container-free `--runtime-label` budget contracts, fixes mid-run crash
+  resume (`telemetry_is_completed`) and tail-spec cache invalidation
+  (`graded_cache_matches`) in `scripts/run_native_gpu.sh` and
+  `scripts/run_wp07_discovery.sh`, completes `run_native_gpu.sh discovery` with
+  `confirm-repair` + pruning + telemetry aggregation, fixes `selection.py`
+  overlap budget + `clean_run` disjointness, hardens `localize.py`, `cloud.py`,
+  `pilot.py`, and `staging.py` (including runtime `HF_HUB_OFFLINE` guard), and
+  updates `notebooks/colab_l4_a100_runner.ipynb` to upstream
+  `venim1103/llm-loop-fix.git` + pinned `.[evaluation]`.
   The [advisory pilot][harness-pilot] remains fixture-tested only;
   instruction-level controls still apply.
 - WP00 and WP01 declared gates pass, including exact published-artifact replay.
@@ -275,9 +266,9 @@ force-push. A blocked push does not invalidate local work or authorize expansion
   matched real-model behavioral reproduction, automatic discovery/causal utility,
   independent confirmation, and accepted-repair export do not pass. Validated
   export (`export_validated_checkpoint`) and CLI `run` remain disabled.
-- **Critical path (decoupled WP02a -> WP05–WP07):** push Increment 9 to
-  `venim1103-dev/llm-loop-fix` for green CI, then execute the bounded WP02a
-  pilot and WP05–WP07 discovery workflow on Google Colab L4/A100 via
+- **Critical path (decoupled WP02a -> WP05–WP07):** land Dev PR 1 (#2) with
+  green CI and Codex review, then execute the bounded WP02a pilot and
+  WP05–WP07 discovery workflow on Google Colab L4/A100 via
   `notebooks/colab_l4_a100_runner.ipynb` (with `stage-wp01`, `DRIVE_DIR`
   auto-resume, and inline HTML dashboard) or locally on RTX A3000 via
   `scripts/wsl_gpu_doctor.sh` + `scripts/run_wp02a_pilot.sh` +

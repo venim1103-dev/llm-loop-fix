@@ -34,6 +34,7 @@ CHUNK_SIZE=${CHUNK_SIZE:-4}
 MEASURE_PPL=${MEASURE_PPL:-1}
 ALLOW_UNPINNED_CHAT_TEMPLATE=${ALLOW_UNPINNED_CHAT_TEMPLATE:-0}
 WHITESPACE_TOKEN_IDS=${WHITESPACE_TOKEN_IDS:-}
+TAIL_MIN_RUN_TOKENS=${TAIL_MIN_RUN_TOKENS:-16}
 ALLOW_UNAVAILABLE_TAIL_HEALTH=${ALLOW_UNAVAILABLE_TAIL_HEALTH:-1}
 
 usage() {
@@ -59,6 +60,7 @@ Environment variables:
   ENFORCE_EAGER             1 (default) to avoid CUDA graph OOM on 12-16 GB GPUs
   MEASURE_PPL               1 (default) to measure clean perplexity, 0 to skip
   WHITESPACE_TOKEN_IDS      Optional comma-separated tokenizer whitespace token IDs to enable tail-health gating
+  TAIL_MIN_RUN_TOKENS       Minimum whitespace tail run tokens when WHITESPACE_TOKEN_IDS is set (default: 16)
 EOF
     exit "$code"
 }
@@ -102,6 +104,64 @@ telemetry_is_completed() {
     local status
     status=$(read_json_field "$telem_path" "status" 2>/dev/null || printf '')
     [[ "$status" == "completed" ]]
+}
+
+graded_cache_matches() {
+    local manifest=$1
+    local run_sha=$2
+    local candidate_id=$3
+    local graded_jsonl=$4
+    local summary_json=$5
+    [[ -s "$graded_jsonl" && -s "$summary_json" ]] || return 1
+    PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON_BIN" - \
+        "$manifest" "$run_sha" "$candidate_id" "$graded_jsonl" "$summary_json" \
+        "$WHITESPACE_TOKEN_IDS" "$TAIL_MIN_RUN_TOKENS" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+from llm_loop_fix.cli import _parse_eos_ids
+from llm_loop_fix.detector import TokenTailSpec
+from llm_loop_fix.records import EvaluationRunIdentity
+
+manifest_path, expected_run_sha, candidate_id, graded_path, summary_path, ws_raw, min_run_raw = sys.argv[1:8]
+try:
+    summary = json.loads(Path(summary_path).read_text(encoding="utf-8"))
+    if summary.get("record_type") != "graded_generation_summary":
+        raise SystemExit(1)
+    if summary.get("run_sha256") != expected_run_sha or summary.get("candidate_id") != candidate_id:
+        raise SystemExit(1)
+    expected_tail_sha = None
+    if ws_raw.strip():
+        min_run = int(min_run_raw)
+        identity = EvaluationRunIdentity.from_json(
+            Path(manifest_path).read_text(encoding="utf-8"),
+            expected_sha256=expected_run_sha,
+            max_bytes=64 * 1048576,
+        )
+        tail_spec = TokenTailSpec(
+            tokenizer_repo=identity.profile.tokenizer_repo,
+            tokenizer_revision=identity.profile.tokenizer_revision,
+            whitespace_token_ids=_parse_eos_ids(ws_raw),
+            eos_token_ids=identity.profile.eos_token_ids,
+            min_run_tokens=min_run,
+            max_tokens=max(min_run, min(identity.profile.max_new_tokens, 32768)),
+        )
+        expected_tail_sha = tail_spec.sha256
+    if summary.get("tail_spec_sha256") != expected_tail_sha:
+        raise SystemExit(1)
+    recorded_out_sha = summary.get("output_jsonl_sha256")
+    if not isinstance(recorded_out_sha, str) or len(recorded_out_sha) != 64:
+        raise SystemExit(1)
+    actual_out_sha = hashlib.sha256(Path(graded_path).read_bytes()).hexdigest()
+    if actual_out_sha != recorded_out_sha:
+        raise SystemExit(1)
+except SystemExit:
+    raise
+except Exception:
+    raise SystemExit(1)
+PY
 }
 
 detect_backend_version() {
@@ -260,7 +320,7 @@ generate_and_grade() {
         printf '[Native] Reusing completed raw JSONL: %s\n' "$raw_jsonl"
     fi
 
-    if [[ ! -s "$graded_jsonl" || ! -s "$summary_json" ]]; then
+    if ! graded_cache_matches "$manifest" "$run_sha" "$candidate_id" "$graded_jsonl" "$summary_json"; then
         printf '[Native] grade-records candidate=%s\n' "$candidate_id"
         local grade_args=(
             grade-records
@@ -274,14 +334,18 @@ generate_and_grade() {
             --summary-out "$summary_json"
             --envelope profile
             --allow-gsm8k-projection-bridge
+            --reobserve-health
         )
         if [[ -n "$WHITESPACE_TOKEN_IDS" ]]; then
-            grade_args+=(--whitespace-token-ids "$WHITESPACE_TOKEN_IDS")
+            grade_args+=(
+                --whitespace-token-ids "$WHITESPACE_TOKEN_IDS"
+                --tail-min-run-tokens "$TAIL_MIN_RUN_TOKENS"
+            )
         fi
         run_cli "${grade_args[@]}" >/dev/null
         stage_mirror
     else
-        printf '[Native] Reusing existing graded JSONL: %s\n' "$graded_jsonl"
+        printf '[Native] Reusing verified graded JSONL: %s\n' "$graded_jsonl"
     fi
 }
 

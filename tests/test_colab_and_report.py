@@ -736,3 +736,121 @@ def test_stage_wp01_refuses_unpinned_replay_reuse(tmp_path: Path):
             expected_manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
             expected_replay_sha256=None,
         )
+
+
+def test_runner_graded_cache_invalidates_on_tail_spec_change(tmp_path: Path):
+    """Both runner scripts must regrade cached records when WHITESPACE_TOKEN_IDS or TAIL_MIN_RUN_TOKENS change."""
+    gsm8k_jsonl = tmp_path / "gsm8k_test.jsonl"
+    gsm8k_jsonl.write_text(
+        json.dumps({"question": "What is 2 + 2?", "answer": "2 + 2 = 4.\n#### 4"}) + "\n",
+        encoding="utf-8",
+    )
+    bundle_dir = tmp_path / "bundle"
+    prep = prepare_gsm8k_pilot(
+        gsm8k_jsonl,
+        bundle_dir,
+        item_count=1,
+        samples_per_item=1,
+        track="validated_repair",
+        render_prompt_fn=_dummy_renderer,
+    )
+    run_id = EvaluationRunIdentity.from_json(
+        Path(prep.artifact.run_path).read_text(encoding="utf-8"),
+        expected_sha256=prep.artifact.run_sha256,
+        max_bytes=64 * 1048576,
+    )
+    prompts_map = json.loads(Path(prep.artifact.prompts_path).read_text(encoding="utf-8"))
+    item = run_id.dataset.items[0]
+    p_ids, open_think = tuple(prompts_map[item.item_id][0]), prompts_map[item.item_id][1]
+    raw_rec = GenerationRecord(
+        experiment_id=run_id.sha256,
+        candidate_id="base",
+        profile_id=run_id.profile.sha256,
+        key=SampleKey(item.item_id, 0, run_id.profile.sampling_seed),
+        prompt_tokens=len(p_ids),
+        generated_token_ids=(10, 11, run_id.profile.eos_token_ids[0]),
+        generated_text="4</think>\\boxed{4}",
+        finish_reason="stop",
+        thinking_open_from_prompt=open_think,
+        prompt_token_ids=p_ids,
+        backend_finish_reason="stop",
+        backend_stop_reason=run_id.profile.eos_token_ids[0],
+    )
+    raw_jsonl = tmp_path / "base.jsonl"
+    raw_jsonl.write_text(record_to_json(raw_rec) + "\n", encoding="utf-8")
+    graded_jsonl = tmp_path / "base.graded.jsonl"
+    summary_json = tmp_path / "base.graded.summary.json"
+
+    def _run_grade(ws_ids: str | None = None, min_run: int = 16) -> None:
+        argv = [
+            "llm-loop-fix",
+            "grade-records",
+            "--run-manifest",
+            prep.artifact.run_path,
+            "--expected-run-sha256",
+            prep.artifact.run_sha256,
+            "--expected-prompt-contexts",
+            prep.artifact.prompts_path,
+            "--expected-prompt-contexts-sha256",
+            prep.artifact.prompts_sha256,
+            "--candidate-id",
+            "base",
+            "--generations",
+            str(raw_jsonl),
+            "--output-jsonl",
+            str(graded_jsonl),
+            "--summary-out",
+            str(summary_json),
+            "--envelope",
+            "profile",
+            "--allow-gsm8k-projection-bridge",
+            "--reobserve-health",
+        ]
+        if ws_ids is not None:
+            argv.extend(["--whitespace-token-ids", ws_ids, "--tail-min-run-tokens", str(min_run)])
+        with mock.patch.object(sys, "argv", argv):
+            cli.main()
+
+    def _extract_graded_cache_fn(script_path: Path) -> str:
+        text = script_path.read_text(encoding="utf-8")
+        match = re.search(r"(graded_cache_matches\(\) \{.*?\n\})", text, flags=re.DOTALL)
+        assert match is not None, f"graded_cache_matches missing from {script_path}"
+        return match.group(1)
+
+    def _check_cache(script_path: Path, ws_ids: str, min_run: int = 16) -> int:
+        fn_body = _extract_graded_cache_fn(script_path)
+        harness = (
+            "set -euo pipefail\n"
+            f"REPO_ROOT={json.dumps(str(_REPO_ROOT))}\n"
+            f"PYTHON_BIN={json.dumps(sys.executable)}\n"
+            f"CPU_PYTHON={json.dumps(sys.executable)}\n"
+            f"WHITESPACE_TOKEN_IDS={json.dumps(ws_ids)}\n"
+            f"TAIL_MIN_RUN_TOKENS={json.dumps(str(min_run))}\n"
+            f"{fn_body}\n"
+            f"graded_cache_matches {json.dumps(prep.artifact.run_path)} {json.dumps(prep.artifact.run_sha256)} "
+            f"base {json.dumps(str(graded_jsonl))} {json.dumps(str(summary_json))}\n"
+        )
+        res = subprocess.run(["bash", "-c", harness], capture_output=True, text=True, check=False)
+        return res.returncode
+
+    wp07_script = _REPO_ROOT / "scripts" / "run_wp07_discovery.sh"
+    scripts = (_RUNNER_SCRIPT, wp07_script)
+
+    # 1. Grade without WHITESPACE_TOKEN_IDS -> matches "", rejects enabled IDs
+    _run_grade(ws_ids=None)
+    for script in scripts:
+        assert _check_cache(script, ws_ids="") == 0
+        assert _check_cache(script, ws_ids="99") != 0
+
+    # 2. Regrade with WHITESPACE_TOKEN_IDS="99" -> matches "99", rejects "", "99,100", or different min_run
+    _run_grade(ws_ids="99", min_run=16)
+    for script in scripts:
+        assert _check_cache(script, ws_ids="99", min_run=16) == 0
+        assert _check_cache(script, ws_ids="", min_run=16) != 0
+        assert _check_cache(script, ws_ids="99,100", min_run=16) != 0
+        assert _check_cache(script, ws_ids="99", min_run=8) != 0
+
+    # 3. Corrupted/truncated graded JSONL fails output_jsonl_sha256 check
+    graded_jsonl.write_text('{"corrupt":true}\n', encoding="utf-8")
+    for script in scripts:
+        assert _check_cache(script, ws_ids="99", min_run=16) != 0
