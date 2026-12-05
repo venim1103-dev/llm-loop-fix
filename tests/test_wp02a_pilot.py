@@ -367,3 +367,129 @@ def test_export_mit_gsm8k_cache_reuse_respects_expected_source_sha256(tmp_path: 
             receipt_path=rec_path,
             fetch_bytes_fn=lambda _url, _cap: raw_bytes,
         )
+
+
+def test_wp02a_budget_contract_and_summary_container_free_runtime_label(tmp_path: Path, monkeypatch, capsys):
+    run_sha = "1" * 64
+    prompts_sha = "2" * 64
+    ds_sha = "3" * 64
+
+    pilot_rec = tmp_path / "pilot_receipt.json"
+    pilot_rec.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "record_type": "prepared_gsm8k_pilot",
+            "artifact": {
+                "run_sha256": run_sha,
+                "prompts_sha256": prompts_sha,
+                "item_count": 16,
+                "sample_count": 32,
+            },
+        }),
+        encoding="utf-8",
+    )
+    export_rec = tmp_path / "export_receipt.json"
+    export_rec.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "record_type": "mit_gsm8k_export_receipt",
+            "output_jsonl_sha256": ds_sha,
+            "license_id": "MIT",
+        }),
+        encoding="utf-8",
+    )
+    budget_json = tmp_path / "wp02a_budget_contract.json"
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "llm-loop-fix",
+            "write-pilot-budget",
+            "--pilot-receipt",
+            str(pilot_rec),
+            "--export-receipt",
+            str(export_rec),
+            "--output-json",
+            str(budget_json),
+            "--runtime-label",
+            "native:strict-bf16:vllm:0.20.1",
+            "--retention-dir",
+            str(tmp_path),
+        ],
+    )
+    cli_main()
+    contract = json.loads(capsys.readouterr().out)
+    assert contract["ngc_image"] is None
+    assert contract["runtime_label"] == "native:strict-bf16:vllm:0.20.1"
+    assert budget_json.is_file()
+
+    # Refuses omitting both ngc_image and runtime_label
+    with pytest.raises(ValueError, match="ngc_image or runtime_label"):
+        write_wp02a_budget_contract(
+            tmp_path / "bad_budget.json",
+            dataset_jsonl_sha256=ds_sha,
+            run_sha256=run_sha,
+            prompts_sha256=prompts_sha,
+        )
+
+    admit_json = tmp_path / "admission_receipt.json"
+    admit_json.write_text(
+        json.dumps({"schema_version": 1, "record_type": "ngc_runtime_admission", "admitted": True}),
+        encoding="utf-8",
+    )
+    base_telem = tmp_path / "base.telemetry.json"
+    cand_telem = tmp_path / "wp01_replay.telemetry.json"
+    for path, cid, elapsed in ((base_telem, "base", 120.0), (cand_telem, "wp01_replay", 60.0)):
+        path.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "record_type": "resumable_generation_telemetry",
+                "status": "completed",
+                "run_sha256": run_sha,
+                "candidate_id": cid,
+                "total_items": 16,
+                "completed_items": 16,
+                "remaining_items": 0,
+                "total_records": 32,
+                "cap_hits": 4 if cid == "base" else 1,
+                "total_prompt_tokens": 1024,
+                "total_generated_tokens": 8192,
+                "elapsed_seconds": elapsed,
+                "tokens_per_second": 68.2,
+                "peak_vram_bytes": 6 * 1024 * 1024 * 1024,
+            }),
+            encoding="utf-8",
+        )
+    comp_json = tmp_path / "comparison_report.json"
+    comp_json.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "record_type": "recorded_comparison",
+            "run_sha256": run_sha,
+            "repair_acceptance_validated": False,
+            "baseline_candidate_id": "base",
+            "candidate_id": "wp01_replay",
+            "gsm8k_projection_bridge_used": True,
+            "mean_accuracy": {"baseline": 0.25, "candidate": 0.5},
+            "quality": {"transitions": {"both_correct": 8, "rescued": 8, "regressed": 0, "both_wrong": 16, "not_comparable": 0}},
+        }),
+        encoding="utf-8",
+    )
+    sum_json = tmp_path / "pilot_summary.json"
+    sum_md = tmp_path / "pilot_summary.md"
+    summary = summarize_wp02a_pilot(
+        pilot_receipt_path=pilot_rec,
+        budget_contract_path=budget_json,
+        admission_receipt_path=admit_json,
+        base_telemetry_path=base_telem,
+        candidate_telemetry_path=cand_telem,
+        comparison_report_path=comp_json,
+        output_json_path=sum_json,
+        output_md_path=sum_md,
+    )
+    assert summary["ngc_image"] is None
+    assert summary["runtime_label"] == "native:strict-bf16:vllm:0.20.1"
+    md_text = sum_md.read_text(encoding="utf-8")
+    assert "native:strict-bf16:vllm:0.20.1" in md_text
+    assert "## Hardware Telemetry & Full-1,319 Extrapolation" in md_text

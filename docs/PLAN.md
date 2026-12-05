@@ -382,21 +382,21 @@ offline engineering increments are complete:
 
 No dependency locks or experiment allowances changed.
 
-**Verification boundary (2026-12-05):** Increments 1–9 passed full GitHub
-Actions CI (`Development Baseline` Python 3.10 + 3.12 CPU + Wheel & Sdist
-packaging) and merged to `venim1103/llm-loop-fix:main` at `c73273f` (Dev PR 0 /
-#1). Follow-up review & Codex fixes on `pr-1-fixes` (Dev PR 1 / #2) pass full
-local and hosted CPU CI; live GPU admission, WP02a pilot, and WP05–WP07
-empirical confirmation remain pending.
+**Verification boundary (2026-12-05):** Increments 1–9 (Dev PR 0 / #1 at
+`c73273f`), PR review & Codex hardening (Dev PR 1 / #2 at `bf86aaa`), and
+post-PR #2 GPU-readiness hardening (`Qwen3_5` text-tower shard mapping, Colab
+Drive reconnect shard rematerialization, real WP07 telemetry aggregation, and
+WP02a native pilot admission/budget/summary parity) pass full CPU CI; live GPU
+admission, WP02a pilot, and WP05–WP07 empirical confirmation remain pending GPU
+hardware execution.
 
 **Two-environment workflow (R06):** prepare frozen manifests via
-`prepare-gsm8k` and `prepare-clean-corpus`, verify the NGC container via
+`prepare-gsm8k` and `prepare-clean-corpus`, verify the runtime via
 `admit-runtime` (with `--gpu-memory-utilization` / `--enforce-eager` if needed
-for 12 GB VRAM), generate inside the NGC GPU container via `generate-records`
-(and optionally measure stored-dtype clean perplexity via `measure-perplexity`),
-materialize unvalidated diagnostic trial candidates + norm-matched controls via
-`localize-candidates`, and grade/select/confirm offline in the locked CPU
-environment via `grade-records --envelope profile`,
+for 12 GB VRAM), generate on GPU via `generate-records` (and optionally measure
+stored-dtype clean perplexity via `measure-perplexity`), materialize unvalidated
+diagnostic trial candidates + norm-matched controls via `localize-candidates`,
+and grade/select/confirm offline via `grade-records --envelope profile`,
 `diagnose-records --envelope profile`,
 `compare-records --envelope profile --allow-gsm8k-projection-bridge`,
 `select-development --envelope profile`, and `confirm-repair --envelope profile`.
@@ -404,19 +404,21 @@ environment via `grade-records --envelope profile`,
 ### Active outcome and prioritized next slices
 
 The active research outcome is **WP02a: bounded matched base vs. published-edit
-behavioral reproduction on MIT-licensed `openai/gsm8k`**, executed via the
-two-environment workflow. Execute the following slices in order rather than
-adding peripheral offline helpers or static audits:
+behavioral reproduction on MIT-licensed `openai/gsm8k`**, executed via
+`notebooks/colab_l4_a100_runner.ipynb` (`strict-bf16` on Colab L4/A100) or
+`scripts/run_wp02a_pilot.sh` (local RTX A3000 + NGC vLLM). Execute the
+following slices in order rather than adding peripheral offline helpers or
+static audits:
 
 | Priority | Slice | Specific gap & owning code | Observable evidence to advance |
 | --- | --- | --- | --- |
-| **P0-1** | **Scale batch, token, and file envelopes (R01)** — *implemented offline, pending CI* | `BatchLimits`, streaming JSONL, incremental SHA-256 diagnosis, `--envelope {strict,profile}`, and `--allow-gsm8k-projection-bridge` implemented with strict defaults preserved. | Green GitHub Actions `baseline` (Python 3.10/3.12 `pytest`, `ruff`, `shellcheck`, smoke) and `packaging` jobs on push. |
-| **P0-2** | **NGC Qwen3.5-0.8B runtime admission check & resumable vLLM runner (R02)** — *code implemented offline, live GPU probe pending* | `runner.py` (`admit-runtime` / `generate-records`) implemented and tested offline; live RTX A3000 execution against local `Qwen/Qwen3.5-0.8B` + WP01 replay not yet run. | Run `llm-loop-fix admit-runtime` inside the NGC vLLM container on RTX A3000 and record a passing admission receipt confirming live EOS IDs (`248046`/`248044`), `<think>\n` framing, BF16 dtypes, and 15-MTP parity. |
-| **P0-3** | **WP02a bounded MIT GSM8K pilot (R03)** — *CLI prep kit implemented offline, live GPU pilot pending* | `prepare-gsm8k --mode pilot` freezes deterministic MIT `openai/gsm8k:main/test` manifests + prompts with quarantine checks; zero real-model runs executed yet. | Under a prospectively recorded budget, run 16–32 GSM8K test problems (`samples_per_item=2`) on immutable base vs. WP01 replay in NGC via `generate-records`; grade offline in locked CPU env via `compare-records --envelope profile --allow-gsm8k-projection-bridge`. Record VRAM, tokens/s, wall time, cap-hit share, and accuracy delta. |
-| **P1-1** | **WP02a full GSM8K reproduction** | Full 1,319-item (`2,638` samples/arm) comparison under frozen `source_reproduction` if P0-3 confirms hardware feasibility on RTX A3000. | Complete paired GSM8K reproduction report with discrepancies vs. `source_reported` metrics and exact uncertainty. |
-| **P1-2** | **Unify legacy & recorded pipelines (R04)** — *implemented offline, pending CI* | Legacy `diagnose` emits `DeprecationWarning`; `probe.py` enforces fail-closed layer discovery (`allow_fallback=False`), complement post-recovery clean spans, and per-`item_id` balancing; `verify.py` adds `TokenTailSpec`, `BatchLimits`, flexible `min_positive_columns`, and `run_recorded_alpha_sweep`. | Green GitHub Actions `pytest` across `test_p12_and_manifest.py` and existing `test_pipeline.py` suite. |
-| **P1-3** | **Norm-matched controls & WP07 selection/confirmation engine (R05)** — *engine implemented offline, clean non-math corpus & CI pending* | Post-cast Frobenius norm-matched controls (`localize.py`), norm-certified control auditing & profile-scaled WP07 grids (`verify.py`), pure-Python selection & calibrated Studentized-t/permutation confirmation (`selection.py`), and `select-development`/`confirm-repair` CLIs implemented offline; an admitted MIT/CC0 clean non-math preservation corpus and real-model confirmation runs remain pending. | Green GitHub Actions `pytest` on `test_wp07_selection.py` + `test_norm_matched_controls.py`, plus an admitted MIT/CC0 clean non-math preservation corpus. |
-| **P2** | **Legacy manifest invariants & maintenance (R07, R08)** — *manifest invariants closed offline, pending CI* | Hardened `validate_edit_manifest` now checks aggregate parameter sums, `modified_modules` parity, digest-change consistency, and intervention bounds; optional `docs/PLAN.md` history archiving remains deferred. | Green GitHub Actions `pytest` on `test_validate_edit_manifest_hardened_invariants`. |
+| **P0-1** | **Scale batch, token, and file envelopes (R01)** — *merged & CI-verified* | `BatchLimits`, streaming JSONL, incremental SHA-256 diagnosis, `--envelope {strict,profile}`, and `--allow-gsm8k-projection-bridge` merged to `main` (`bf86aaa`). | Done offline (green GitHub Actions Python 3.10/3.12 CPU + packaging). |
+| **P0-2** | **Qwen3.5-0.8B runtime admission check & resumable vLLM runner (R02)** — *code merged & CI-verified; live GPU probe pending* | `runner.py` (`admit-runtime` / `generate-records`) wired into both `scripts/run_wp02a_pilot.sh` and `scripts/run_native_gpu.sh` (`strict-bf16`); live GPU execution against `Qwen/Qwen3.5-0.8B` + WP01 replay not yet run. | Run `llm-loop-fix admit-runtime` on Colab L4/A100 or RTX A3000 and record a passing `admission_receipt.json` confirming live EOS IDs (`248046`/`248044`), `<think>\n` framing, BF16 dtypes, and 15-MTP parity. |
+| **P0-3** | **WP02a bounded MIT GSM8K pilot (R03)** — *CLI + notebook + runner merged; live GPU pilot pending* | `stage-wp01`, `export-gsm8k`, `prepare-gsm8k --mode pilot`, `write-pilot-budget`, `summarize-pilot`, and `render-report` wired end-to-end; zero real-model runs executed yet. | Under a prospectively recorded `wp02a_budget_contract.json`, run 16–32 GSM8K test problems (`samples_per_item=2`) on immutable base vs. WP01 replay; record `pilot_summary.json` (VRAM, tokens/s, wall time, cap-hit share, accuracy delta, and 1,319-item extrapolation). |
+| **P1-1** | **WP02a full GSM8K reproduction** | Full 1,319-item (`2,638` samples/arm) comparison under frozen `source_reproduction` if P0-3 confirms hardware feasibility. | Complete paired GSM8K reproduction report with discrepancies vs. `source_reported` metrics and exact uncertainty. |
+| **P1-2** | **Unify legacy & recorded pipelines (R04)** — *merged & CI-verified* | Legacy `diagnose` emits `DeprecationWarning`; `probe.py`, `localize.py`, `verify.py`, and `manifest.py` (including real BF16 `Qwen3_5ForConditionalGeneration` shard mapping) merged and tested offline. | Done offline (green GitHub Actions `pytest`). |
+| **P1-3** | **Norm-matched controls & WP07 selection/confirmation engine (R05)** — *engine + 32-item MIT clean corpus merged; live GPU discovery/confirmation pending* | Post-cast Frobenius norm-matched controls (`localize.py`), norm-certified control auditing & `build_trial_candidate_grid` (`verify.py`), pure-Python selection & calibrated Studentized-t/permutation confirmation (`selection.py`), 32-item MIT clean preservation corpus (`prepare.py`), and Drive-resumable runners merged; real-model discovery/confirmation runs remain pending GPU execution. | Run prospectively budgeted WP05–WP07 discovery + confirmation on Colab L4/A100 or RTX A3000 and record `wp07_discovery_summary.json` + `confirmation_report.json`. |
+| **P2** | **Legacy manifest invariants & maintenance (R07, R08)** — *merged & CI-verified* | Hardened `validate_edit_manifest` and `docs/PLAN_HISTORY.md` archive merged to `main`. | Done offline (green GitHub Actions `pytest`). |
 
 **Recent completed offline increments (retained):**
 - **2026-12-05 (Increment 9 — Colab L4/A100 kit, WP01 staging & HTML dashboard):**
@@ -427,8 +429,8 @@ adding peripheral offline helpers or static audits:
   `render-report`), `.html` mirroring in `cloud.py`, runner dashboard wiring
   in `scripts/run_native_gpu.sh`, ready-to-run Colab notebook
   ([notebooks/colab_l4_a100_runner.ipynb](../notebooks/colab_l4_a100_runner.ipynb)),
-  and `tests/test_colab_and_report.py` (awaiting push to
-  `venim1103-dev/llm-loop-fix` for hosted CI).
+  and `tests/test_colab_and_report.py` (merged via PR #1 `c73273f` and hardened
+  in PR #2 `bf86aaa`).
 - **2026-12-05 (Increment 8 — Colab/cloud kit & CPU backend):** passed green
   hosted CI at `440b9b8` on `venim1103-dev/llm-loop-fix` (Python 3.10/3.12 CPU
   + Wheel & Sdist packaging).

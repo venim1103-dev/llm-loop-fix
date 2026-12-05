@@ -406,7 +406,7 @@ class PilotBudgetContract:
     experiment_id: str
     claim_scope: str
     repair_acceptance_validated: bool
-    ngc_image: str
+    ngc_image: str | None
     model_repo: str
     model_revision: str
     dataset_source: str
@@ -430,6 +430,7 @@ class PilotBudgetContract:
     cleanup_policy: str
     stop_conditions: tuple[str, ...]
     contract_sha256: str
+    runtime_label: str | None = None
     schema_version: int = 1
     record_type: str = "wp02a_prospective_budget_contract"
 
@@ -442,7 +443,8 @@ class PilotBudgetContract:
 def write_wp02a_budget_contract(
     output_path: str | Path,
     *,
-    ngc_image: str,
+    ngc_image: str | None = None,
+    runtime_label: str | None = None,
     dataset_jsonl_sha256: str,
     run_sha256: str,
     prompts_sha256: str,
@@ -463,7 +465,16 @@ def write_wp02a_budget_contract(
     retention_dir: str = ".runs/wp02a",
 ) -> PilotBudgetContract:
     """Validate and atomically write a prospective WP02a pilot budget contract."""
-    _validate_ngc_image(ngc_image)
+    pinned_image: str | None = None
+    cleaned_runtime_label: str | None = None
+    if runtime_label is not None:
+        if type(runtime_label) is not str or not runtime_label.strip() or len(runtime_label.encode("utf-8")) > 256:
+            raise ValueError("runtime_label must be a nonempty UTF-8 string of at most 256 bytes")
+        cleaned_runtime_label = runtime_label.strip()
+    if ngc_image is not None:
+        pinned_image = _validate_ngc_image(ngc_image)
+    elif cleaned_runtime_label is None:
+        raise ValueError("Either ngc_image or runtime_label must be provided")
     _validate_commit(model_revision, "model_revision")
     _validate_commit(dataset_revision, "dataset_revision")
     _validate_sha256(dataset_jsonl_sha256, "dataset_jsonl_sha256")
@@ -510,7 +521,8 @@ def write_wp02a_budget_contract(
         "experiment_id": exp_id,
         "claim_scope": "source_reproduction_pilot_only",
         "repair_acceptance_validated": False,
-        "ngc_image": ngc_image,
+        "ngc_image": pinned_image,
+        "runtime_label": cleaned_runtime_label,
         "model_repo": model_repo,
         "model_revision": model_revision,
         "dataset_source": dataset_source,
@@ -539,7 +551,8 @@ def write_wp02a_budget_contract(
         experiment_id=exp_id,
         claim_scope="source_reproduction_pilot_only",
         repair_acceptance_validated=False,
-        ngc_image=ngc_image,
+        ngc_image=pinned_image,
+        runtime_label=cleaned_runtime_label,
         model_repo=model_repo,
         model_revision=model_revision,
         dataset_source=dataset_source,
@@ -729,6 +742,8 @@ def summarize_wp02a_pilot(
         "claim_scope": "source_reproduction_pilot_only",
         "repair_acceptance_validated": False,
         "experiment_id": budget["experiment_id"],
+        "ngc_image": budget.get("ngc_image"),
+        "runtime_label": budget.get("runtime_label"),
         "run_sha256": run_sha,
         "prompts_sha256": prompts_sha,
         "budget_contract_sha256": budget["contract_sha256"],
@@ -769,6 +784,15 @@ def summarize_wp02a_pilot(
             f"- **Run SHA-256:** `{run_sha}`",
             f"- **Budget Contract SHA-256:** `{budget['contract_sha256']}`",
             f"- **Cohort:** {item_count} GSM8K test items x {budget['samples_per_item']} samples/item ({max_per_arm} samples/arm)",
+        ]
+        if budget.get("runtime_label"):
+            md_lines.append(f"- **Runtime:** `{budget['runtime_label']}`")
+        if budget.get("ngc_image"):
+            md_lines.append(f"- **NGC Image:** `{budget['ngc_image']}`")
+        device_name = base_hw.get("device_name") or cand_hw.get("device_name")
+        if device_name:
+            md_lines.append(f"- **GPU Device:** `{device_name}`")
+        md_lines.extend([
             "",
             "## Behavioral Comparison",
             "",
@@ -778,7 +802,7 @@ def summarize_wp02a_pilot(
             f"| Cap hits | {base_hw['cap_hits']} ({base_hw['cap_hit_rate']:.1%}) | {cand_hw['cap_hits']} ({cand_hw['cap_hit_rate']:.1%}) | {cand_hw['cap_hits'] - base_hw['cap_hits']:+d} |",
             f"| Rescued / Regressed | - | - | +{transitions.get('rescued', 0)} / -{transitions.get('regressed', 0)} |",
             "",
-            "## RTX A3000 Hardware Telemetry & Full-1,319 Extrapolation",
+            "## Hardware Telemetry & Full-1,319 Extrapolation",
             "",
             "| Arm | Wall Time (s) | Tokens Generated | Tokens/s | Peak VRAM (MiB) | Extrapolated 1,319-Item Hours |",
             "| --- | --- | --- | --- | --- | --- |",
@@ -786,6 +810,6 @@ def summarize_wp02a_pilot(
             f"| `{cand_cid}` | {cand_hw['elapsed_seconds']} | {cand_hw['total_generated_tokens']} | {cand_hw['tokens_per_second']} | {cand_hw['peak_vram_mib']} | {cand_full_hours} h |",
             "",
             f"- **Estimated Total Full-GSM8K Wall Time (Both Arms):** {round(base_full_hours + cand_full_hours, 3)} hours",
-        ]
+        ])
         _write_atomic_bytes(Path(output_md_path), ("\n".join(md_lines) + "\n").encode("utf-8"))
     return summary

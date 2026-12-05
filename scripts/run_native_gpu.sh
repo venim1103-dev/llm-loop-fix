@@ -536,14 +536,74 @@ stage_pilot() {
     HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${prep_args[@]}" >/dev/null
 
     local pilot_rec="$pilot_dir/pilot_receipt.json"
+    local budget_json="$pilot_dir/wp02a_budget_contract.json"
+    local admission_json="$pilot_dir/admission_receipt.json"
+    local pilot_summary_json="$pilot_dir/pilot_summary.json"
+    local pilot_summary_md="$pilot_dir/pilot_summary.md"
     local run_sha prompts_sha
     run_sha=$(read_json_field "$pilot_rec" "artifact.run_sha256")
     prompts_sha=$(read_json_field "$pilot_rec" "artifact.prompts_sha256")
+
+    if [[ "$EFFECTIVE_PILOT_TRACK" == "source_reproduction" ]]; then
+        local pilot_bud_args=(
+            write-pilot-budget
+            --pilot-receipt "$pilot_rec"
+            --export-receipt "$export_rec"
+            --output-json "$budget_json"
+            --runtime-label "native:${MODE}:${EFFECTIVE_BACKEND}:${EFFECTIVE_BACKEND_VERSION}"
+            --gpu-memory-utilization "$GPU_MEM_UTIL"
+            --retention-dir "$pilot_dir"
+        )
+        if [[ "$ENFORCE_EAGER" != "1" ]]; then
+            pilot_bud_args+=(--no-enforce-eager)
+        fi
+        run_cli "${pilot_bud_args[@]}" >/dev/null
+
+        local admitted=""
+        if [[ -s "$admission_json" ]]; then
+            admitted=$(read_json_field "$admission_json" "admitted" 2>/dev/null || printf '')
+        fi
+        if [[ "$admitted" != "true" ]]; then
+            local admit_args=(
+                admit-runtime
+                --checkpoint "$BASE_MODEL_DIR"
+                --edited-checkpoint "$EDITED_MODEL_DIR"
+                --output-json "$admission_json"
+            )
+            if [[ "$EFFECTIVE_BACKEND" == "vllm" ]]; then
+                admit_args+=(--gpu-memory-utilization "$GPU_MEM_UTIL")
+                if [[ "$ENFORCE_EAGER" == "1" ]]; then
+                    admit_args+=(--enforce-eager)
+                fi
+            fi
+            if [[ "$ALLOW_UNPINNED_CHAT_TEMPLATE" == "1" ]]; then
+                admit_args+=(--allow-unpinned-chat-template)
+            fi
+            printf '[Native] admit-runtime (base + WP01 replay) -> %s\n' "$admission_json"
+            HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${admit_args[@]}" >/dev/null
+        fi
+    fi
     stage_mirror
 
     generate_and_grade "$pilot_dir/run.json" "$run_sha" "$pilot_dir/prompts.json" "$prompts_sha" "$BASE_MODEL_DIR" "base" "$pilot_dir"
     generate_and_grade "$pilot_dir/run.json" "$run_sha" "$pilot_dir/prompts.json" "$prompts_sha" "$EDITED_MODEL_DIR" "wp01_replay" "$pilot_dir"
 
+    local render_args=(
+        render-report
+        --run-manifest "$pilot_dir/run.json"
+        --expected-run-sha256 "$run_sha"
+        --expected-prompt-contexts "$pilot_dir/prompts.json"
+        --expected-prompt-contexts-sha256 "$prompts_sha"
+        --baseline-generations "$pilot_dir/base.graded.jsonl"
+        --baseline-candidate-id base
+        --candidate-generations "$pilot_dir/wp01_replay.graded.jsonl"
+        --candidate-id wp01_replay
+        --output-html "$pilot_dir/pilot_comparison_report.html"
+        --output-md "$pilot_dir/pilot_comparison_report.md"
+        --output-json "$pilot_dir/pilot_comparison_report.receipt.json"
+        --envelope profile
+        --title "WP02a Pilot — Base vs. WP01 Replay"
+    )
     if [[ "$EFFECTIVE_PILOT_TRACK" == "source_reproduction" ]]; then
         run_cli compare-records \
             --run-manifest "$pilot_dir/run.json" \
@@ -556,21 +616,20 @@ stage_pilot() {
             --candidate-id wp01_replay \
             --envelope profile \
             --allow-gsm8k-projection-bridge >"$pilot_dir/comparison_report.json"
+        run_cli summarize-pilot \
+            --pilot-receipt "$pilot_rec" \
+            --budget-contract "$budget_json" \
+            --admission-receipt "$admission_json" \
+            --base-telemetry "$pilot_dir/base.telemetry.json" \
+            --candidate-telemetry "$pilot_dir/wp01_replay.telemetry.json" \
+            --comparison-report "$pilot_dir/comparison_report.json" \
+            --base-graded-summary "$pilot_dir/base.graded.summary.json" \
+            --candidate-graded-summary "$pilot_dir/wp01_replay.graded.summary.json" \
+            --output-json "$pilot_summary_json" \
+            --output-md "$pilot_summary_md" >/dev/null
+        render_args+=(--pilot-summary "$pilot_summary_json")
     fi
-    run_cli render-report \
-        --run-manifest "$pilot_dir/run.json" \
-        --expected-run-sha256 "$run_sha" \
-        --expected-prompt-contexts "$pilot_dir/prompts.json" \
-        --expected-prompt-contexts-sha256 "$prompts_sha" \
-        --baseline-generations "$pilot_dir/base.graded.jsonl" \
-        --baseline-candidate-id base \
-        --candidate-generations "$pilot_dir/wp01_replay.graded.jsonl" \
-        --candidate-id wp01_replay \
-        --output-html "$pilot_dir/pilot_comparison_report.html" \
-        --output-md "$pilot_dir/pilot_comparison_report.md" \
-        --output-json "$pilot_dir/pilot_comparison_report.receipt.json" \
-        --envelope profile \
-        --title "WP02a Pilot — Base vs. WP01 Replay" >/dev/null
+    run_cli "${render_args[@]}" >/dev/null
     stage_mirror
     printf '[Native] Pilot complete under %s (mode=%s, backend=%s, dtype=%s)\n' \
         "$pilot_dir" "$MODE" "$EFFECTIVE_BACKEND" "$EFFECTIVE_DTYPE"

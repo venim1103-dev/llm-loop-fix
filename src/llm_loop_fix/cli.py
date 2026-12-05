@@ -323,7 +323,11 @@ def main() -> None:
     bud.add_argument(
         "--devcontainer-json",
         default=".devcontainer/gpu-ngc-podman/devcontainer.json",
-        help="Devcontainer JSON to read the pinned NGC image from when --ngc-image is omitted",
+        help="Devcontainer JSON to read the pinned NGC image from when --ngc-image and --runtime-label are omitted",
+    )
+    bud.add_argument(
+        "--runtime-label",
+        help="Explicit container-free runtime label (e.g. native:strict-bf16:vllm:0.20.1) when not using an NGC container",
     )
     bud.add_argument("--max-wall-minutes-per-arm", type=int, default=90)
     bud.add_argument("--max-disk-gib", type=float, default=2.0)
@@ -898,14 +902,16 @@ def main() -> None:
             if item_count < 1 or sample_count % item_count != 0:
                 raise ValueError("pilot receipt sample_count is not a clean multiple of item_count")
             samples_per_item = sample_count // item_count
-            ngc_image = (
-                args.ngc_image
-                if args.ngc_image is not None
-                else read_pinned_ngc_image(args.devcontainer_json)
-            )
+            if args.ngc_image is not None:
+                ngc_image: str | None = args.ngc_image
+            elif args.runtime_label is not None:
+                ngc_image = None
+            else:
+                ngc_image = read_pinned_ngc_image(args.devcontainer_json)
             contract = write_wp02a_budget_contract(
                 args.output_json,
                 ngc_image=ngc_image,
+                runtime_label=args.runtime_label,
                 dataset_jsonl_sha256=str(export_data["output_jsonl_sha256"]),
                 dataset_license=str(export_data.get("license_id", "")),
                 run_sha256=str(artifact["run_sha256"]),

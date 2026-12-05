@@ -243,44 +243,43 @@ force-push. A blocked push does not invalidate local work or authorize expansion
 ## Current State (2026-12-05)
 
 - Following the [2026-12-04 deep project review][deep-review] (findings
-  R01–R08), nine offline engineering increments passed full GitHub Actions CI
-  (`Development Baseline`: Python 3.10 + 3.12 CPU `pytest`, `ruff`,
-  `shellcheck`, offline smoke, and Wheel & Sdist packaging) and merged to
-  `venim1103/llm-loop-fix:main` at `c73273f` (Dev PR 0 / #1).
-- Follow-up hardening is active on branch `pr-1-fixes` (Dev PR 1 / #2): removes
-  accidental `public/assets/aistudio/` scratch files, unifies Transformers v5 +
-  `AutoModelForImageTextToText` local loading across `runner.py` and `cli.py`,
-  adds container-free `--runtime-label` budget contracts, fixes mid-run crash
-  resume (`telemetry_is_completed`) and tail-spec cache invalidation
-  (`graded_cache_matches`) in `scripts/run_native_gpu.sh` and
-  `scripts/run_wp07_discovery.sh`, completes `run_native_gpu.sh discovery` with
-  `confirm-repair` + pruning + telemetry aggregation, fixes `selection.py`
-  overlap budget + `clean_run` disjointness, hardens `localize.py`, `cloud.py`,
-  `pilot.py`, and `staging.py` (including runtime `HF_HUB_OFFLINE` guard), and
-  updates `notebooks/colab_l4_a100_runner.ipynb` to upstream
-  `venim1103/llm-loop-fix.git` + pinned `.[evaluation]`.
+  R01–R08), Dev PR 0 (#1, `c73273f`) and Dev PR 1 (#2, `bf86aaa`, 6/6 Codex
+  findings resolved, green Python 3.10 + 3.12 CPU + Wheel & Sdist CI) merged to
+  `venim1103/llm-loop-fix:main`.
+- Post-PR #2 GPU-readiness hardening on `main` closes five real-hardware
+  defects caught by live Transformers v5 `Qwen3_5ForConditionalGeneration`
+  offline wiring probes and runner audits: canonical `Qwen3.5` text-tower
+  prefix mapping (`model.layers.*` <-> `model.language_model.layers.*`) and
+  verified `--rematerialize-missing-shards` recovery for Colab Drive reconnects
+  in `manifest.py` / `verify.py` / `run_native_gpu.sh`, real `runner.py`
+  telemetry aggregation (`elapsed_seconds` / `peak_vram_bytes`) in
+  `discovery.py`, `clean_sha`-bound `perplexity_cache_matches`, container-free
+  `--runtime-label` WP02a pilot budget/summary + `admit-runtime` +
+  `--pilot-summary` HTML dashboard wiring in `pilot.py` / `run_native_gpu.sh`,
+  and hardened `notebooks/colab_l4_a100_runner.ipynb` install order & controls.
   The [advisory pilot][harness-pilot] remains fixture-tested only;
   instruction-level controls still apply.
 - WP00 and WP01 declared gates pass, including exact published-artifact replay.
-  Substantial offline/recorded/toy infrastructure exists across WP03–WP09, but
+  Substantial offline/recorded/toy infrastructure exists across WP02–WP09, but
   matched real-model behavioral reproduction, automatic discovery/causal utility,
-  independent confirmation, and accepted-repair export do not pass. Validated
-  export (`export_validated_checkpoint`) and CLI `run` remain disabled.
-- **Critical path (decoupled WP02a -> WP05–WP07):** land Dev PR 1 (#2) with
-  green CI and Codex review, then execute the bounded WP02a pilot and
-  WP05–WP07 discovery workflow on Google Colab L4/A100 via
-  `notebooks/colab_l4_a100_runner.ipynb` (with `stage-wp01`, `DRIVE_DIR`
-  auto-resume, and inline HTML dashboard) or locally on RTX A3000 via
-  `scripts/wsl_gpu_doctor.sh` + `scripts/run_wp02a_pilot.sh` +
+  independent confirmation, and accepted-repair export have not yet been run on
+  a GPU. Validated export (`export_validated_checkpoint`) and CLI `run` remain
+  disabled.
+- **Critical path (decoupled WP02a -> WP05–WP07, GPU-gated):** execute the
+  prospectively budgeted WP02a 16×2 pilot (`admit-runtime` + base vs. WP01
+  replay + `summarize-pilot`) and WP05–WP07 discovery workflow on Google Colab
+  L4/A100 via `notebooks/colab_l4_a100_runner.ipynb` (`strict-bf16` with
+  `stage-wp01`, `DRIVE_DIR` auto-resume, and inline HTML dashboard) or locally
+  on RTX A3000 via `scripts/wsl_gpu_doctor.sh` + `scripts/run_wp02a_pilot.sh` +
   `scripts/run_wp07_discovery.sh`.
 - **Decoupled external blockers:** MATH-500 (**WP02b**, missing explicit card
   license / upstream competition rights) and IFEval (**WP02c**, NLTK `punkt_tab`
   and `langdetect` rights / checker kwargs) no longer block the WP02a GSM8K
   pilot. Live GPU execution and empirical confirmation remain pending.
-- Last observed editor interpreter: `/opt/venv/bin/python` (lacking math-verify);
-  retained `.runs/wp00/cpu` and `.runs/wp00/py310` supplied CPU validation.
-  Reverify before runtime work. Python `>=3.10`, locks, and ignored assets are
-  unchanged. No research run is authorized until prospectively budgeted.
+- Verified CPU test interpreter on this host: `.runs/wp00/cpu/bin/python`
+  (Python 3.12, hash-locked CPU + `evaluation` + `dev` stack; no GPU present on
+  this VM). Python `>=3.10`, locks, and ignored assets are unchanged. No
+  research run is authorized until prospectively budgeted.
 - All closed acquisitions/attempts and frozen constraints in the plan remain
   closed: native approaches 369/373/376 (no delayed 376 probe or fourth renamed
   candidate), failed 387/389 census, the unread 78,235-byte system C++ `limits`
