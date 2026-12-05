@@ -39,7 +39,7 @@ DOCTOR_MODES: tuple[str, ...] = (
     "cpu-wiring",
 )
 
-_ALLOWED_SYNC_SUFFIXES: frozenset[str] = frozenset({".json", ".jsonl", ".md", ".txt"})
+_ALLOWED_SYNC_SUFFIXES: frozenset[str] = frozenset({".json", ".jsonl", ".md", ".txt", ".html"})
 _HEAVY_EXCLUDED_SUFFIXES: frozenset[str] = frozenset(
     {".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".gguf"}
 )

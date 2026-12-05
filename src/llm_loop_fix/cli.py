@@ -44,6 +44,7 @@ from .pilot import (
     write_wp02a_budget_contract,
 )
 from .prepare import prepare_clean_corpus, prepare_gsm8k_pilot, prepare_gsm8k_train_splits
+from .report import build_paired_comparison_report
 from .runner import (
     QWEN35_EXPECTED_EOS_TOKEN_IDS,
     QWEN35_EXPECTED_MTP_TENSOR_COUNT,
@@ -59,6 +60,7 @@ from .selection import (
     evaluate_confirmation_gate,
     select_development_candidate,
 )
+from .staging import stage_wp01_checkpoints
 
 _MAX_PROFILE_MANIFEST_BYTES = 64 * 1048576
 
@@ -578,12 +580,45 @@ def main() -> None:
 
     sync_cp = subparsers.add_parser(
         "sync-checkpoints",
-        help="Safely hydrate or mirror compact JSON/JSONL/Markdown run checkpoints (never uploads .safetensors shards)",
+        help="Safely hydrate or mirror compact JSON/JSONL/Markdown/HTML run checkpoints (never uploads .safetensors shards)",
     )
     sync_cp.add_argument("--local-dir", required=True, help="Fast local SSD run directory")
     sync_cp.add_argument("--mirror-dir", required=True, help="Persistent mirror directory (e.g., Google Drive)")
     sync_cp.add_argument("--direction", choices=("hydrate", "mirror"), required=True)
     sync_cp.add_argument("--receipt-out", help="Optional atomic JSON output path for CheckpointSyncReceipt")
+
+    st_wp01 = subparsers.add_parser(
+        "stage-wp01",
+        help="Download/verify pinned Qwen3.5-0.8B base checkpoint and reconstruct exact WP01 sparse BF16 replay directory",
+    )
+    st_wp01.add_argument("--base-dir", required=True, help="Destination directory for immutable pinned Qwen3.5-0.8B base")
+    st_wp01.add_argument("--replay-dir", help="Destination directory for bit-exact WP01 replayed checkpoint (required unless --base-only)")
+    st_wp01.add_argument("--artifacts-dir", help="Optional directory to cache verified WP01 edit.npz and manifest.json")
+    st_wp01.add_argument("--receipt-out", help="Optional atomic JSON output path for Wp01StageReceipt")
+    st_wp01.add_argument("--base-only", action="store_true", help="Stage and SHA-256 verify only the pinned base checkpoint")
+
+    ren_rep = subparsers.add_parser(
+        "render-report",
+        help="Render a self-contained offline HTML + Markdown paired comparison dashboard from graded records",
+    )
+    ren_rep.add_argument("--run-manifest", required=True)
+    ren_rep.add_argument("--expected-run-sha256", required=True)
+    ren_rep.add_argument("--baseline-generations", required=True)
+    ren_rep.add_argument("--baseline-candidate-id", required=True)
+    ren_rep.add_argument("--candidate-generations", required=True)
+    ren_rep.add_argument("--candidate-id", required=True)
+    ren_rep.add_argument("--output-html", required=True)
+    ren_rep.add_argument("--output-md", help="Optional companion Markdown report path")
+    ren_rep.add_argument("--output-json", help="Optional atomic PairedReportReceipt JSON path")
+    ren_rep.add_argument("--expected-prompt-contexts")
+    ren_rep.add_argument("--expected-prompt-contexts-sha256")
+    ren_rep.add_argument("--causal-report", help="Optional WP07 causal_controls_report.json to embed")
+    ren_rep.add_argument("--pilot-summary", help="Optional WP02a pilot_summary.json to embed")
+    ren_rep.add_argument("--baseline-perplexity", help="Optional baseline clean perplexity receipt JSON")
+    ren_rep.add_argument("--candidate-perplexity", help="Optional candidate clean perplexity receipt JSON")
+    ren_rep.add_argument("--title", help="Optional custom dashboard title")
+    ren_rep.add_argument("--envelope", choices=("strict", "profile"), default="profile")
+    ren_rep.add_argument("--max-trace-chars", type=int, default=8000)
 
     for cmd in ("diagnose", "run"):
         sub = subparsers.add_parser(cmd)
@@ -1284,6 +1319,47 @@ def main() -> None:
             )
             print(json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
         except (OSError, UnicodeError, ValueError, RecursionError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "stage-wp01":
+        try:
+            receipt = stage_wp01_checkpoints(
+                base_dir=args.base_dir,
+                replay_dir=args.replay_dir,
+                artifacts_dir=args.artifacts_dir,
+                receipt_path=args.receipt_out,
+                stage_replay=not args.base_only,
+            )
+            print(receipt.to_json())
+        except (OSError, UnicodeError, ValueError, RuntimeError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "render-report":
+        try:
+            receipt = build_paired_comparison_report(
+                run_manifest_path=args.run_manifest,
+                expected_run_sha256=args.expected_run_sha256,
+                baseline_generations_path=args.baseline_generations,
+                baseline_candidate_id=args.baseline_candidate_id,
+                candidate_generations_path=args.candidate_generations,
+                candidate_id=args.candidate_id,
+                output_html_path=args.output_html,
+                output_md_path=args.output_md,
+                output_json_path=args.output_json,
+                expected_prompt_contexts_path=args.expected_prompt_contexts,
+                expected_prompt_contexts_sha256=args.expected_prompt_contexts_sha256,
+                causal_report_path=args.causal_report,
+                pilot_summary_path=args.pilot_summary,
+                baseline_perplexity_path=args.baseline_perplexity,
+                candidate_perplexity_path=args.candidate_perplexity,
+                title=args.title,
+                envelope=args.envelope,
+                max_trace_chars=args.max_trace_chars,
+            )
+            print(receipt.to_json())
+        except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
             parser.error(str(error))
         return
 

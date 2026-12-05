@@ -37,7 +37,7 @@ ALLOW_UNPINNED_CHAT_TEMPLATE=${ALLOW_UNPINNED_CHAT_TEMPLATE:-0}
 usage() {
     local code=${1:-2}
     cat <<'EOF' >&2
-Usage: scripts/run_native_gpu.sh <doctor|hydrate|pilot|discovery|mirror|status>
+Usage: scripts/run_native_gpu.sh <doctor|hydrate|stage|pilot|discovery|mirror|status>
 
 Container-free runner for Google Colab (L4/A100/T4), cloud GPUs, or pure-CPU wiring tests.
 
@@ -188,6 +188,22 @@ stage_mirror() {
         --receipt-out "$RUN_DIR/last_mirror_receipt.json" >/dev/null
 }
 
+stage_wp01() {
+    local base_out=${BASE_MODEL_DIR:-$RUN_DIR/models/qwen35_0.8b_base}
+    local replay_out=${EDITED_MODEL_DIR:-$RUN_DIR/models/qwen35_0.8b_wp01_replay}
+    local artifacts_out="$RUN_DIR/models/wp01_artifacts"
+    local stage_receipt="$RUN_DIR/wp01_stage_receipt.json"
+    mkdir -p "$RUN_DIR/models"
+    printf '[Native] Staging pinned Qwen/Qwen3.5-0.8B base + bit-exact WP01 replay -> %s\n' "$replay_out"
+    run_cli stage-wp01 \
+        --base-dir "$base_out" \
+        --replay-dir "$replay_out" \
+        --artifacts-dir "$artifacts_out" \
+        --receipt-out "$stage_receipt" >/dev/null
+    stage_mirror
+    printf '[Native] WP01 staging verified -> %s\n' "$stage_receipt"
+}
+
 generate_and_grade() {
     local manifest=$1
     local run_sha=$2
@@ -316,9 +332,24 @@ stage_pilot() {
             --envelope profile \
             --allow-gsm8k-projection-bridge >"$pilot_dir/comparison_report.json"
     fi
+    run_cli render-report \
+        --run-manifest "$pilot_dir/run.json" \
+        --expected-run-sha256 "$run_sha" \
+        --expected-prompt-contexts "$pilot_dir/prompts.json" \
+        --expected-prompt-contexts-sha256 "$prompts_sha" \
+        --baseline-generations "$pilot_dir/base.graded.jsonl" \
+        --baseline-candidate-id base \
+        --candidate-generations "$pilot_dir/wp01_replay.graded.jsonl" \
+        --candidate-id wp01_replay \
+        --output-html "$pilot_dir/pilot_comparison_report.html" \
+        --output-md "$pilot_dir/pilot_comparison_report.md" \
+        --output-json "$pilot_dir/pilot_comparison_report.receipt.json" \
+        --envelope profile \
+        --title "WP02a Pilot — Base vs. WP01 Replay" >/dev/null
     stage_mirror
     printf '[Native] Pilot complete under %s (mode=%s, backend=%s, dtype=%s)\n' \
         "$pilot_dir" "$MODE" "$EFFECTIVE_BACKEND" "$EFFECTIVE_DTYPE"
+    printf '[Native] Pilot HTML dashboard -> %s\n' "$pilot_dir/pilot_comparison_report.html"
 }
 
 stage_discovery() {
@@ -569,6 +600,54 @@ PY
         --selection-artifact "$sel_json" \
         --output-json "$RUN_DIR/wp07_discovery_summary.json" \
         --output-md "$RUN_DIR/wp07_discovery_summary.md" >/dev/null
+
+    local primary_cand
+    primary_cand=$("$PYTHON_BIN" - "$sel_json" "$trial_rec" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    sel = json.load(fh)
+chosen = sel.get("selected_candidate_id")
+if isinstance(chosen, str) and chosen:
+    print(chosen)
+else:
+    with open(sys.argv[2], "r", encoding="utf-8") as fh:
+        trial = json.load(fh)
+    targeted = [c["candidate_id"] for c in trial.get("candidates", []) if c.get("arm") == "targeted"]
+    if targeted:
+        print(targeted[0])
+    elif trial.get("candidates"):
+        print(trial["candidates"][0]["candidate_id"])
+PY
+)
+    if [[ -n "$primary_cand" && -s "$dev_dir/${primary_cand}.graded.jsonl" ]]; then
+        local rep_args=(
+            render-report
+            --run-manifest "$splits_dir/development/run.json"
+            --expected-run-sha256 "$dev_sha"
+            --expected-prompt-contexts "$splits_dir/development/prompts.json"
+            --expected-prompt-contexts-sha256 "$dev_prompts_sha"
+            --baseline-generations "$dev_dir/base.graded.jsonl"
+            --baseline-candidate-id base
+            --candidate-generations "$dev_dir/${primary_cand}.graded.jsonl"
+            --candidate-id "$primary_cand"
+            --causal-report "$causal_json"
+            --output-html "$RUN_DIR/discovery_comparison_report.html"
+            --output-md "$RUN_DIR/discovery_comparison_report.md"
+            --output-json "$RUN_DIR/discovery_comparison_report.receipt.json"
+            --envelope profile
+            --title "WP05-WP07 Discovery — Base vs. ${primary_cand}"
+        )
+        if [[ "$MEASURE_PPL" == "1" && -s "$ppl_dir/base.perplexity.json" && -s "$ppl_dir/${primary_cand}.perplexity.json" ]]; then
+            rep_args+=(
+                --baseline-perplexity "$ppl_dir/base.perplexity.json"
+                --candidate-perplexity "$ppl_dir/${primary_cand}.perplexity.json"
+            )
+        fi
+        run_cli "${rep_args[@]}" >/dev/null
+        printf '[Native] Discovery HTML dashboard -> %s\n' "$RUN_DIR/discovery_comparison_report.html"
+    fi
     stage_mirror
     printf '[Native] Discovery summary written -> %s\n' "$RUN_DIR/wp07_discovery_summary.md"
 }
@@ -581,12 +660,15 @@ stage_status() {
     local f
     for f in \
         "$RUN_DIR/environment_doctor_receipt.json" \
+        "$RUN_DIR/wp01_stage_receipt.json" \
         "$RUN_DIR/pilot/pilot_receipt.json" \
+        "$RUN_DIR/pilot/pilot_comparison_report.html" \
         "$RUN_DIR/splits/splits_receipt.json" \
         "$RUN_DIR/trial_grid/trial_candidates_receipt.json" \
         "$RUN_DIR/selection_artifact.json" \
         "$RUN_DIR/causal_controls_report.md" \
-        "$RUN_DIR/wp07_discovery_summary.md"; do
+        "$RUN_DIR/wp07_discovery_summary.md" \
+        "$RUN_DIR/discovery_comparison_report.html"; do
         if [[ -f "$f" ]]; then
             printf '  [PRESENT] %s\n' "$f"
         else
@@ -598,6 +680,7 @@ stage_status() {
 case "${1:-}" in
     doctor) stage_doctor ;;
     hydrate) stage_hydrate ;;
+    stage) stage_wp01 ;;
     pilot) stage_pilot ;;
     discovery) stage_discovery ;;
     mirror) stage_mirror ;;

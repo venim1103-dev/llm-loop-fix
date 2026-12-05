@@ -178,19 +178,28 @@ preserving `trial_manifest.json` and the read-only base checkpoint).
 
 For container-free Google Colab / cloud GPU execution (native BF16 on L4/A100/A3000
 or exploratory T4 `sm_75` checks) and pure-CPU end-to-end wiring checks via the
-`transformers` backend (strictly isolated from `source_reproduction` parity), use
-`doctor-env`, `sync-checkpoints`, and [scripts/run_native_gpu.sh](scripts/run_native_gpu.sh):
+`transformers` backend (strictly isolated from `source_reproduction` parity), open
+[notebooks/colab_l4_a100_runner.ipynb](notebooks/colab_l4_a100_runner.ipynb) in
+Google Colab or run `doctor-env`, `stage-wp01`, `render-report`,
+`sync-checkpoints`, and [scripts/run_native_gpu.sh](scripts/run_native_gpu.sh):
 
 ```bash
 # 0. Inspect GPU compute capability, BF16 hardware support, vLLM/transformers, disk, and Drive mount:
 llm-loop-fix doctor-env --required-mode strict-bf16 --drive-dir /content/drive/MyDrive/llm-loop-fix-runs
 
-# 1. Run container-free pilot or discovery with automatic metadata-only Google Drive resume/mirror
-#    (never uploads bulky .safetensors shards):
-BASE_MODEL_DIR=/content/models/Qwen3.5-0.8B \
+# 1. Download & SHA-256 verify pinned Qwen/Qwen3.5-0.8B and reconstruct the bit-exact WP01 replay directory:
+llm-loop-fix stage-wp01 \
+	--base-dir /content/models/qwen35_0.8b_base \
+	--replay-dir /content/models/qwen35_0.8b_wp01_replay \
+	--receipt-out .runs/native/wp01_stage_receipt.json
+
+# 2. Run container-free pilot or discovery with automatic metadata-only Google Drive resume/mirror
+#    (renders self-contained offline HTML + Markdown paired comparison dashboards; never uploads .safetensors):
+BASE_MODEL_DIR=/content/models/qwen35_0.8b_base \
+EDITED_MODEL_DIR=/content/models/qwen35_0.8b_wp01_replay \
 DRIVE_DIR=/content/drive/MyDrive/llm-loop-fix-runs \
 MODE=strict-bf16 \
-bash scripts/run_native_gpu.sh discovery   # modes: strict-bf16 | t4-exploratory | cpu-wiring
+bash scripts/run_native_gpu.sh pilot       # stages: doctor | hydrate | stage | pilot | discovery | mirror | status
 ```
 
 Live GPU admission, pilot, and discovery execution remain pending; validated
@@ -206,7 +215,9 @@ The separate [replay utility](src/llm_loop_fix/replay.py) reconstructs the pinne
 | [prepare.py](src/llm_loop_fix/prepare.py) | Deterministic MIT GSM8K pilot, disjoint train-split, and clean-reference corpus builder |
 | [pilot.py](src/llm_loop_fix/pilot.py) | Lock-safe MIT GSM8K exporter, prospective WP02a budget contract, and feasibility summarizer |
 | [discovery.py](src/llm_loop_fix/discovery.py) | Prospective WP05–WP07 discovery budget, candidate assembly, causal-control comparator, fail-closed trial pruner, and run summarizer |
-| [cloud.py](src/llm_loop_fix/cloud.py) | Container-free Colab/native CUDA/CPU environment doctor (`doctor-env`) and metadata-only Google Drive checkpoint mirror/hydrate (`sync-checkpoints`) |
+| [cloud.py](src/llm_loop_fix/cloud.py) | Container-free Colab/native CUDA/CPU environment doctor (`doctor-env`) and metadata-only Google Drive checkpoint mirror/hydrate (`sync-checkpoints`, including `.html` dashboards) |
+| [staging.py](src/llm_loop_fix/staging.py) | Hash-pinned `Qwen/Qwen3.5-0.8B` acquisition and idempotent bit-exact WP01 sparse BF16 replay staging (`stage-wp01`) |
+| [report.py](src/llm_loop_fix/report.py) | Self-contained offline HTML + Markdown paired comparison dashboard with inline SVG charts (`render-report`) |
 | [runner.py](src/llm_loop_fix/runner.py) | NGC runtime admission checks and resumable `vllm` / `transformers` generation runner |
 | [detector.py](src/llm_loop_fix/detector.py) | Independent generation-health observations and calibrated spans |
 | [evaluation.py](src/llm_loop_fix/evaluation.py) | Pinned math grading and `grade-records` health+grading bridge |

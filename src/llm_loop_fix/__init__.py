@@ -4,7 +4,7 @@ from importlib import import_module as _import_module
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from . import cloud as cloud, detector as detector, discovery as discovery, evaluation as evaluation, localize as localize, manifest as manifest, patch as patch, pilot as pilot, prepare as prepare, probe as probe, records as records, runner as runner, selection as selection, verify as verify
+    from . import cloud as cloud, detector as detector, discovery as discovery, evaluation as evaluation, localize as localize, manifest as manifest, patch as patch, pilot as pilot, prepare as prepare, probe as probe, records as records, report as report, runner as runner, selection as selection, staging as staging, verify as verify
     from .cloud import (
         DOCTOR_MODES,
         READINESS_TIERS,
@@ -91,6 +91,23 @@ if TYPE_CHECKING:
         select_development_candidate,
         student_t_cdf,
         student_t_quantile,
+    )
+    from .report import PairedReportReceipt, build_paired_comparison_report
+    from .staging import (
+        WP01_ATTRIBUTION,
+        WP01_BASE_LICENSE,
+        WP01_BASE_REPO,
+        WP01_BASE_REVISION,
+        WP01_BASE_SAFETENSORS_FILENAME,
+        WP01_BASE_SAFETENSORS_SHA256,
+        WP01_EDIT_SHA256,
+        WP01_MANIFEST_SHA256,
+        WP01_REPLAY_OUTPUT_SHA256,
+        WP01_SOURCE_ARTIFACT_LICENSE,
+        WP01_SOURCE_REPO,
+        WP01_SOURCE_REVISION,
+        Wp01StageReceipt,
+        stage_wp01_checkpoints,
     )
     from .verify import (
         CleanPerplexityReceipt,
@@ -200,6 +217,22 @@ __all__ = [
     "diagnose_environment",
     "format_doctor_report",
     "sync_run_checkpoints",
+    "WP01_BASE_REPO",
+    "WP01_BASE_REVISION",
+    "WP01_BASE_LICENSE",
+    "WP01_BASE_SAFETENSORS_FILENAME",
+    "WP01_BASE_SAFETENSORS_SHA256",
+    "WP01_SOURCE_REPO",
+    "WP01_SOURCE_REVISION",
+    "WP01_EDIT_SHA256",
+    "WP01_MANIFEST_SHA256",
+    "WP01_REPLAY_OUTPUT_SHA256",
+    "WP01_SOURCE_ARTIFACT_LICENSE",
+    "WP01_ATTRIBUTION",
+    "Wp01StageReceipt",
+    "stage_wp01_checkpoints",
+    "PairedReportReceipt",
+    "build_paired_comparison_report",
 ]
 
 _EXPORT_MODULES = {
@@ -299,6 +332,22 @@ _EXPORT_MODULES = {
     "diagnose_environment": "cloud",
     "format_doctor_report": "cloud",
     "sync_run_checkpoints": "cloud",
+    "WP01_BASE_REPO": "staging",
+    "WP01_BASE_REVISION": "staging",
+    "WP01_BASE_LICENSE": "staging",
+    "WP01_BASE_SAFETENSORS_FILENAME": "staging",
+    "WP01_BASE_SAFETENSORS_SHA256": "staging",
+    "WP01_SOURCE_REPO": "staging",
+    "WP01_SOURCE_REVISION": "staging",
+    "WP01_EDIT_SHA256": "staging",
+    "WP01_MANIFEST_SHA256": "staging",
+    "WP01_REPLAY_OUTPUT_SHA256": "staging",
+    "WP01_SOURCE_ARTIFACT_LICENSE": "staging",
+    "WP01_ATTRIBUTION": "staging",
+    "Wp01StageReceipt": "staging",
+    "stage_wp01_checkpoints": "staging",
+    "PairedReportReceipt": "report",
+    "build_paired_comparison_report": "report",
 }
 _SUBMODULES = frozenset(_EXPORT_MODULES.values())
 

@@ -110,6 +110,8 @@ jobs:
               assert "llm_loop_fix/discovery.py" in names
               assert "llm_loop_fix/selection.py" in names
               assert "llm_loop_fix/cloud.py" in names
+              assert "llm_loop_fix/staging.py" in names
+              assert "llm_loop_fix/report.py" in names
               assert "llm_loop_fix/cli.py" in names
           with tarfile.open(sdists[0], "r:gz") as tf:
               members = tf.getnames()
@@ -120,6 +122,8 @@ jobs:
               assert any(m.endswith("src/llm_loop_fix/discovery.py") for m in members)
               assert any(m.endswith("src/llm_loop_fix/selection.py") for m in members)
               assert any(m.endswith("src/llm_loop_fix/cloud.py") for m in members)
+              assert any(m.endswith("src/llm_loop_fix/staging.py") for m in members)
+              assert any(m.endswith("src/llm_loop_fix/report.py") for m in members)
           print("Verified artifacts:", wheels[0].name, sdists[0].name)
           '
       - name: Verify Isolated Wheel Install and CLI
@@ -153,6 +157,8 @@ jobs:
             /tmp/wheel-smoke/bin/llm-loop-fix summarize-discovery --help
             /tmp/wheel-smoke/bin/llm-loop-fix doctor-env --help
             /tmp/wheel-smoke/bin/llm-loop-fix sync-checkpoints --help
+            /tmp/wheel-smoke/bin/llm-loop-fix stage-wp01 --help
+            /tmp/wheel-smoke/bin/llm-loop-fix render-report --help
             /tmp/wheel-smoke/bin/python -c '
           import llm_loop_fix
           from llm_loop_fix import (
@@ -161,9 +167,11 @@ jobs:
               DOCTOR_MODES,
               READINESS_TIERS,
               TRIAL_CHECKPOINT_SCHEMA,
+              WP01_BASE_SAFETENSORS_FILENAME,
               BatchLimits,
               admit_ngc_runtime,
               assemble_development_candidates,
+              build_paired_comparison_report,
               build_trial_candidate_grid,
               compare_causal_controls,
               diagnose_environment,
@@ -177,6 +185,7 @@ jobs:
               record_transformers_generations,
               run_resumable_generation,
               select_development_candidate,
+              stage_wp01_checkpoints,
               summarize_wp02a_pilot,
               summarize_wp07_discovery,
               sync_run_checkpoints,
@@ -190,6 +199,7 @@ jobs:
           assert len(READINESS_TIERS) == 3
           assert len(DOCTOR_MODES) == 4
           assert TRIAL_CHECKPOINT_SCHEMA == "llm-loop-fix/unvalidated-trial-checkpoint/1"
+          assert WP01_BASE_SAFETENSORS_FILENAME == "model.safetensors-00001-of-00001.safetensors"
           print("Wheel smoke passed:", llm_loop_fix.__file__)
           '
           )

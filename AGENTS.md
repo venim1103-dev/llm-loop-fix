@@ -243,33 +243,30 @@ force-push. A blocked push does not invalidate local work or authorize expansion
 ## Current State (2026-12-05)
 
 - Following the [2026-12-04 deep project review][deep-review] (findings
-  R01–R08), eight offline engineering increments are implemented on the active
+  R01–R08), nine offline engineering increments are implemented on the active
   working repository `venim1103-dev/llm-loop-fix` (public
   `venim1103/llm-loop-fix` remains at the 2026-11-19 pre-increment baseline
   `719a341`):
-  - **Increments 1–7:** passed full GitHub Actions CI (`Development Baseline`:
+  - **Increments 1–8:** passed full GitHub Actions CI (`Development Baseline`:
     Python 3.10 + 3.12 CPU `pytest`, `ruff`, `shellcheck`, offline smoke, and
-    Wheel & Sdist packaging) at commit `3109021` on
+    Wheel & Sdist packaging) at commit `440b9b8` on
     `venim1103-dev/llm-loop-fix`. Includes scale limits, NGC `admit-runtime` /
     `generate-records`, `prepare-gsm8k` / `prepare-clean-corpus`, `grade-records`
     / `measure-perplexity`, norm-matched controls, WP07 `selection.py` /
     `discovery.py`, unvalidated trial materializer (`localize-candidates`),
-    WSL2 doctor (`scripts/wsl_gpu_doctor.sh`), turnkey WP02a pilot & WP05–WP07
-    discovery runners (`scripts/run_wp02a_pilot.sh`,
-    `scripts/run_wp07_discovery.sh`), and verbatim `docs/PLAN_HISTORY.md`
-    archival.
-  - **Increment 8:** added the non-reproduction pure-CPU / PyTorch
-    `transformers` generation backend (`record_transformers_generations` and
-    `transformers_sampling_kwargs` in `records.py`, lazy CPU/CUDA dispatch in
-    `runner.py`, optional `--backend`/`--dtype`/`--max-new-tokens`/
-    `--max-model-len` flags in `prepare.py` with strict `vllm` defaults
-    preserved), container-free Colab/native CUDA/CPU environment doctor
-    (`doctor-env`) and symlink-safe metadata-only Google Drive checkpoint
-    sync (`sync-checkpoints`, never uploading `.safetensors` shards) in
-    `cloud.py`, container-free runner `scripts/run_native_gpu.sh`
-    (`strict-bf16` for L4/A100/A3000, `t4-exploratory` for `sm_75`,
-    `cpu-wiring`), and tiny-model pure-CPU E2E wiring + unit tests in
-    `tests/test_cloud_and_cpu_e2e.py`. Increment 8 awaits push to
+    pure-CPU `transformers` wiring backend (`record_transformers_generations`),
+    container-free `doctor-env` + metadata-only Drive `sync-checkpoints`
+    (`cloud.py`), turnkey runners (`scripts/wsl_gpu_doctor.sh`,
+    `scripts/run_wp02a_pilot.sh`, `scripts/run_wp07_discovery.sh`,
+    `scripts/run_native_gpu.sh`), and verbatim `docs/PLAN_HISTORY.md` archival.
+  - **Increment 9:** added hash-pinned `Qwen/Qwen3.5-0.8B` acquisition +
+    idempotent bit-exact WP01 sparse BF16 replay staging (`staging.py` /
+    `stage-wp01`), self-contained offline HTML + Markdown paired comparison
+    dashboard with inline SVG charts and strict XSS escaping (`report.py` /
+    `render-report`), `.html` Drive mirroring (`cloud.py`), runner dashboard
+    wiring (`scripts/run_native_gpu.sh`), ready-to-run Colab L4/A100 notebook
+    (`notebooks/colab_l4_a100_runner.ipynb`), and unit/notebook integrity tests
+    (`tests/test_colab_and_report.py`), awaiting push to
     `venim1103-dev/llm-loop-fix` for full GitHub Actions CI validation.
   The [advisory pilot][harness-pilot] remains fixture-tested only;
   instruction-level controls still apply.
@@ -278,13 +275,13 @@ force-push. A blocked push does not invalidate local work or authorize expansion
   matched real-model behavioral reproduction, automatic discovery/causal utility,
   independent confirmation, and accepted-repair export do not pass. Validated
   export (`export_validated_checkpoint`) and CLI `run` remain disabled.
-- **Critical path (decoupled WP02a -> WP05–WP07):** push Increment 8 to
+- **Critical path (decoupled WP02a -> WP05–WP07):** push Increment 9 to
   `venim1103-dev/llm-loop-fix` for green CI, then execute the bounded WP02a
-  pilot and WP05–WP07 discovery workflow either on local RTX A3000 via
+  pilot and WP05–WP07 discovery workflow on Google Colab L4/A100 via
+  `notebooks/colab_l4_a100_runner.ipynb` (with `stage-wp01`, `DRIVE_DIR`
+  auto-resume, and inline HTML dashboard) or locally on RTX A3000 via
   `scripts/wsl_gpu_doctor.sh` + `scripts/run_wp02a_pilot.sh` +
-  `scripts/run_wp07_discovery.sh` or container-free on Colab L4/A100 via
-  `llm-loop-fix doctor-env` + `scripts/run_native_gpu.sh` (with `DRIVE_DIR`
-  checkpoint mirroring).
+  `scripts/run_wp07_discovery.sh`.
 - **Decoupled external blockers:** MATH-500 (**WP02b**, missing explicit card
   license / upstream competition rights) and IFEval (**WP02c**, NLTK `punkt_tab`
   and `langdetect` rights / checker kwargs) no longer block the WP02a GSM8K

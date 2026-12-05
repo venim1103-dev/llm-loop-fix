@@ -424,6 +424,19 @@ adding peripheral offline helpers or static audits:
 | **P2** | **Legacy manifest invariants & maintenance (R07, R08)** — *manifest invariants closed offline, pending CI* | Hardened `validate_edit_manifest` now checks aggregate parameter sums, `modified_modules` parity, digest-change consistency, and intervention bounds; optional `docs/PLAN.md` history archiving remains deferred. | Green GitHub Actions `pytest` on `test_validate_edit_manifest_hardened_invariants`. |
 
 **Recent completed offline increments (retained):**
+- **2026-12-05 (Increment 9 — Colab L4/A100 kit, WP01 staging & HTML dashboard):**
+  added hash-pinned `Qwen/Qwen3.5-0.8B` + exact WP01 sparse BF16 staging
+  ([staging.py](../src/llm_loop_fix/staging.py), `stage-wp01`), self-contained
+  offline HTML + Markdown paired comparison dashboard with inline SVG charts
+  and strict XSS escaping ([report.py](../src/llm_loop_fix/report.py),
+  `render-report`), `.html` mirroring in `cloud.py`, runner dashboard wiring
+  in `scripts/run_native_gpu.sh`, ready-to-run Colab notebook
+  ([notebooks/colab_l4_a100_runner.ipynb](../notebooks/colab_l4_a100_runner.ipynb)),
+  and `tests/test_colab_and_report.py` (awaiting push to
+  `venim1103-dev/llm-loop-fix` for hosted CI).
+- **2026-12-05 (Increment 8 — Colab/cloud kit & CPU backend):** passed green
+  hosted CI at `440b9b8` on `venim1103-dev/llm-loop-fix` (Python 3.10/3.12 CPU
+  + Wheel & Sdist packaging).
 - **2026-12-04 (Sprint 3 — P1-3 controls & WP07 engine):** added post-cast
   Frobenius norm-matched orthogonal random-direction and random-column controls
   in [localize.py](../src/llm_loop_fix/localize.py), `norm_rel_tol` certification
