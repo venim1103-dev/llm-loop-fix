@@ -536,8 +536,11 @@ def _build_default_transformers_batch_fn(
         "local_files_only": True,
         "trust_remote_code": False,
     }
+    import transformers as _transformers
+
     sig_params = inspect.signature(AutoModelForCausalLM.from_pretrained).parameters
-    if "dtype" in sig_params:
+    major_ver = int(str(getattr(_transformers, "__version__", "0")).split(".", 1)[0] or "0")
+    if "dtype" in sig_params or major_ver >= 5:
         load_kwargs["dtype"] = torch_dtype
     else:
         load_kwargs["torch_dtype"] = torch_dtype

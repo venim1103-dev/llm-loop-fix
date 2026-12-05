@@ -439,8 +439,9 @@ def test_tiny_qwen2_pure_cpu_end_to_end_pipeline(tmp_path: Path):
             for layer in tiny_model.model.layers:
                 layer.mlp.gate_proj.weight.fill_(0.25)
                 layer.mlp.up_proj.weight.fill_(0.25)
-                layer.mlp.down_proj.weight.fill_(0.25)
-                layer.mlp.down_proj.weight[:, :8] += 0.5
+                layer.mlp.down_proj.weight.normal_(mean=0.0, std=0.6)
+                layer.mlp.down_proj.weight += 0.15
+                layer.mlp.down_proj.weight[:, :8] += 0.35
     tiny_model.save_pretrained(str(ckpt_dir), safe_serialization=True)
     before_base_audit = audit_safetensors(ckpt_dir / "model.safetensors")
 
@@ -502,7 +503,7 @@ def test_tiny_qwen2_pure_cpu_end_to_end_pipeline(tmp_path: Path):
         clean_corpus_receipt_path=clean_dir / "clean_corpus_receipt.json",
         export_receipt_path=export_rec,
         output_path=budget_json,
-        alphas=(1.0,),
+        alphas=(0.5,),
         top_k_matrices=1,
         top_k_columns=4,
         include_norm_matched_controls=True,
@@ -600,7 +601,7 @@ def test_tiny_qwen2_pure_cpu_end_to_end_pipeline(tmp_path: Path):
         candidate_id="base",
         expected_prompt_contexts=diag_ctx,
         output_dir=trial_grid_dir,
-        alphas=(1.0,),
+        alphas=(0.5,),
         top_k_matrices=1,
         top_k_columns=4,
         include_norm_matched_controls=True,
