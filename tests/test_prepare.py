@@ -147,7 +147,7 @@ def test_prepare_gsm8k_train_splits_order_invariant_and_strictly_disjoint(tmp_pa
         assert identity.profile.track == "validated_repair"
         for item in identity.dataset.items:
             assert item.role == role
-            assert item.evaluator_id == "math-verify-0.9.0"
+            assert item.evaluator_id == "math-verify"
             assert item.item_id not in seen_ids
             norm_prompt = " ".join(item.prompt.lower().split())
             assert norm_prompt not in seen_prompts

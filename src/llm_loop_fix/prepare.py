@@ -518,7 +518,7 @@ def prepare_gsm8k_train_splits(
                 role,
                 question,
                 answer,
-                evaluator_id="math-verify-0.9.0",
+                evaluator_id="math-verify",
             ))
         role_items[role] = tuple(sorted(items_for_role, key=lambda it: it.item_id))
 

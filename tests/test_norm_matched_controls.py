@@ -212,7 +212,7 @@ def test_development_grid_profile_envelope_and_select_candidate_bridge():
             source_revision="e53f048856ff4f594e959d75785d2c2d37b678ee",
             prompt=f"Scaled dev problem {i}",
             reference_answer=str(i),
-            evaluator_id="math-verify-0.9.0",
+            evaluator_id="math-verify",
             role="development",
             subject="development",
         )

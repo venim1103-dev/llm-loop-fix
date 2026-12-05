@@ -595,17 +595,25 @@ def main() -> None:
                 baseline = _read_generation_records(args.baseline_generations, limits=limits)
                 candidate = _read_generation_records(args.candidate_generations, limits=limits)
                 from .verify import compare_recorded_generations
-                payload = compare_recorded_generations(
-                    identity, baseline, candidate, baseline_candidate_id=args.baseline_candidate_id,
-                    candidate_id=args.candidate_id, expected_prompt_contexts=prompt_contexts,
-                    limits=limits, allow_gsm8k_projection_bridge=args.allow_gsm8k_projection_bridge,
-                )
+                cmp_kwargs: dict[str, object] = {
+                    "baseline_candidate_id": args.baseline_candidate_id,
+                    "candidate_id": args.candidate_id,
+                    "expected_prompt_contexts": prompt_contexts,
+                }
+                if limits is not None:
+                    cmp_kwargs["limits"] = limits
+                if args.allow_gsm8k_projection_bridge:
+                    cmp_kwargs["allow_gsm8k_projection_bridge"] = True
+                payload = compare_recorded_generations(identity, baseline, candidate, **cmp_kwargs)
             else:
                 records = _read_generation_records(args.generations, limits=limits)
-                report = diagnose_generation_batch(
-                    identity, records, candidate_id=args.candidate_id,
-                    expected_prompt_contexts=prompt_contexts, limits=limits,
-                )
+                diag_kwargs: dict[str, object] = {
+                    "candidate_id": args.candidate_id,
+                    "expected_prompt_contexts": prompt_contexts,
+                }
+                if limits is not None:
+                    diag_kwargs["limits"] = limits
+                report = diagnose_generation_batch(identity, records, **diag_kwargs)
                 payload = {"schema_version": 1, "record_type": "readonly_diagnosis", "run_sha256": identity.sha256,
                            "candidate_id": args.candidate_id, "scope": report.scope,
                            "localization_authorized": report.localization_authorized, "diagnosis": asdict(report)}

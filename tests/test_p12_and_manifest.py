@@ -173,8 +173,8 @@ def test_recorded_discovery_trial_tail_spec_flexible_min_cols_and_alpha_sweep():
     model = _ToyDiscoveryModel().eval()
     before = capture_model_baseline(model)
     items = (
-        EvaluationItem("clean", "toy:dev", "a" * 40, "development", "clean", "4", evaluator_id="math-verify-0.9.0"),
-        EvaluationItem("loop", "toy:dev", "a" * 40, "development", "loop", "4", evaluator_id="math-verify-0.9.0"),
+        EvaluationItem("clean", "toy:dev", "a" * 40, "development", "clean", "4", evaluator_id="math-verify"),
+        EvaluationItem("loop", "toy:dev", "a" * 40, "development", "loop", "4", evaluator_id="math-verify"),
     )
     profile = EvaluationProfile(
         track="validated_repair", task="gsm8k", model_repo="toy/model", model_revision="b" * 40,

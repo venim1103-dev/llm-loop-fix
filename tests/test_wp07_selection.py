@@ -98,7 +98,7 @@ def _make_run(role: str, count: int, *, prefix: str, samples_per_item: int = 2) 
             source_revision="e53f048856ff4f594e959d75785d2c2d37b678ee",
             prompt=tpl.format(prefix=prefix, i=i, a=i * 7 + 3, b=i * 5 + 11),
             reference_answer=str(i * 12 + 14),
-            evaluator_id="math-verify-0.9.0",
+            evaluator_id="math-verify",
             role=role,
             subject=role,
         )

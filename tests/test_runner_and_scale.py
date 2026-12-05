@@ -250,7 +250,7 @@ def test_run_identity_large_manifest_roundtrip():
         for index in range(700)
     )
     identity = EvaluationRunIdentity(DatasetManifest(items), _source_gsm8k_profile(), "e" * 40)
-    with pytest.raises(ValueError, match="UTF-8 byte budget"):
+    with pytest.raises(ValueError, match="UTF-8 budget"):
         identity.to_json()
     limits = BatchLimits.for_run(identity)
     serialized = identity.to_json(max_bytes=limits.max_run_manifest_bytes)

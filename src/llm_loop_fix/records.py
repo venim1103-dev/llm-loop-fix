@@ -1118,7 +1118,7 @@ class EvaluationRunIdentity:
                    "profile": json.loads(record_to_json(self.profile))}
         text = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
         if len(text.encode("utf-8")) > max_bytes:
-            raise ValueError("Run JSON exceeds the UTF-8 byte budget")
+            raise ValueError("Run JSON exceeds the UTF-8 budget")
         return text
 
     @classmethod
@@ -1126,7 +1126,7 @@ class EvaluationRunIdentity:
         if type(max_bytes) is not int or not 0 < max_bytes <= _MAX_RUN_MANIFEST_BYTES:
             raise ValueError("Run JSON byte budget must be a positive integer within the manifest limit")
         if not isinstance(text, str) or len(text) > max_bytes or len(text.encode("utf-8")) > max_bytes:
-            raise ValueError("Run JSON exceeds the UTF-8 byte budget")
+            raise ValueError("Run JSON exceeds the UTF-8 budget")
         if expected_sha256 is not None and (not isinstance(expected_sha256, str) or len(expected_sha256) != 64 or any(character not in "0123456789abcdef" for character in expected_sha256)):
             raise ValueError("Expected run identity must be a canonical SHA-256")
         try:
