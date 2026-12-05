@@ -326,3 +326,44 @@ def test_run_wp02a_pilot_script_status_subcommand(tmp_path: Path):
     assert res.returncode == 0, res.stderr
     assert "WP02a Pilot Directory:" in res.stdout
     assert "Stage 0 MIT GSM8K JSONL" in res.stdout
+
+
+def test_export_mit_gsm8k_cache_reuse_respects_expected_source_sha256(tmp_path: Path):
+    rows = [{"question": f"Q{i}: what is {i}+1?", "answer": f"It is {i+1}.\n#### {i+1}"} for i in range(4)]
+    raw_bytes = ("\n".join(json.dumps(r) for r in rows) + "\n").encode("utf-8")
+    out_jsonl = tmp_path / "gsm8k_test.jsonl"
+    rec_path = tmp_path / "gsm8k_test.export_receipt.json"
+
+    first = export_mit_gsm8k_jsonl(
+        out_jsonl,
+        split="test",
+        source_mode="github_jsonl",
+        expected_row_count=4,
+        receipt_path=rec_path,
+        fetch_bytes_fn=lambda _url, _cap: raw_bytes,
+    )
+    assert first.from_cache is False
+
+    # Matching source hash & source_mode reuses cache offline.
+    cached = export_mit_gsm8k_jsonl(
+        out_jsonl,
+        split="test",
+        source_mode="github_jsonl",
+        expected_row_count=4,
+        expected_source_sha256=first.source_sha256,
+        receipt_path=rec_path,
+        fetch_bytes_fn=lambda _url, _cap: (_ for _ in ()).throw(AssertionError("should reuse cache")),
+    )
+    assert cached.from_cache is True
+
+    # Mismatched expected_source_sha256 must NOT silently reuse the cached receipt.
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        export_mit_gsm8k_jsonl(
+            out_jsonl,
+            split="test",
+            source_mode="github_jsonl",
+            expected_row_count=4,
+            expected_source_sha256="f" * 64,
+            receipt_path=rec_path,
+            fetch_bytes_fn=lambda _url, _cap: raw_bytes,
+        )

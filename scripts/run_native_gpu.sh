@@ -33,6 +33,10 @@ ENFORCE_EAGER=${ENFORCE_EAGER:-1}
 CHUNK_SIZE=${CHUNK_SIZE:-4}
 MEASURE_PPL=${MEASURE_PPL:-1}
 ALLOW_UNPINNED_CHAT_TEMPLATE=${ALLOW_UNPINNED_CHAT_TEMPLATE:-0}
+WHITESPACE_TOKEN_IDS=${WHITESPACE_TOKEN_IDS:-}
+TAIL_MIN_RUN_TOKENS=${TAIL_MIN_RUN_TOKENS:-16}
+ALLOW_UNAVAILABLE_TAIL_HEALTH=${ALLOW_UNAVAILABLE_TAIL_HEALTH:-1}
+ALLOW_JSONL_SHRINK=${ALLOW_JSONL_SHRINK:-0}
 
 usage() {
     local code=${1:-2}
@@ -56,6 +60,9 @@ Environment variables:
   GPU_MEM_UTIL              vLLM gpu_memory_utilization (default: 0.80)
   ENFORCE_EAGER             1 (default) to avoid CUDA graph OOM on 12-16 GB GPUs
   MEASURE_PPL               1 (default) to measure clean perplexity, 0 to skip
+  WHITESPACE_TOKEN_IDS      Optional comma-separated tokenizer whitespace token IDs to enable tail-health gating
+  TAIL_MIN_RUN_TOKENS       Minimum whitespace tail run tokens when WHITESPACE_TOKEN_IDS is set (default: 16)
+  ALLOW_JSONL_SHRINK        1 to force mirror .jsonl copies to overwrite larger local .jsonl files on hydrate (default: 0)
 EOF
     exit "$code"
 }
@@ -90,6 +97,168 @@ elif obj is None:
     print("")
 else:
     print(obj)
+PY
+}
+
+telemetry_is_completed() {
+    local telem_path=$1
+    local expected_run_sha=$2
+    local expected_candidate_id=$3
+    local raw_jsonl=$4
+    [[ -s "$telem_path" && -s "$raw_jsonl" ]] || return 1
+    "$PYTHON_BIN" - "$telem_path" "$expected_run_sha" "$expected_candidate_id" "$raw_jsonl" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+telem_path, expected_run_sha, expected_candidate_id, raw_jsonl_path = sys.argv[1:5]
+try:
+    payload = json.loads(Path(telem_path).read_text(encoding="utf-8"))
+    if payload.get("record_type") != "resumable_generation_telemetry":
+        raise SystemExit(1)
+    if payload.get("status") != "completed":
+        raise SystemExit(1)
+    if payload.get("run_sha256") != expected_run_sha:
+        raise SystemExit(1)
+    if payload.get("candidate_id") != expected_candidate_id:
+        raise SystemExit(1)
+    total_items = payload.get("total_items")
+    completed_items = payload.get("completed_items")
+    remaining_items = payload.get("remaining_items")
+    total_records = payload.get("total_records")
+    if (
+        type(total_items) is not int
+        or type(completed_items) is not int
+        or type(remaining_items) is not int
+        or type(total_records) is not int
+        or total_items <= 0
+        or completed_items != total_items
+        or remaining_items != 0
+        or total_records <= 0
+    ):
+        raise SystemExit(1)
+    raw_bytes = Path(raw_jsonl_path).read_bytes()
+    if not raw_bytes.endswith(b"\n"):
+        raise SystemExit(1)
+    lines = raw_bytes.decode("utf-8").splitlines()
+    if len(lines) != total_records:
+        raise SystemExit(1)
+    for line in lines:
+        rec = json.loads(line)
+        if (
+            not isinstance(rec, dict)
+            or rec.get("record_type") != "generation"
+            or rec.get("experiment_id") != expected_run_sha
+            or rec.get("candidate_id") != expected_candidate_id
+        ):
+            raise SystemExit(1)
+except SystemExit:
+    raise
+except Exception:
+    raise SystemExit(1)
+PY
+}
+
+graded_cache_matches() {
+    local manifest=$1
+    local run_sha=$2
+    local candidate_id=$3
+    local graded_jsonl=$4
+    local summary_json=$5
+    [[ -s "$graded_jsonl" && -s "$summary_json" ]] || return 1
+    PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON_BIN" - \
+        "$manifest" "$run_sha" "$candidate_id" "$graded_jsonl" "$summary_json" \
+        "$WHITESPACE_TOKEN_IDS" "$TAIL_MIN_RUN_TOKENS" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+from llm_loop_fix.cli import _parse_eos_ids
+from llm_loop_fix.detector import TokenTailSpec
+from llm_loop_fix.records import EvaluationRunIdentity
+
+manifest_path, expected_run_sha, candidate_id, graded_path, summary_path, ws_raw, min_run_raw = sys.argv[1:8]
+try:
+    summary = json.loads(Path(summary_path).read_text(encoding="utf-8"))
+    if summary.get("record_type") != "graded_generation_summary":
+        raise SystemExit(1)
+    if summary.get("run_sha256") != expected_run_sha or summary.get("candidate_id") != candidate_id:
+        raise SystemExit(1)
+    expected_tail_sha = None
+    if ws_raw.strip():
+        min_run = int(min_run_raw)
+        identity = EvaluationRunIdentity.from_json(
+            Path(manifest_path).read_text(encoding="utf-8"),
+            expected_sha256=expected_run_sha,
+            max_bytes=64 * 1048576,
+        )
+        tail_spec = TokenTailSpec(
+            tokenizer_repo=identity.profile.tokenizer_repo,
+            tokenizer_revision=identity.profile.tokenizer_revision,
+            whitespace_token_ids=_parse_eos_ids(ws_raw),
+            eos_token_ids=identity.profile.eos_token_ids,
+            min_run_tokens=min_run,
+            max_tokens=max(min_run, min(identity.profile.max_new_tokens, 32768)),
+        )
+        expected_tail_sha = tail_spec.sha256
+    if summary.get("tail_spec_sha256") != expected_tail_sha:
+        raise SystemExit(1)
+    recorded_out_sha = summary.get("output_jsonl_sha256")
+    if not isinstance(recorded_out_sha, str) or len(recorded_out_sha) != 64:
+        raise SystemExit(1)
+    actual_out_sha = hashlib.sha256(Path(graded_path).read_bytes()).hexdigest()
+    if actual_out_sha != recorded_out_sha:
+        raise SystemExit(1)
+except SystemExit:
+    raise
+except Exception:
+    raise SystemExit(1)
+PY
+}
+
+confirmation_report_matches() {
+    local conf_path=$1
+    local sel_path=$2
+    local expected_dev_sha=$3
+    local expected_conf_sha=$4
+    local expected_clean_sha=$5
+    [[ -s "$conf_path" && -s "$sel_path" ]] || return 1
+    "$PYTHON_BIN" - "$conf_path" "$sel_path" "$expected_dev_sha" "$expected_conf_sha" "$expected_clean_sha" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+conf_path, sel_path, expected_dev_sha, expected_conf_sha, expected_clean_sha = sys.argv[1:6]
+try:
+    sel = json.loads(Path(sel_path).read_text(encoding="utf-8"))
+    conf = json.loads(Path(conf_path).read_text(encoding="utf-8"))
+    if sel.get("record_type") != "wp07_development_selection":
+        raise SystemExit(1)
+    if sel.get("outcome") != "selected":
+        raise SystemExit(1)
+    if conf.get("record_type") != "wp07_confirmation_report":
+        raise SystemExit(1)
+    sel_sha = sel.get("artifact_sha256")
+    sel_cand = sel.get("selected_candidate_id")
+    if not isinstance(sel_sha, str) or len(sel_sha) != 64 or not isinstance(sel_cand, str) or not sel_cand:
+        raise SystemExit(1)
+    if conf.get("selection_artifact_sha256") != sel_sha:
+        raise SystemExit(1)
+    if conf.get("selected_candidate_id") != sel_cand:
+        raise SystemExit(1)
+    if sel.get("development_run_sha256") != expected_dev_sha:
+        raise SystemExit(1)
+    if conf.get("development_run_sha256") != expected_dev_sha:
+        raise SystemExit(1)
+    if conf.get("confirmation_run_sha256") != expected_conf_sha:
+        raise SystemExit(1)
+    if expected_clean_sha and conf.get("clean_run_sha256") != expected_clean_sha:
+        raise SystemExit(1)
+except SystemExit:
+    raise
+except Exception:
+    raise SystemExit(1)
 PY
 }
 
@@ -169,11 +338,17 @@ stage_hydrate() {
     fi
     mkdir -p "$RUN_DIR"
     printf '[Native] Hydrating compact checkpoints from Drive mirror: %s -> %s\n' "$DRIVE_DIR" "$RUN_DIR"
-    run_cli sync-checkpoints \
-        --local-dir "$RUN_DIR" \
-        --mirror-dir "$DRIVE_DIR" \
-        --direction hydrate \
-        --receipt-out "$RUN_DIR/last_hydrate_receipt.json" >/dev/null
+    local sync_args=(
+        sync-checkpoints
+        --local-dir "$RUN_DIR"
+        --mirror-dir "$DRIVE_DIR"
+        --direction hydrate
+        --receipt-out "$RUN_DIR/last_hydrate_receipt.json"
+    )
+    if [[ "$ALLOW_JSONL_SHRINK" == "1" ]]; then
+        sync_args+=(--allow-jsonl-shrink)
+    fi
+    run_cli "${sync_args[@]}" >/dev/null
 }
 
 stage_mirror() {
@@ -219,7 +394,7 @@ generate_and_grade() {
     local graded_jsonl="$out_dir/${candidate_id}.graded.jsonl"
     local summary_json="$out_dir/${candidate_id}.graded.summary.json"
 
-    if [[ ! -s "$raw_jsonl" || ! -s "$telem_json" ]]; then
+    if [[ ! -s "$raw_jsonl" ]] || ! telemetry_is_completed "$telem_json" "$run_sha" "$candidate_id" "$raw_jsonl"; then
         local gen_args=(
             generate-records
             --run-manifest "$manifest"
@@ -243,27 +418,38 @@ generate_and_grade() {
         printf '[Native] generate-records backend=%s device=%s candidate=%s\n' \
             "$EFFECTIVE_BACKEND" "$EFFECTIVE_DEVICE" "$candidate_id"
         HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${gen_args[@]}" >/dev/null
+        rm -f "$graded_jsonl" "$summary_json"
         stage_mirror
     else
-        printf '[Native] Reusing existing raw JSONL: %s\n' "$raw_jsonl"
+        printf '[Native] Reusing completed raw JSONL: %s\n' "$raw_jsonl"
     fi
 
-    if [[ ! -s "$graded_jsonl" || ! -s "$summary_json" ]]; then
+    if ! graded_cache_matches "$manifest" "$run_sha" "$candidate_id" "$graded_jsonl" "$summary_json"; then
         printf '[Native] grade-records candidate=%s\n' "$candidate_id"
-        run_cli grade-records \
-            --run-manifest "$manifest" \
-            --expected-run-sha256 "$run_sha" \
-            --expected-prompt-contexts "$prompts" \
-            --expected-prompt-contexts-sha256 "$prompts_sha" \
-            --candidate-id "$candidate_id" \
-            --generations "$raw_jsonl" \
-            --output-jsonl "$graded_jsonl" \
-            --summary-out "$summary_json" \
-            --envelope profile \
-            --allow-gsm8k-projection-bridge >/dev/null
+        local grade_args=(
+            grade-records
+            --run-manifest "$manifest"
+            --expected-run-sha256 "$run_sha"
+            --expected-prompt-contexts "$prompts"
+            --expected-prompt-contexts-sha256 "$prompts_sha"
+            --candidate-id "$candidate_id"
+            --generations "$raw_jsonl"
+            --output-jsonl "$graded_jsonl"
+            --summary-out "$summary_json"
+            --envelope profile
+            --allow-gsm8k-projection-bridge
+            --reobserve-health
+        )
+        if [[ -n "$WHITESPACE_TOKEN_IDS" ]]; then
+            grade_args+=(
+                --whitespace-token-ids "$WHITESPACE_TOKEN_IDS"
+                --tail-min-run-tokens "$TAIL_MIN_RUN_TOKENS"
+            )
+        fi
+        run_cli "${grade_args[@]}" >/dev/null
         stage_mirror
     else
-        printf '[Native] Reusing existing graded JSONL: %s\n' "$graded_jsonl"
+        printf '[Native] Reusing verified graded JSONL: %s\n' "$graded_jsonl"
     fi
 }
 
@@ -426,6 +612,7 @@ stage_discovery() {
         --clean-corpus-receipt "$clean_rec"
         --export-receipt "$export_rec"
         --output-json "$budget_json"
+        --runtime-label "native:${MODE}:${EFFECTIVE_BACKEND}:${EFFECTIVE_BACKEND_VERSION}"
         --alphas "$ALPHAS"
         --top-k-matrices "$TOP_K_MATRICES"
         --top-k-columns "$TOP_K_COLUMNS"
@@ -440,11 +627,13 @@ stage_discovery() {
     run_cli "${bud_args[@]}" >/dev/null
     stage_mirror
 
-    local diag_sha diag_prompts_sha dev_sha dev_prompts_sha clean_sha clean_prompts_sha
+    local diag_sha diag_prompts_sha dev_sha dev_prompts_sha conf_sha conf_prompts_sha clean_sha clean_prompts_sha
     diag_sha=$(read_json_field "$splits_rec" "artifacts.diagnostic.run_sha256")
     diag_prompts_sha=$(read_json_field "$splits_rec" "artifacts.diagnostic.prompts_sha256")
     dev_sha=$(read_json_field "$splits_rec" "artifacts.development.run_sha256")
     dev_prompts_sha=$(read_json_field "$splits_rec" "artifacts.development.prompts_sha256")
+    conf_sha=$(read_json_field "$splits_rec" "artifacts.confirmation.run_sha256")
+    conf_prompts_sha=$(read_json_field "$splits_rec" "artifacts.confirmation.prompts_sha256")
     clean_sha=$(read_json_field "$clean_rec" "artifact.run_sha256")
     clean_prompts_sha=$(read_json_field "$clean_rec" "artifact.prompts_sha256")
 
@@ -551,6 +740,7 @@ PY
     local sel_json="$RUN_DIR/selection_artifact.json"
     local causal_json="$RUN_DIR/causal_controls_report.json"
     local causal_md="$RUN_DIR/causal_controls_report.md"
+    local conf_json="$RUN_DIR/confirmation_report.json"
 
     local asm_args=(assemble-dev-candidates --trial-receipt "$trial_rec" --dev-generations-dir "$dev_dir" --output-json "$dev_cands")
     local sel_args=(
@@ -563,9 +753,11 @@ PY
         --expected-prompt-contexts "$splits_dir/development/prompts.json"
         --expected-prompt-contexts-sha256 "$dev_prompts_sha"
         --envelope profile
-        --allow-unavailable-tail-health
         --output-json "$sel_json"
     )
+    if [[ -z "$WHITESPACE_TOKEN_IDS" && "$ALLOW_UNAVAILABLE_TAIL_HEALTH" == "1" ]]; then
+        sel_args+=(--allow-unavailable-tail-health)
+    fi
     local cmp_args=(
         compare-causal-controls
         --dev-run-manifest "$splits_dir/development/run.json"
@@ -593,13 +785,131 @@ PY
     run_cli "${sel_args[@]}" >/dev/null
     run_cli "${cmp_args[@]}" >/dev/null
 
-    run_cli summarize-discovery \
-        --budget-contract "$budget_json" \
-        --trial-receipt "$trial_rec" \
-        --causal-report "$causal_json" \
-        --selection-artifact "$sel_json" \
-        --output-json "$RUN_DIR/wp07_discovery_summary.json" \
-        --output-md "$RUN_DIR/wp07_discovery_summary.md" >/dev/null
+    local sel_outcome winner_id
+    sel_outcome=$(read_json_field "$sel_json" "outcome")
+    winner_id=$(read_json_field "$sel_json" "selected_candidate_id")
+
+    if [[ -f "$conf_json" ]] && ! confirmation_report_matches "$conf_json" "$sel_json" "$dev_sha" "$conf_sha" "$clean_sha"; then
+        rm -f "$conf_json"
+    fi
+
+    if [[ "$CLEANUP_POLICY" != "keep_all" ]]; then
+        while IFS= read -r line; do
+            [[ -z "$line" ]] && continue
+            cand_id=${line%%|*}
+            ckpt_dir="$trial_dir/trials/$cand_id"
+            local prune_args=(
+                prune-trial-checkpoint
+                --trial-dir "$ckpt_dir"
+                --require-evidence "$dev_dir/${cand_id}.jsonl"
+                --require-evidence "$dev_dir/${cand_id}.telemetry.json"
+                --require-evidence "$dev_dir/${cand_id}.graded.jsonl"
+                --require-evidence "$dev_dir/${cand_id}.graded.summary.json"
+            )
+            if [[ "$MEASURE_PPL" == "1" ]]; then
+                prune_args+=(--require-evidence "$ppl_dir/${cand_id}.perplexity.json")
+            fi
+            if [[ -n "$winner_id" ]]; then
+                prune_args+=(--protect-candidate-id "$winner_id")
+            fi
+            run_cli "${prune_args[@]}" >/dev/null
+        done < <("$PYTHON_BIN" - "$trial_rec" <<'PY'
+import json
+import sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+for cand in data.get("candidates", []):
+    print(f"{cand['candidate_id']}|{cand['arm']}")
+PY
+)
+    fi
+
+    if [[ "$sel_outcome" == "selected" && -n "$winner_id" ]]; then
+        local winner_ckpt="$trial_dir/trials/$winner_id"
+        local conf_dir="$RUN_DIR/confirm"
+        local conf_clean_dir="$RUN_DIR/confirm_clean"
+        local sel_sha
+        sel_sha=$(read_json_field "$sel_json" "artifact_sha256")
+        generate_and_grade "$splits_dir/confirmation/run.json" "$conf_sha" "$splits_dir/confirmation/prompts.json" "$conf_prompts_sha" "$BASE_MODEL_DIR" "base" "$conf_dir"
+        generate_and_grade "$splits_dir/confirmation/run.json" "$conf_sha" "$splits_dir/confirmation/prompts.json" "$conf_prompts_sha" "$winner_ckpt" "$winner_id" "$conf_dir"
+        generate_and_grade "$clean_dir/run.json" "$clean_sha" "$clean_dir/prompts.json" "$clean_prompts_sha" "$BASE_MODEL_DIR" "base" "$conf_clean_dir"
+        generate_and_grade "$clean_dir/run.json" "$clean_sha" "$clean_dir/prompts.json" "$clean_prompts_sha" "$winner_ckpt" "$winner_id" "$conf_clean_dir"
+
+        local conf_args=(
+            confirm-repair
+            --selection-artifact "$sel_json"
+            --expected-selection-sha256 "$sel_sha"
+            --development-run-manifest "$splits_dir/development/run.json"
+            --expected-development-run-sha256 "$dev_sha"
+            --confirmation-run-manifest "$splits_dir/confirmation/run.json"
+            --expected-confirmation-run-sha256 "$conf_sha"
+            --confirmation-baseline-generations "$conf_dir/base.graded.jsonl"
+            --confirmation-candidate-generations "$conf_dir/${winner_id}.graded.jsonl"
+            --confirmation-prompt-contexts "$splits_dir/confirmation/prompts.json"
+            --confirmation-prompt-contexts-sha256 "$conf_prompts_sha"
+            --clean-run-manifest "$clean_dir/run.json"
+            --expected-clean-run-sha256 "$clean_sha"
+            --clean-baseline-generations "$conf_clean_dir/base.graded.jsonl"
+            --clean-candidate-generations "$conf_clean_dir/${winner_id}.graded.jsonl"
+            --clean-prompt-contexts "$clean_dir/prompts.json"
+            --clean-prompt-contexts-sha256 "$clean_prompts_sha"
+            --min-problems "$CONF_COUNT"
+            --envelope profile
+            --output-json "$conf_json"
+        )
+        if [[ -z "$WHITESPACE_TOKEN_IDS" && "$ALLOW_UNAVAILABLE_TAIL_HEALTH" == "1" ]]; then
+            conf_args+=(--allow-unavailable-tail-health)
+        fi
+        if [[ "$MEASURE_PPL" == "1" ]]; then
+            local conf_base_ppl conf_winner_ppl
+            conf_base_ppl=$(read_json_field "$ppl_dir/base.perplexity.json" "clean_perplexity")
+            conf_winner_ppl=$(read_json_field "$ppl_dir/${winner_id}.perplexity.json" "clean_perplexity")
+            conf_args+=(
+                --baseline-clean-perplexity "$conf_base_ppl"
+                --candidate-clean-perplexity "$conf_winner_ppl"
+                --require-clean-perplexity
+            )
+        fi
+        run_cli "${conf_args[@]}" >/dev/null
+
+        if [[ "$CLEANUP_POLICY" != "keep_all" ]]; then
+            local winner_prune_args=(
+                prune-trial-checkpoint
+                --trial-dir "$winner_ckpt"
+                --require-evidence "$dev_dir/${winner_id}.jsonl"
+                --require-evidence "$dev_dir/${winner_id}.telemetry.json"
+                --require-evidence "$dev_dir/${winner_id}.graded.jsonl"
+                --require-evidence "$dev_dir/${winner_id}.graded.summary.json"
+                --require-evidence "$conf_json"
+            )
+            if [[ "$MEASURE_PPL" == "1" ]]; then
+                winner_prune_args+=(--require-evidence "$ppl_dir/${winner_id}.perplexity.json")
+            fi
+            run_cli "${winner_prune_args[@]}" >/dev/null
+        fi
+        stage_mirror
+    fi
+
+    local sum_args=(
+        summarize-discovery
+        --budget-contract "$budget_json"
+        --trial-receipt "$trial_rec"
+        --causal-report "$causal_json"
+        --selection-artifact "$sel_json"
+        --output-json "$RUN_DIR/wp07_discovery_summary.json"
+        --output-md "$RUN_DIR/wp07_discovery_summary.md"
+    )
+    if confirmation_report_matches "$conf_json" "$sel_json" "$dev_sha" "$conf_sha" "$clean_sha"; then
+        sum_args+=(--confirmation-report "$conf_json")
+    fi
+    local f
+    while IFS= read -r f; do
+        [[ -n "$f" ]] && sum_args+=(--telemetry "$f")
+    done < <(find "$RUN_DIR" -maxdepth 2 -type f -name '*.telemetry.json' 2>/dev/null | sort)
+    while IFS= read -r f; do
+        [[ -n "$f" ]] && sum_args+=(--pruned-receipt "$f")
+    done < <(find "$trial_dir/trials" -maxdepth 2 -type f -name 'pruned_receipt.json' 2>/dev/null | sort)
+    run_cli "${sum_args[@]}" >/dev/null
 
     local primary_cand
     primary_cand=$("$PYTHON_BIN" - "$sel_json" "$trial_rec" <<'PY'

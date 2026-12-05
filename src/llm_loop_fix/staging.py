@@ -115,6 +115,12 @@ def _canonical_json_bytes(payload: dict[str, Any]) -> bytes:
 
 def _default_fetch_base_checkpoint(repo_id: str, revision: str, dest_dir: Path) -> None:
     """Download a pinned Hugging Face model revision into a concrete local directory."""
+    import inspect
+
+    if os.environ.get("HF_HUB_OFFLINE") == "1" or os.environ.get("TRANSFORMERS_OFFLINE") == "1":
+        raise RuntimeError(
+            f"Offline mode is active (HF_HUB_OFFLINE/TRANSFORMERS_OFFLINE=1) and base checkpoint is missing: {dest_dir}"
+        )
     try:
         from huggingface_hub import snapshot_download
     except ImportError as exc:
@@ -123,11 +129,14 @@ def _default_fetch_base_checkpoint(repo_id: str, revision: str, dest_dir: Path) 
             "(install via `pip install huggingface_hub` or point --base-dir at an existing local copy)"
         ) from exc
     dest_dir.mkdir(parents=True, exist_ok=True)
-    snapshot_download(
-        repo_id=repo_id,
-        revision=revision,
-        local_dir=os.fspath(dest_dir),
-    )
+    kwargs: dict[str, Any] = {
+        "repo_id": repo_id,
+        "revision": revision,
+        "local_dir": os.fspath(dest_dir),
+    }
+    if "local_dir_use_symlinks" in inspect.signature(snapshot_download).parameters:
+        kwargs["local_dir_use_symlinks"] = False
+    snapshot_download(**kwargs)
 
 
 def _default_fetch_github_raw_file(
@@ -415,8 +424,12 @@ def stage_wp01_checkpoints(
     replay_sha: str
 
     if replay_shard.exists():
+        if expected_replay_sha256 is None:
+            raise ValueError(
+                f"Existing replay shard at {replay_shard} cannot be reused without a pinned expected_replay_sha256"
+            )
         got_replay = _stream_file_sha256(replay_shard)
-        if expected_replay_sha256 is not None and got_replay != expected_replay_sha256:
+        if got_replay != expected_replay_sha256:
             raise ValueError(
                 f"Existing replay shard SHA-256 mismatch at {replay_shard}: "
                 f"expected {expected_replay_sha256}, got {got_replay}"
@@ -426,6 +439,15 @@ def stage_wp01_checkpoints(
         manifest_obj = json.loads(manifest_local.read_text(encoding="utf-8"))
         changed_tensors = int(manifest_obj.get("changed_tensors", 0))
         changed_entries_total = int(manifest_obj.get("changed_entries_total", 0))
+        try:
+            from .replay import _layout
+
+            header, _ = _layout(replay_shard)
+            tensor_count = len([k for k in header if k != "__metadata__"])
+            unchanged_tensors = max(0, tensor_count - changed_tensors)
+        except Exception:
+            tensor_count = None
+            unchanged_tensors = None
     else:
         if replay_fn is None:
             from .replay import replay_sparse_edit

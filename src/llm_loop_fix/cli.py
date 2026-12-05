@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import sys
+import tempfile
 import warnings
 from dataclasses import asdict
 from pathlib import Path
@@ -50,6 +51,7 @@ from .runner import (
     QWEN35_EXPECTED_MTP_TENSOR_COUNT,
     QWEN35_EXPECTED_TARGET_DTYPE,
     admit_ngc_runtime,
+    load_local_transformers_model,
     run_resumable_generation,
 )
 from .selection import (
@@ -125,13 +127,25 @@ def _parse_eos_ids(raw: str) -> tuple[int, ...]:
 
 def _write_json_atomic(path: str, text: str) -> None:
     target = Path(path)
+    if target.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink output path: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.with_name(f".{target.name}.tmp.{os.getpid()}")
-    with open(tmp_path, "wb") as handle:
-        handle.write(text.encode("utf-8"))
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp_path, target)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=os.fspath(target.parent),
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(text.encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
 
 
 def _load_run_manifest(
@@ -501,6 +515,10 @@ def main() -> None:
     disc_budget.add_argument("--control-seed", type=int, default=0)
     disc_budget.add_argument("--ngc-image")
     disc_budget.add_argument("--devcontainer-json")
+    disc_budget.add_argument(
+        "--runtime-label",
+        help="Explicit container-free runtime label (e.g. native:strict-bf16:vllm:0.20.1) when not using an NGC container",
+    )
     disc_budget.add_argument("--experiment-id", default="wp07-gsm8k-discovery")
     disc_budget.add_argument("--gpu-target", default="RTX A3000 (12 GB VRAM, WSL2)")
     disc_budget.add_argument("--gpu-memory-utilization", type=float, default=0.80)
@@ -586,6 +604,11 @@ def main() -> None:
     sync_cp.add_argument("--mirror-dir", required=True, help="Persistent mirror directory (e.g., Google Drive)")
     sync_cp.add_argument("--direction", choices=("hydrate", "mirror"), required=True)
     sync_cp.add_argument("--receipt-out", help="Optional atomic JSON output path for CheckpointSyncReceipt")
+    sync_cp.add_argument(
+        "--allow-jsonl-shrink",
+        action="store_true",
+        help="During hydrate, overwrite larger local .jsonl checkpoints with the mirror copy",
+    )
 
     st_wp01 = subparsers.add_parser(
         "stage-wp01",
@@ -930,23 +953,13 @@ def main() -> None:
                 identity,
                 limits=limits,
             )
-            import torch
-            from transformers import AutoModelForCausalLM
             from .verify import measure_recorded_clean_perplexity
 
-            device = (
-                "cuda"
-                if (args.device == "cuda" or (args.device == "auto" and torch.cuda.is_available()))
-                else "cpu"
-            )
-            model = AutoModelForCausalLM.from_pretrained(
-                os.fspath(model_target),
-                local_files_only=True,
-                trust_remote_code=False,
+            model = load_local_transformers_model(
+                model_target,
                 torch_dtype="auto",
+                device=args.device,
             )
-            model.to(device)
-            model.eval()
             receipt = measure_recorded_clean_perplexity(
                 model,
                 identity,
@@ -982,23 +995,13 @@ def main() -> None:
                 limits=limits,
             )
             diag_records = _read_generation_records(args.diagnostic_generations, limits=limits)
-            import torch
-            from transformers import AutoModelForCausalLM
             from .verify import build_trial_candidate_grid
 
-            device = (
-                "cuda"
-                if (args.device == "cuda" or (args.device == "auto" and torch.cuda.is_available()))
-                else "cpu"
-            )
-            model = AutoModelForCausalLM.from_pretrained(
-                os.fspath(model_target),
-                local_files_only=True,
-                trust_remote_code=False,
+            model = load_local_transformers_model(
+                model_target,
                 torch_dtype="auto",
+                device=args.device,
             )
-            model.to(device)
-            model.eval()
             receipt = build_trial_candidate_grid(
                 model,
                 base_checkpoint_dir=model_target,
@@ -1201,6 +1204,7 @@ def main() -> None:
                 control_seed=args.control_seed,
                 ngc_image=args.ngc_image,
                 devcontainer_json=args.devcontainer_json,
+                runtime_label=args.runtime_label,
                 experiment_id=args.experiment_id,
                 gpu_target=args.gpu_target,
                 gpu_memory_utilization=args.gpu_memory_utilization,
@@ -1316,6 +1320,7 @@ def main() -> None:
                 args.mirror_dir,
                 direction=args.direction,
                 receipt_path=args.receipt_out,
+                allow_jsonl_shrink=args.allow_jsonl_shrink,
             )
             print(json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
         except (OSError, UnicodeError, ValueError, RecursionError) as error:

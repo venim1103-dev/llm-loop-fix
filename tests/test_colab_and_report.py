@@ -687,12 +687,366 @@ def test_colab_notebook_nbformat_ast_hygiene_and_cli_flag_parity():
     for subcmd in invoked_cli_subcommands:
         assert f'"{subcmd}"' in cli_src, f"Notebook references unknown CLI subcommand: {subcmd}"
 
-    # Verify runner script syntax and presence of stage + render-report wiring.
+    # Verify upstream repo URL and pinned [evaluation] extra in Colab notebook.
+    assert "https://github.com/venim1103/llm-loop-fix.git" in all_source
+    assert "venim1103-dev" not in all_source
+    assert "[evaluation]" in all_source
+
+    # Verify runner script syntax, telemetry completion resume guard, runtime-label, and confirm wiring.
     assert _RUNNER_SCRIPT.is_file()
     runner_text = _RUNNER_SCRIPT.read_text(encoding="utf-8")
     assert "stage-wp01" in runner_text
     assert "render-report" in runner_text
     assert "pilot_comparison_report.html" in runner_text
     assert "discovery_comparison_report.html" in runner_text
+    assert "telemetry_is_completed" in runner_text
+    assert "--runtime-label" in runner_text
+    assert "confirm-repair" in runner_text
     bash_check = subprocess.run(["bash", "-n", str(_RUNNER_SCRIPT)], capture_output=True, text=True, check=False)
     assert bash_check.returncode == 0, bash_check.stderr
+
+    wp07_script = _REPO_ROOT / "scripts" / "run_wp07_discovery.sh"
+    wp07_text = wp07_script.read_text(encoding="utf-8")
+    assert "telemetry_is_completed" in wp07_text
+    wp07_check = subprocess.run(["bash", "-n", str(wp07_script)], capture_output=True, text=True, check=False)
+    assert wp07_check.returncode == 0, wp07_check.stderr
+
+
+def test_stage_wp01_refuses_unpinned_replay_reuse(tmp_path: Path):
+    base_bytes = b"SYNTHETIC_BASE_SHARD"
+    edit_bytes = b"SYNTHETIC_EDIT_NPZ"
+    manifest_bytes = json.dumps({"schema_version": 1, "changed_tensors": 2}).encode("utf-8")
+    base_dir = tmp_path / "base"
+    replay_dir = tmp_path / "replay"
+    artifacts_dir = tmp_path / "artifacts"
+    base_sha = _write_fake_base_checkpoint(base_dir, base_bytes)
+    artifacts_dir.mkdir(parents=True)
+    (artifacts_dir / "edit.npz").write_bytes(edit_bytes)
+    (artifacts_dir / "manifest.json").write_bytes(manifest_bytes)
+    replay_dir.mkdir(parents=True)
+    (replay_dir / WP01_BASE_SAFETENSORS_FILENAME).write_bytes(b"UNVERIFIED_REPLAY")
+
+    with pytest.raises(ValueError, match="expected_replay_sha256"):
+        stage_wp01_checkpoints(
+            base_dir=base_dir,
+            replay_dir=replay_dir,
+            artifacts_dir=artifacts_dir,
+            expected_base_sha256=base_sha,
+            expected_edit_sha256=hashlib.sha256(edit_bytes).hexdigest(),
+            expected_manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
+            expected_replay_sha256=None,
+        )
+
+
+def test_runner_graded_cache_invalidates_on_tail_spec_change(tmp_path: Path):
+    """Both runner scripts must regrade cached records when WHITESPACE_TOKEN_IDS or TAIL_MIN_RUN_TOKENS change."""
+    gsm8k_jsonl = tmp_path / "gsm8k_test.jsonl"
+    gsm8k_jsonl.write_text(
+        json.dumps({"question": "What is 2 + 2?", "answer": "2 + 2 = 4.\n#### 4"}) + "\n",
+        encoding="utf-8",
+    )
+    bundle_dir = tmp_path / "bundle"
+    prep = prepare_gsm8k_pilot(
+        gsm8k_jsonl,
+        bundle_dir,
+        item_count=1,
+        samples_per_item=1,
+        track="validated_repair",
+        render_prompt_fn=_dummy_renderer,
+    )
+    run_id = EvaluationRunIdentity.from_json(
+        Path(prep.artifact.run_path).read_text(encoding="utf-8"),
+        expected_sha256=prep.artifact.run_sha256,
+        max_bytes=64 * 1048576,
+    )
+    prompts_map = json.loads(Path(prep.artifact.prompts_path).read_text(encoding="utf-8"))
+    item = run_id.dataset.items[0]
+    p_ids, open_think = tuple(prompts_map[item.item_id][0]), prompts_map[item.item_id][1]
+    raw_rec = GenerationRecord(
+        experiment_id=run_id.sha256,
+        candidate_id="base",
+        profile_id=run_id.profile.sha256,
+        key=SampleKey(item.item_id, 0, run_id.profile.sampling_seed),
+        prompt_tokens=len(p_ids),
+        generated_token_ids=(10, 11, run_id.profile.eos_token_ids[0]),
+        generated_text="4</think>\\boxed{4}",
+        finish_reason="stop",
+        thinking_open_from_prompt=open_think,
+        prompt_token_ids=p_ids,
+        backend_finish_reason="stop",
+        backend_stop_reason=run_id.profile.eos_token_ids[0],
+    )
+    raw_jsonl = tmp_path / "base.jsonl"
+    raw_jsonl.write_text(record_to_json(raw_rec) + "\n", encoding="utf-8")
+    graded_jsonl = tmp_path / "base.graded.jsonl"
+    summary_json = tmp_path / "base.graded.summary.json"
+
+    def _run_grade(ws_ids: str | None = None, min_run: int = 16) -> None:
+        argv = [
+            "llm-loop-fix",
+            "grade-records",
+            "--run-manifest",
+            prep.artifact.run_path,
+            "--expected-run-sha256",
+            prep.artifact.run_sha256,
+            "--expected-prompt-contexts",
+            prep.artifact.prompts_path,
+            "--expected-prompt-contexts-sha256",
+            prep.artifact.prompts_sha256,
+            "--candidate-id",
+            "base",
+            "--generations",
+            str(raw_jsonl),
+            "--output-jsonl",
+            str(graded_jsonl),
+            "--summary-out",
+            str(summary_json),
+            "--envelope",
+            "profile",
+            "--allow-gsm8k-projection-bridge",
+            "--reobserve-health",
+        ]
+        if ws_ids is not None:
+            argv.extend(["--whitespace-token-ids", ws_ids, "--tail-min-run-tokens", str(min_run)])
+        with mock.patch.object(sys, "argv", argv):
+            cli.main()
+
+    def _extract_graded_cache_fn(script_path: Path) -> str:
+        text = script_path.read_text(encoding="utf-8")
+        match = re.search(r"(graded_cache_matches\(\) \{.*?\n\})", text, flags=re.DOTALL)
+        assert match is not None, f"graded_cache_matches missing from {script_path}"
+        return match.group(1)
+
+    def _check_cache(script_path: Path, ws_ids: str, min_run: int = 16) -> int:
+        fn_body = _extract_graded_cache_fn(script_path)
+        harness = (
+            "set -euo pipefail\n"
+            f"REPO_ROOT={json.dumps(str(_REPO_ROOT))}\n"
+            f"PYTHON_BIN={json.dumps(sys.executable)}\n"
+            f"CPU_PYTHON={json.dumps(sys.executable)}\n"
+            f"WHITESPACE_TOKEN_IDS={json.dumps(ws_ids)}\n"
+            f"TAIL_MIN_RUN_TOKENS={json.dumps(str(min_run))}\n"
+            f"{fn_body}\n"
+            f"graded_cache_matches {json.dumps(prep.artifact.run_path)} {json.dumps(prep.artifact.run_sha256)} "
+            f"base {json.dumps(str(graded_jsonl))} {json.dumps(str(summary_json))}\n"
+        )
+        res = subprocess.run(["bash", "-c", harness], capture_output=True, text=True, check=False)
+        return res.returncode
+
+    wp07_script = _REPO_ROOT / "scripts" / "run_wp07_discovery.sh"
+    scripts = (_RUNNER_SCRIPT, wp07_script)
+
+    # 1. Grade without WHITESPACE_TOKEN_IDS -> matches "", rejects enabled IDs
+    _run_grade(ws_ids=None)
+    for script in scripts:
+        assert _check_cache(script, ws_ids="") == 0
+        assert _check_cache(script, ws_ids="99") != 0
+
+    # 2. Regrade with WHITESPACE_TOKEN_IDS="99" -> matches "99", rejects "", "99,100", or different min_run
+    _run_grade(ws_ids="99", min_run=16)
+    for script in scripts:
+        assert _check_cache(script, ws_ids="99", min_run=16) == 0
+        assert _check_cache(script, ws_ids="", min_run=16) != 0
+        assert _check_cache(script, ws_ids="99,100", min_run=16) != 0
+        assert _check_cache(script, ws_ids="99", min_run=8) != 0
+
+    # 3. Corrupted/truncated graded JSONL fails output_jsonl_sha256 check
+    graded_jsonl.write_text('{"corrupt":true}\n', encoding="utf-8")
+    for script in scripts:
+        assert _check_cache(script, ws_ids="99", min_run=16) != 0
+
+
+def test_runner_telemetry_is_completed_binds_identity_and_raw_records(tmp_path: Path):
+    """Both runner scripts must bind telemetry completion to run_sha256, candidate_id, and raw JSONL records."""
+    import re
+    import subprocess
+
+    from llm_loop_fix.records import GenerationRecord, SampleKey, record_to_json
+
+    run_a = "a" * 64
+    run_b = "b" * 64
+    prof_a = "p" * 64
+    telem_path = tmp_path / "base.telemetry.json"
+    raw_path = tmp_path / "base.jsonl"
+
+    rec_a = record_to_json(
+        GenerationRecord(
+            experiment_id=run_a,
+            candidate_id="base",
+            profile_id=prof_a,
+            key=SampleKey("item-0", 0, 0),
+            prompt_tokens=3,
+            generated_token_ids=(10, 11, 2),
+            generated_text="4",
+            finish_reason="stop",
+            prompt_token_ids=(1, 2, 3),
+        )
+    )
+    rec_b = record_to_json(
+        GenerationRecord(
+            experiment_id=run_b,
+            candidate_id="base",
+            profile_id=prof_a,
+            key=SampleKey("item-0", 0, 0),
+            prompt_tokens=3,
+            generated_token_ids=(10, 11, 2),
+            generated_text="4",
+            finish_reason="stop",
+            prompt_token_ids=(1, 2, 3),
+        )
+    )
+
+    def _write_telem(
+        *,
+        status: str = "completed",
+        run_sha: str = run_a,
+        candidate_id: str = "base",
+        total_records: int = 1,
+    ) -> None:
+        telem_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "record_type": "resumable_generation_telemetry",
+                    "status": status,
+                    "run_sha256": run_sha,
+                    "candidate_id": candidate_id,
+                    "total_items": 1,
+                    "completed_items": 1 if status == "completed" else 0,
+                    "remaining_items": 0 if status == "completed" else 1,
+                    "total_records": total_records,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    def _run_check(script_path: Path, expected_run_sha: str = run_a, expected_cand: str = "base") -> int:
+        text = script_path.read_text(encoding="utf-8")
+        match = re.search(r"(telemetry_is_completed\(\) \{.*?\n\})", text, flags=re.DOTALL)
+        assert match is not None, f"telemetry_is_completed missing from {script_path}"
+        harness = (
+            "set -euo pipefail\n"
+            f"PYTHON_BIN={json.dumps(sys.executable)}\n"
+            f"CPU_PYTHON={json.dumps(sys.executable)}\n"
+            f"{match.group(1)}\n"
+            f"telemetry_is_completed {json.dumps(str(telem_path))} {json.dumps(expected_run_sha)} "
+            f"{json.dumps(expected_cand)} {json.dumps(str(raw_path))}\n"
+        )
+        return subprocess.run(["bash", "-c", harness], capture_output=True, text=True, check=False).returncode
+
+    scripts = (_RUNNER_SCRIPT, _REPO_ROOT / "scripts" / "run_wp07_discovery.sh")
+
+    # 1. Exact matching completed telemetry + matching raw JSONL passes
+    _write_telem()
+    raw_path.write_text(rec_a + "\n", encoding="utf-8")
+    for script in scripts:
+        assert _run_check(script) == 0
+
+    # 2. Completed telemetry with mismatched run_sha256 or candidate_id is rejected
+    for script in scripts:
+        assert _run_check(script, expected_run_sha=run_b) != 0
+        assert _run_check(script, expected_cand="targeted_a1") != 0
+
+    # 3. Matching completed telemetry paired with stale raw JSONL from another run is rejected
+    raw_path.write_text(rec_b + "\n", encoding="utf-8")
+    for script in scripts:
+        assert _run_check(script) != 0
+
+    # 4. Matching completed telemetry paired with truncated/malformed raw JSONL is rejected
+    raw_path.write_text(rec_a + '\n{"broken', encoding="utf-8")
+    for script in scripts:
+        assert _run_check(script) != 0
+
+
+def test_runner_confirmation_report_matches_binds_selection_and_runs(tmp_path: Path):
+    """Both runner scripts must reject stale confirmation_report.json when selection or run hashes differ."""
+    import re
+    import subprocess
+
+    dev_sha = "1" * 64
+    conf_sha = "2" * 64
+    clean_sha = "3" * 64
+    sel_sha = "4" * 64
+    stale_sha = "5" * 64
+
+    sel_path = tmp_path / "selection_artifact.json"
+    conf_path = tmp_path / "confirmation_report.json"
+
+    def _write_sel(*, outcome: str = "selected", artifact_sha: str = sel_sha, cand: str | None = "targeted_a1") -> None:
+        sel_path.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "record_type": "wp07_development_selection",
+                "outcome": outcome,
+                "artifact_sha256": artifact_sha,
+                "development_run_sha256": dev_sha,
+                "selected_candidate_id": cand,
+            })
+            + "\n",
+            encoding="utf-8",
+        )
+
+    def _write_conf(
+        *,
+        selection_sha: str = sel_sha,
+        cand: str = "targeted_a1",
+        c_dev_sha: str = dev_sha,
+        c_conf_sha: str = conf_sha,
+        c_clean_sha: str = clean_sha,
+    ) -> None:
+        conf_path.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "record_type": "wp07_confirmation_report",
+                "selection_artifact_sha256": selection_sha,
+                "selected_candidate_id": cand,
+                "development_run_sha256": c_dev_sha,
+                "confirmation_run_sha256": c_conf_sha,
+                "clean_run_sha256": c_clean_sha,
+                "outcome": "confirmed",
+            })
+            + "\n",
+            encoding="utf-8",
+        )
+
+    def _run_check(script_path: Path) -> int:
+        text = script_path.read_text(encoding="utf-8")
+        match = re.search(r"(confirmation_report_matches\(\) \{.*?\n\})", text, flags=re.DOTALL)
+        assert match is not None, f"confirmation_report_matches missing from {script_path}"
+        harness = (
+            "set -euo pipefail\n"
+            f"PYTHON_BIN={json.dumps(sys.executable)}\n"
+            f"CPU_PYTHON={json.dumps(sys.executable)}\n"
+            f"{match.group(1)}\n"
+            f"confirmation_report_matches {json.dumps(str(conf_path))} {json.dumps(str(sel_path))} "
+            f"{json.dumps(dev_sha)} {json.dumps(conf_sha)} {json.dumps(clean_sha)}\n"
+        )
+        return subprocess.run(["bash", "-c", harness], capture_output=True, text=True, check=False).returncode
+
+    scripts = (_RUNNER_SCRIPT, _REPO_ROOT / "scripts" / "run_wp07_discovery.sh")
+
+    # 1. Exact matching selection + confirmation report passes
+    _write_sel()
+    _write_conf()
+    for script in scripts:
+        assert _run_check(script) == 0
+
+    # 2. Current selection is no_patch -> stale confirmation report is rejected
+    _write_sel(outcome="no_patch", cand=None)
+    for script in scripts:
+        assert _run_check(script) != 0
+
+    # 3. Current selection is selected with a new artifact_sha256 -> stale confirmation report is rejected
+    _write_sel(outcome="selected", artifact_sha=sel_sha, cand="targeted_a1")
+    _write_conf(selection_sha=stale_sha)
+    for script in scripts:
+        assert _run_check(script) != 0
+
+    # 4. Mismatched confirmation_run_sha256 or clean_run_sha256 is rejected
+    _write_conf(c_conf_sha="9" * 64)
+    for script in scripts:
+        assert _run_check(script) != 0
+    _write_conf(c_clean_sha="8" * 64)
+    for script in scripts:
+        assert _run_check(script) != 0

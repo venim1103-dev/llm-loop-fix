@@ -533,3 +533,13 @@ def test_build_trial_candidate_grid_materializes_targeted_and_controls(tmp_path)
             expected_prompt_contexts={"dev0": ((1,), True)},
             alphas=(0.5,),
         )
+
+
+def test_norm_matched_non_orthogonal_direction_kind_label():
+    model = _TwoLayerMLPModel(d_out=16, d_in=32, seed=101, dtype=torch.float32)
+    _, proposal = _make_targeted_proposal(model, alpha=3.0)
+    ctrl = build_norm_matched_random_direction_control(
+        model, proposal, seed=5, norm_rel_tol=0.02, orthogonalize=False
+    )
+    assert ctrl.kind == "random_direction"
+    assert ctrl.total_relative_error <= 0.02

@@ -382,17 +382,12 @@ offline engineering increments are complete:
 
 No dependency locks or experiment allowances changed.
 
-**Verification boundary (2026-12-05):** Active development & CI run on
-`venim1103-dev/llm-loop-fix` (public `venim1103/llm-loop-fix` remains at the
-2026-11-19 pre-increment baseline `719a341`). Increments 1–7 passed full GitHub
-Actions CI (`Development Baseline` Python 3.10 + 3.12 + packaging) at commit
-`3109021` on `venim1103-dev/llm-loop-fix`. Increment 8 pure-Python checks
-(`test_cloud_and_cpu_e2e.py`, `test_wp07_discovery.py`, `test_wp02a_pilot.py`,
-`test_end_to_end_cli_bridge.py`, `test_prepare.py`, `test_wp07_selection.py`,
-`py_compile`, AST lint, `bash -n`) pass locally in the bare-Python sandbox,
-while full CI validation of Increment 8 (including the PyTorch tiny-model CPU
-E2E test, `ruff`, `shellcheck`, and packaging) awaits push to
-`venim1103-dev/llm-loop-fix`.
+**Verification boundary (2026-12-05):** Increments 1–9 passed full GitHub
+Actions CI (`Development Baseline` Python 3.10 + 3.12 CPU + Wheel & Sdist
+packaging) and merged to `venim1103/llm-loop-fix:main` at `c73273f` (Dev PR 0 /
+#1). Follow-up review & Codex fixes on `pr-1-fixes` (Dev PR 1 / #2) pass full
+local and hosted CPU CI; live GPU admission, WP02a pilot, and WP05–WP07
+empirical confirmation remain pending.
 
 **Two-environment workflow (R06):** prepare frozen manifests via
 `prepare-gsm8k` and `prepare-clean-corpus`, verify the NGC container via

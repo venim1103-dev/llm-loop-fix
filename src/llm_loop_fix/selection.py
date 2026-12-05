@@ -1154,17 +1154,43 @@ def evaluate_confirmation_gate(
             reasons=("development_confirmation_prompt_overlap",),
             overlap_disjoint=False,
         )
-    combined_manifest = DatasetManifest(development_run.dataset.items + confirmation_run.dataset.items)
-    max_cmp = max(100000, len(development_run.dataset.items) * len(confirmation_run.dataset.items))
+    if clean_run is not None:
+        clean_ids = {item.item_id for item in clean_run.dataset.items}
+        if clean_ids & (dev_ids | conf_ids):
+            return _build_report(
+                outcome="validation_failed",
+                reasons=("clean_preservation_item_id_overlap",),
+                overlap_disjoint=False,
+            )
+        clean_contents = {(item.prompt, item.messages) for item in clean_run.dataset.items}
+        if clean_contents & (dev_contents | conf_contents):
+            return _build_report(
+                outcome="validation_failed",
+                reasons=("clean_preservation_prompt_overlap",),
+                overlap_disjoint=False,
+            )
+    combined_items = development_run.dataset.items + confirmation_run.dataset.items
+    if clean_run is not None:
+        combined_items = combined_items + clean_run.dataset.items
+    combined_manifest = DatasetManifest(combined_items)
+    n_combined = len(combined_manifest.items)
+    max_cmp = max(100000, n_combined * (n_combined - 1) // 2)
     overlap_audit = audit_dataset_overlaps(
         combined_manifest,
         near_duplicate_threshold=active_policy.near_duplicate_threshold,
         max_comparisons=max_cmp,
     )
     if overlap_audit.review_required:
+        overlap_reasons: list[str] = []
+        if any({f.left_role, f.right_role} == {"development", "confirmation"} for f in overlap_audit.findings):
+            overlap_reasons.append("development_confirmation_prompt_overlap")
+        if any("clean_reference" in (f.left_role, f.right_role) for f in overlap_audit.findings):
+            overlap_reasons.append("clean_preservation_prompt_overlap")
+        if not overlap_reasons:
+            overlap_reasons.append("development_confirmation_prompt_overlap")
         return _build_report(
             outcome="validation_failed",
-            reasons=("development_confirmation_prompt_overlap",),
+            reasons=tuple(overlap_reasons),
             overlap_disjoint=False,
         )
 

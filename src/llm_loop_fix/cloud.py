@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 import hashlib
 import importlib.metadata
+import json
 import os
 from pathlib import Path
 import shutil
@@ -18,6 +19,13 @@ import sys
 import tempfile
 from typing import Any, Callable, Literal
 
+from .records import (
+    GenerationRecord,
+    SampleKey,
+    _reject_constant,
+    _unique_object,
+    record_from_json,
+)
 from .runner import (
     QWEN35_EXPECTED_MTP_TENSOR_COUNT,
     QWEN35_EXPECTED_TARGET_DTYPE,
@@ -409,6 +417,98 @@ class CheckpointSyncReceipt:
         return payload
 
 
+_JSONL_IDENTITY_FIELDS: tuple[str, ...] = (
+    "record_type",
+    "experiment_id",
+    "candidate_id",
+    "profile_id",
+    "run_sha256",
+)
+
+
+def _local_jsonl_is_valid_extension(src_data: bytes, dst_data: bytes) -> bool:
+    """Return True only when ``dst_data`` is a strict, identity-bound extension of ``src_data``.
+
+    Protects genuinely newer resumable checkpoints during ``hydrate`` while
+    allowing stale, cross-run, or malformed-tail local ``.jsonl`` files to be
+    overwritten by the valid mirror copy.
+    """
+    if not src_data or not dst_data.endswith(b"\n"):
+        return False
+    try:
+        src_text = src_data.decode("utf-8")
+        dst_text = dst_data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+
+    src_lines = src_text.splitlines()
+    dst_lines = dst_text.splitlines()
+    if not src_lines or len(dst_lines) <= len(src_lines):
+        return False
+    if any(not line.strip() for line in src_lines) or any(not line.strip() for line in dst_lines):
+        return False
+    if dst_lines[: len(src_lines)] != src_lines:
+        return False
+
+    parsed_src: list[dict[str, Any]] = []
+    parsed_dst: list[dict[str, Any]] = []
+    try:
+        for line in src_lines:
+            obj = json.loads(line, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+            if not isinstance(obj, dict):
+                return False
+            parsed_src.append(obj)
+        parsed_dst.extend(parsed_src)
+        for line in dst_lines[len(src_lines) :]:
+            obj = json.loads(line, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+            if not isinstance(obj, dict):
+                return False
+            parsed_dst.append(obj)
+    except (ValueError, RecursionError):
+        return False
+
+    if any(obj.get("record_type") == "generation" for obj in parsed_src):
+        seen_keys: set[SampleKey] = set()
+        expected_identity: tuple[str, str, str, bool] | None = None
+        try:
+            for line in dst_lines:
+                record = record_from_json(line)
+                if type(record) is not GenerationRecord:
+                    return False
+                identity = (
+                    record.experiment_id,
+                    record.candidate_id,
+                    record.profile_id,
+                    record.quality is not None,
+                )
+                if expected_identity is None:
+                    expected_identity = identity
+                elif identity != expected_identity:
+                    return False
+                if record.key in seen_keys:
+                    return False
+                seen_keys.add(record.key)
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            return False
+        return True
+
+    for key in _JSONL_IDENTITY_FIELDS:
+        present = [obj[key] for obj in parsed_src if key in obj]
+        if present:
+            if len(present) != len(parsed_src):
+                return False
+            expected_val = present[0]
+            if any(val != expected_val for val in present[1:]):
+                return False
+            for obj in parsed_dst[len(parsed_src) :]:
+                if key not in obj or obj[key] != expected_val:
+                    return False
+        elif key == "record_type" and any(key in obj for obj in parsed_dst[len(parsed_src) :]):
+            return False
+
+    return True
+
+
 def sync_run_checkpoints(
     local_dir: str | Path,
     mirror_dir: str | Path,
@@ -416,12 +516,15 @@ def sync_run_checkpoints(
     direction: Literal["hydrate", "mirror"],
     receipt_path: str | Path | None = None,
     max_file_bytes: int = _MAX_SYNC_FILE_BYTES,
+    allow_jsonl_shrink: bool = False,
 ) -> CheckpointSyncReceipt:
     """Safely hydrate or mirror compact JSON/JSONL/Markdown run checkpoints without uploading weight shards."""
     if direction not in ("hydrate", "mirror"):
         raise ValueError("direction must be 'hydrate' or 'mirror'")
     if type(max_file_bytes) is not int or not 1024 <= max_file_bytes <= _MAX_SYNC_FILE_BYTES:
         raise ValueError(f"max_file_bytes must be an integer in [1024, {_MAX_SYNC_FILE_BYTES}]")
+    if type(allow_jsonl_shrink) is not bool:
+        raise ValueError("allow_jsonl_shrink must be a boolean")
 
     local_root = Path(local_dir)
     mirror_root = Path(mirror_dir)
@@ -432,8 +535,14 @@ def sync_run_checkpoints(
     src_root = mirror_root if direction == "hydrate" else local_root
     dst_root = local_root if direction == "hydrate" else mirror_root
 
-    if src_root.exists() and dst_root.exists() and src_root.resolve() == dst_root.resolve():
-        raise ValueError("local_dir and mirror_dir must resolve to distinct directories")
+    src_resolved = src_root.resolve()
+    dst_resolved = dst_root.resolve()
+    if (
+        src_resolved == dst_resolved
+        or src_resolved in dst_resolved.parents
+        or dst_resolved in src_resolved.parents
+    ):
+        raise ValueError("local_dir and mirror_dir must be distinct and non-nested directories")
 
     dst_root.mkdir(parents=True, exist_ok=True)
 
@@ -475,13 +584,32 @@ def sync_run_checkpoints(
 
                 src_sha, src_size, src_data = _sha256_regular_file(src_file, max_file_bytes)
                 dst_file = dst_root / rel
+                # Refuse symlinks along any intermediate destination directory component
+                probe = dst_root
+                for part in Path(rel).parts[:-1]:
+                    probe = probe / part
+                    if probe.is_symlink():
+                        raise ValueError(f"Refusing symlinked destination directory during checkpoint sync: {probe}")
                 if dst_file.is_symlink():
                     raise ValueError(f"Refusing to overwrite symlinked destination file: {dst_file}")
                 if dst_file.exists():
-                    dst_sha, _, _ = _sha256_regular_file(dst_file, max_file_bytes)
-                    if dst_sha == src_sha:
-                        unchanged.append(rel)
-                        continue
+                    dst_stat = dst_file.lstat()
+                    if not stat.S_ISREG(dst_stat.st_mode):
+                        raise ValueError(f"Refusing to overwrite non-regular destination path: {dst_file}")
+                    if dst_stat.st_size <= max_file_bytes:
+                        dst_sha, dst_size, dst_data = _sha256_regular_file(dst_file, max_file_bytes)
+                        if dst_sha == src_sha:
+                            unchanged.append(rel)
+                            continue
+                        if (
+                            direction == "hydrate"
+                            and suffix == ".jsonl"
+                            and not allow_jsonl_shrink
+                            and dst_size > src_size
+                            and _local_jsonl_is_valid_extension(src_data, dst_data)
+                        ):
+                            unchanged.append(rel)
+                            continue
                 _atomic_write_bytes(dst_file, src_data)
                 copied_bytes += src_size
                 copied.append({"relative_path": rel, "sha256": src_sha, "bytes": src_size})
