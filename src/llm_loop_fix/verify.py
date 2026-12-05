@@ -1017,8 +1017,9 @@ def _run_recorded_discovery_candidates(
         )
         if localization.abstained:
             return (RecordedDiscoveryTrial("abstained", diagnosis, localization.abstention_reason),)
+        freeze_mode = "declared_columns" if min_positive_columns is not None else base_config.mode
         proposals = tuple(
-            freeze_patch_proposal(localization, replace(base_config, alpha=float(alpha)))
+            freeze_patch_proposal(localization, replace(base_config, alpha=float(alpha), mode=freeze_mode))
             for alpha in alphas
         )
 
@@ -1040,7 +1041,9 @@ def _run_recorded_discovery_candidates(
             run, candidate, candidate_id=identity.proposal_candidate_id, registry=registry,
             limits=limits, allow_gsm8k_projection_bridge=allow_gsm8k_projection_bridge,
         )
-        pairs = identity.pair_records(graded_baseline, graded_candidate, expected_prompt_contexts=contexts)
+        pairs = identity.pair_records(
+            graded_baseline, graded_candidate, expected_prompt_contexts=contexts, limits=limits,
+        )
         trials.append(RecordedDiscoveryTrial("trial_observed", diagnosis, proposal=proposal, patch_result=patch_result, pairs=pairs))
     return tuple(trials)
 
