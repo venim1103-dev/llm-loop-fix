@@ -70,10 +70,32 @@ def _default_disk_free_bytes(path: Path) -> int:
     return int(usage.free)
 
 
+def _probe_vllm_torch_mismatch(vllm_ver: str | None, torch_ver: str | None) -> str | None:
+    if not vllm_ver or not torch_ver:
+        return None
+    try:
+        from packaging.requirements import Requirement
+        from packaging.version import Version
+
+        installed_torch = Version(torch_ver)
+        for req_str in importlib.metadata.requires("vllm") or ():
+            req = Requirement(req_str)
+            if req.name.lower() == "torch" and (req.marker is None or req.marker.evaluate()):
+                if installed_torch not in req.specifier:
+                    return (
+                        f"vllm=={vllm_ver} requires {req.name}{req.specifier}, "
+                        f"but torch=={torch_ver} is installed"
+                    )
+    except Exception:
+        return None
+    return None
+
+
 def _default_env_probe() -> dict[str, Any]:
     env = dict(_default_runtime_env())
     env["math_verify"] = _probe_optional_dist("math-verify")
     env["in_colab"] = bool("COLAB_RELEASE_TAG" in os.environ or Path("/content").is_dir())
+    env["vllm_torch_mismatch"] = _probe_vllm_torch_mismatch(env.get("vllm"), env.get("torch"))
     return env
 
 
@@ -171,7 +193,11 @@ def diagnose_environment(
     warnings: list[str] = []
     remediations: list[str] = []
 
-    if cuda_available and bf16_hw and packages["vllm"] is not None:
+    raw_vllm_mismatch = probe.get("vllm_torch_mismatch")
+    vllm_torch_mismatch = str(raw_vllm_mismatch) if isinstance(raw_vllm_mismatch, str) and raw_vllm_mismatch.strip() else None
+    vllm_compatible = packages["vllm"] is not None and vllm_torch_mismatch is None
+
+    if cuda_available and bf16_hw and vllm_compatible:
         readiness_tier = "native_bf16_ready"
     elif cuda_available:
         readiness_tier = "t4_exploratory_only"
@@ -179,6 +205,13 @@ def diagnose_environment(
         readiness_tier = "cpu_wiring_only"
 
     strict_bf16_parity_supported = readiness_tier == "native_bf16_ready"
+
+    if vllm_torch_mismatch is not None:
+        warnings.append(f"vLLM/PyTorch ABI mismatch detected: {vllm_torch_mismatch}.")
+        remediations.append(
+            "Restore vLLM's matching PyTorch wheel and install llm-loop-fix with --no-deps so pyproject.toml's CPU torch pin does not downgrade CUDA PyTorch "
+            "(e.g. `pip install --upgrade vllm && pip install --no-deps -e .[evaluation]`)."
+        )
 
     if cuda_available and not bf16_hw:
         cap_label = f"sm_{cuda_capability[0]}{cuda_capability[1]}" if cuda_capability else "unknown sm"
@@ -295,8 +328,10 @@ def diagnose_environment(
     elif required_mode == "strict-bf16":
         mode_satisfied = common_ok and readiness_tier == "native_bf16_ready"
     elif required_mode == "t4-exploratory":
-        has_engine = (packages["vllm"] is not None) or (
-            packages["torch"] is not None and packages["transformers"] is not None
+        has_engine = vllm_compatible or (
+            packages["vllm"] is None
+            and packages["torch"] is not None
+            and packages["transformers"] is not None
         )
         mode_satisfied = common_ok and cuda_available and has_engine
     else:  # cpu-wiring

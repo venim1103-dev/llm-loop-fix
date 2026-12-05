@@ -687,10 +687,12 @@ def test_colab_notebook_nbformat_ast_hygiene_and_cli_flag_parity():
     for subcmd in invoked_cli_subcommands:
         assert f'"{subcmd}"' in cli_src, f"Notebook references unknown CLI subcommand: {subcmd}"
 
-    # Verify upstream repo URL, pinned [evaluation] extra, and live stdout/stderr streaming in Colab notebook.
+    # Verify upstream repo URL, pinned [evaluation] extra, --no-deps editable install, and live stdout/stderr streaming in Colab notebook.
     assert "https://github.com/venim1103/llm-loop-fix.git" in all_source
     assert "venim1103-dev" not in all_source
     assert "[evaluation]" in all_source
+    assert "--no-deps" in all_source
+    assert "math-verify==0.9.0" in all_source
     assert "_run_streaming" in all_source
     assert "stderr=subprocess.STDOUT" in all_source
     assert "subprocess.run(" not in all_source
@@ -776,6 +778,40 @@ def test_vllm_text_only_kwargs_and_doctor_qwen35_transformers_warning(tmp_path: 
         disk_free_fn=lambda _p: 50 * 1024**3,
     )
     assert any("transformers==4.57.0 is <5.0" in w for w in rep.warnings)
+
+    # Doctor fails strict-bf16 and t4-exploratory when vllm/torch ABI mismatch is present
+    mismatch_probe = lambda: {  # noqa: E731
+        "python": "3.13.16",
+        "torch": "2.10.0",
+        "transformers": "5.22.2",
+        "safetensors": "0.8.0",
+        "vllm": "0.34.0",
+        "math_verify": "0.9.0",
+        "cuda_available": True,
+        "device_name": "NVIDIA L4",
+        "cuda_capability": [8, 9],
+        "bf16_hardware_supported": True,
+        "vram_free_bytes": 20 * 1024**3,
+        "vram_total_bytes": 24 * 1024**3,
+        "in_colab": True,
+        "vllm_torch_mismatch": "vllm==0.34.0 requires torch==2.14.0, but torch==2.10.0 is installed",
+    }
+    strict_rep = diagnose_environment(
+        required_mode="strict-bf16",
+        output_dir=tmp_path,
+        env_probe_fn=mismatch_probe,
+        disk_free_fn=lambda _p: 50 * 1024**3,
+    )
+    assert strict_rep.mode_satisfied is False
+    assert strict_rep.strict_bf16_parity_supported is False
+    assert any("ABI mismatch" in w for w in strict_rep.warnings)
+    t4_rep = diagnose_environment(
+        required_mode="t4-exploratory",
+        output_dir=tmp_path,
+        env_probe_fn=mismatch_probe,
+        disk_free_fn=lambda _p: 50 * 1024**3,
+    )
+    assert t4_rep.mode_satisfied is False
 
 
 def test_stage_wp01_refuses_unpinned_replay_reuse(tmp_path: Path):
