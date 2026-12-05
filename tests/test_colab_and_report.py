@@ -687,10 +687,13 @@ def test_colab_notebook_nbformat_ast_hygiene_and_cli_flag_parity():
     for subcmd in invoked_cli_subcommands:
         assert f'"{subcmd}"' in cli_src, f"Notebook references unknown CLI subcommand: {subcmd}"
 
-    # Verify upstream repo URL and pinned [evaluation] extra in Colab notebook.
+    # Verify upstream repo URL, pinned [evaluation] extra, and live stdout/stderr streaming in Colab notebook.
     assert "https://github.com/venim1103/llm-loop-fix.git" in all_source
     assert "venim1103-dev" not in all_source
     assert "[evaluation]" in all_source
+    assert "_run_streaming" in all_source
+    assert "stderr=subprocess.STDOUT" in all_source
+    assert "subprocess.run(" not in all_source
 
     # Verify runner script syntax, telemetry completion resume guard, runtime-label, and confirm wiring.
     assert _RUNNER_SCRIPT.is_file()
@@ -710,6 +713,69 @@ def test_colab_notebook_nbformat_ast_hygiene_and_cli_flag_parity():
     assert "telemetry_is_completed" in wp07_text
     wp07_check = subprocess.run(["bash", "-n", str(wp07_script)], capture_output=True, text=True, check=False)
     assert wp07_check.returncode == 0, wp07_check.stderr
+
+
+def test_vllm_text_only_kwargs_and_doctor_qwen35_transformers_warning(tmp_path: Path):
+    from llm_loop_fix.cloud import diagnose_environment
+    from llm_loop_fix.runner import _is_multimodal_checkpoint, _vllm_text_only_kwargs
+
+    vlm_dir = tmp_path / "qwen35_vlm"
+    vlm_dir.mkdir()
+    (vlm_dir / "config.json").write_text(
+        json.dumps({"model_type": "qwen3_5", "architectures": ["Qwen3_5ForConditionalGeneration"], "vision_config": {}}),
+        encoding="utf-8",
+    )
+    (vlm_dir / "tokenizer_config.json").write_text(json.dumps({"eos_token": "<|im_end|>"}), encoding="utf-8")
+
+    text_dir = tmp_path / "text_only"
+    text_dir.mkdir()
+    (text_dir / "config.json").write_text(
+        json.dumps({"model_type": "qwen2", "architectures": ["Qwen2ForCausalLM"]}),
+        encoding="utf-8",
+    )
+
+    class _FakeLLMWithMM:
+        def __init__(self, model: str, limit_mm_per_prompt=None):
+            self.model = model
+            self.limit_mm_per_prompt = limit_mm_per_prompt
+
+    class _FakeLLMNoMM:
+        def __init__(self, model: str):
+            self.model = model
+
+    assert _is_multimodal_checkpoint(vlm_dir) is True
+    assert _is_multimodal_checkpoint(text_dir) is False
+    assert _vllm_text_only_kwargs(vlm_dir, _FakeLLMWithMM) == {"limit_mm_per_prompt": {"image": 0, "video": 0}}
+    assert _vllm_text_only_kwargs(text_dir, _FakeLLMWithMM) == {}
+    assert _vllm_text_only_kwargs(vlm_dir, _FakeLLMNoMM) == {}
+
+    # Doctor warns when base_model declares qwen3_5 but transformers < 5.0
+    from safetensors.numpy import save_file
+    import numpy as np
+
+    save_file({"model.language_model.layers.0.mlp.down_proj.weight": np.zeros((2, 2), dtype=np.float32)}, str(vlm_dir / "model.safetensors"))
+    rep = diagnose_environment(
+        required_mode="any",
+        output_dir=tmp_path,
+        base_model_dir=vlm_dir,
+        env_probe_fn=lambda: {
+            "python": "3.13.0",
+            "torch": "2.6.0",
+            "transformers": "4.57.0",
+            "safetensors": "0.5.0",
+            "vllm": "0.8.0",
+            "math_verify": "0.9.0",
+            "cuda_available": True,
+            "device_name": "NVIDIA L4",
+            "cuda_capability": [8, 9],
+            "bf16_hardware_supported": True,
+            "vram_free_bytes": 20 * 1024**3,
+            "vram_total_bytes": 24 * 1024**3,
+            "in_colab": True,
+        },
+        disk_free_fn=lambda _p: 50 * 1024**3,
+    )
+    assert any("transformers==4.57.0 is <5.0" in w for w in rep.warnings)
 
 
 def test_stage_wp01_refuses_unpinned_replay_reuse(tmp_path: Path):

@@ -241,6 +241,67 @@ def _validate_vllm_runtime_options(
             raise ValueError("gpu_memory_utilization must be a finite float between 0.1 and 0.98")
 
 
+def _is_multimodal_checkpoint(checkpoint_path: Path) -> bool:
+    """Return True when a local checkpoint config.json declares a vision/multimodal model."""
+    config_path = checkpoint_path / "config.json" if checkpoint_path.is_dir() else None
+    if config_path is None or not config_path.is_file() or config_path.is_symlink():
+        return False
+    try:
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return False
+    if not isinstance(cfg, dict):
+        return False
+    if isinstance(cfg.get("vision_config"), dict):
+        return True
+    archs = cfg.get("architectures")
+    if isinstance(archs, list) and any(
+        isinstance(a, str) and a.endswith("ForConditionalGeneration") for a in archs
+    ):
+        return True
+    return False
+
+
+def _vllm_text_only_kwargs(checkpoint_path: Path, llm_cls: Any) -> dict[str, Any]:
+    """Return safe text-only vLLM kwargs for multimodal checkpoints (e.g. Qwen3.5 VLM)."""
+    if not _is_multimodal_checkpoint(checkpoint_path):
+        return {}
+    import inspect
+
+    supported: set[str] = set()
+    try:
+        from vllm.engine.arg_utils import EngineArgs  # type: ignore[import-not-found]
+
+        supported.update(inspect.signature(EngineArgs.__init__).parameters)
+    except Exception:
+        pass
+    try:
+        supported.update(inspect.signature(llm_cls.__init__).parameters)
+    except Exception:
+        pass
+    if "limit_mm_per_prompt" in supported:
+        return {"limit_mm_per_prompt": {"image": 0, "video": 0}}
+    return {}
+
+
+def _release_vllm_instance(llm: Any) -> None:
+    """Best-effort GPU/VRAM cleanup after a vLLM admission probe."""
+    import gc
+
+    try:
+        del llm
+    except Exception:
+        pass
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 def _default_run_vllm_probe(
     checkpoint_path: Path,
     expected_eos_token_ids: tuple[int, ...],
@@ -265,31 +326,35 @@ def _default_run_vllm_probe(
     llm_kwargs: dict[str, Any] = {
         "model": os.fspath(checkpoint_path),
         "dtype": "bfloat16",
-        "max_model_len": max(512, len(prompt_token_ids) + probe_max_tokens + 64),
+        "max_model_len": max(2048, len(prompt_token_ids) + probe_max_tokens + 64),
         "seed": 0,
         "trust_remote_code": False,
     }
+    llm_kwargs.update(_vllm_text_only_kwargs(checkpoint_path, LLM))
     if gpu_memory_utilization is not None:
         llm_kwargs["gpu_memory_utilization"] = float(gpu_memory_utilization)
     if enforce_eager:
         llm_kwargs["enforce_eager"] = True
     llm = LLM(**llm_kwargs)
-    sampling = SamplingParams(
-        n=1,
-        temperature=0.0,
-        max_tokens=probe_max_tokens,
-        stop_token_ids=list(expected_eos_token_ids),
-        ignore_eos=False,
-    )
-    outputs = llm.generate(prompts=[{"prompt_token_ids": list(prompt_token_ids)}], sampling_params=sampling)
-    completion = outputs[0].outputs[0]
-    return {
-        "prompt_tokens": len(prompt_token_ids),
-        "generated_tokens": len(completion.token_ids),
-        "finish_reason": completion.finish_reason,
-        "stop_reason": completion.stop_reason,
-        "last_token_id": completion.token_ids[-1] if completion.token_ids else None,
-    }
+    try:
+        sampling = SamplingParams(
+            n=1,
+            temperature=0.0,
+            max_tokens=probe_max_tokens,
+            stop_token_ids=list(expected_eos_token_ids),
+            ignore_eos=False,
+        )
+        outputs = llm.generate(prompts=[{"prompt_token_ids": list(prompt_token_ids)}], sampling_params=sampling)
+        completion = outputs[0].outputs[0]
+        return {
+            "prompt_tokens": len(prompt_token_ids),
+            "generated_tokens": len(completion.token_ids),
+            "finish_reason": completion.finish_reason,
+            "stop_reason": completion.stop_reason,
+            "last_token_id": completion.token_ids[-1] if completion.token_ids else None,
+        }
+    finally:
+        _release_vllm_instance(llm)
 
 
 @dataclass(frozen=True)
@@ -463,6 +528,7 @@ def _build_default_vllm_batch_fn(
         "seed": profile.engine_seed,
         "trust_remote_code": False,
     }
+    llm_kwargs.update(_vllm_text_only_kwargs(model_path, LLM))
     if gpu_memory_utilization is not None:
         llm_kwargs["gpu_memory_utilization"] = float(gpu_memory_utilization)
     if enforce_eager:

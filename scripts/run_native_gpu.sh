@@ -509,6 +509,7 @@ stage_pilot() {
     if [[ -n "$LOCAL_GSM8K_SOURCE" ]]; then
         exp_args+=(--local-source "$LOCAL_GSM8K_SOURCE")
     fi
+    printf '[Native] export-gsm8k (split=test, source_mode=%s) -> %s\n' "$GSM8K_SOURCE_MODE" "$gsm_jsonl"
     run_cli "${exp_args[@]}" >/dev/null
 
     local git_commit
@@ -533,6 +534,8 @@ stage_pilot() {
     if [[ "$ALLOW_UNPINNED_CHAT_TEMPLATE" == "1" ]]; then
         prep_args+=(--allow-unpinned-chat-template)
     fi
+    printf '[Native] prepare-gsm8k (mode=pilot, items=%s, samples=%s, track=%s, backend=%s@%s)\n' \
+        "$ITEM_COUNT" "$SAMPLES_PER_ITEM" "$EFFECTIVE_PILOT_TRACK" "$EFFECTIVE_BACKEND" "$EFFECTIVE_BACKEND_VERSION"
     HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${prep_args[@]}" >/dev/null
 
     local pilot_rec="$pilot_dir/pilot_receipt.json"
@@ -557,6 +560,7 @@ stage_pilot() {
         if [[ "$ENFORCE_EAGER" != "1" ]]; then
             pilot_bud_args+=(--no-enforce-eager)
         fi
+        printf '[Native] write-pilot-budget -> %s\n' "$budget_json"
         run_cli "${pilot_bud_args[@]}" >/dev/null
 
         local admitted=""
@@ -605,6 +609,7 @@ stage_pilot() {
         --title "WP02a Pilot — Base vs. WP01 Replay"
     )
     if [[ "$EFFECTIVE_PILOT_TRACK" == "source_reproduction" ]]; then
+        printf '[Native] compare-records -> %s\n' "$pilot_dir/comparison_report.json"
         run_cli compare-records \
             --run-manifest "$pilot_dir/run.json" \
             --expected-run-sha256 "$run_sha" \
@@ -616,6 +621,7 @@ stage_pilot() {
             --candidate-id wp01_replay \
             --envelope profile \
             --allow-gsm8k-projection-bridge >"$pilot_dir/comparison_report.json"
+        printf '[Native] summarize-pilot -> %s\n' "$pilot_summary_json"
         run_cli summarize-pilot \
             --pilot-receipt "$pilot_rec" \
             --budget-contract "$budget_json" \
@@ -629,6 +635,7 @@ stage_pilot() {
             --output-md "$pilot_summary_md" >/dev/null
         render_args+=(--pilot-summary "$pilot_summary_json")
     fi
+    printf '[Native] render-report -> %s\n' "$pilot_dir/pilot_comparison_report.html"
     run_cli "${render_args[@]}" >/dev/null
     stage_mirror
     printf '[Native] Pilot complete under %s (mode=%s, backend=%s, dtype=%s)\n' \
@@ -657,6 +664,7 @@ stage_discovery() {
     if [[ -n "$LOCAL_GSM8K_SOURCE" ]]; then
         exp_args+=(--local-source "$LOCAL_GSM8K_SOURCE")
     fi
+    printf '[Native] export-gsm8k (split=train, source_mode=%s) -> %s\n' "$GSM8K_SOURCE_MODE" "$gsm_jsonl"
     run_cli "${exp_args[@]}" >/dev/null
 
     local git_commit
@@ -698,7 +706,10 @@ stage_discovery() {
         prep_args+=(--allow-unpinned-chat-template)
         clean_args+=(--allow-unpinned-chat-template)
     fi
+    printf '[Native] prepare-gsm8k (mode=train-splits, diag=%s, dev=%s, conf=%s, backend=%s@%s)\n' \
+        "$DIAG_COUNT" "$DEV_COUNT" "$CONF_COUNT" "$EFFECTIVE_BACKEND" "$EFFECTIVE_BACKEND_VERSION"
     HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${prep_args[@]}" >/dev/null
+    printf '[Native] prepare-clean-corpus -> %s\n' "$clean_dir"
     HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${clean_args[@]}" >/dev/null
 
     local splits_rec="$splits_dir/splits_receipt.json"

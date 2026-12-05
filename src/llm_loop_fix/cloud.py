@@ -265,6 +265,24 @@ def diagnose_environment(
                         warnings.append(
                             f"Base model down_proj stored dtypes {down_dtypes} differ from strict {QWEN35_EXPECTED_TARGET_DTYPE}."
                         )
+                cfg_path = bm_path / "config.json"
+                if cfg_path.is_file() and not cfg_path.is_symlink():
+                    try:
+                        cfg_obj = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeError, ValueError):
+                        cfg_obj = None
+                    if isinstance(cfg_obj, dict) and str(cfg_obj.get("model_type", "")).startswith("qwen3_5"):
+                        tf_ver = packages.get("transformers")
+                        if isinstance(tf_ver, str):
+                            major_str = tf_ver.split(".", 1)[0]
+                            if major_str.isdigit() and int(major_str) < 5:
+                                warnings.append(
+                                    f"Base model declares model_type={cfg_obj.get('model_type')!r}, "
+                                    f"but installed transformers=={tf_ver} is <5.0 and may not recognize Qwen3.5."
+                                )
+                                remediations.append(
+                                    "Upgrade transformers>=5.0 (or use a vLLM build compatible with Qwen3.5 / Transformers v5)."
+                                )
             except Exception as exc:
                 base_model_ok = False
                 base_model_summary = {"error": str(exc), "missing_files": missing}

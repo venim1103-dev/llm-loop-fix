@@ -332,28 +332,35 @@ def export_mit_gsm8k_jsonl(
             except ImportError:
                 use_hf = False
 
+        hf_loaded = False
         if use_hf:
-            from huggingface_hub import hf_hub_download
+            try:
+                from huggingface_hub import hf_hub_download
 
-            downloaded = Path(
-                hf_hub_download(
-                    repo_id=PINNED_GSM8K_HF_REPO,
-                    repo_type="dataset",
-                    revision=PINNED_GSM8K_HF_REVISION,
-                    filename=f"main/{split}-00000-of-00001.parquet",
+                downloaded = Path(
+                    hf_hub_download(
+                        repo_id=PINNED_GSM8K_HF_REPO,
+                        repo_type="dataset",
+                        revision=PINNED_GSM8K_HF_REVISION,
+                        filename=f"main/{split}-00000-of-00001.parquet",
+                    )
                 )
-            )
-            raw_bytes = _read_regular_bytes(downloaded.resolve(), _MAX_EXPORT_BYTES)
-            source_sha = hashlib.sha256(raw_bytes).hexdigest()
-            if expected_source_sha256 is not None and source_sha != expected_source_sha256:
-                raise ValueError(
-                    f"Pinned HF GSM8K Parquet SHA-256 mismatch: expected {expected_source_sha256}, observed {source_sha}"
-                )
-            raw_rows = _read_parquet_rows(downloaded.resolve())
-            source_kind = "hf_parquet"
-            source_ref = f"{PINNED_GSM8K_HF_REPO}:main/{split}-00000-of-00001.parquet"
-            source_revision = PINNED_GSM8K_HF_REVISION
-        else:
+                raw_bytes = _read_regular_bytes(downloaded.resolve(), _MAX_EXPORT_BYTES)
+                source_sha = hashlib.sha256(raw_bytes).hexdigest()
+                if expected_source_sha256 is not None and source_sha != expected_source_sha256:
+                    raise ValueError(
+                        f"Pinned HF GSM8K Parquet SHA-256 mismatch: expected {expected_source_sha256}, observed {source_sha}"
+                    )
+                raw_rows = _read_parquet_rows(downloaded.resolve())
+                source_kind = "hf_parquet"
+                source_ref = f"{PINNED_GSM8K_HF_REPO}:main/{split}-00000-of-00001.parquet"
+                source_revision = PINNED_GSM8K_HF_REVISION
+                hf_loaded = True
+            except (OSError, ValueError, ImportError):
+                if source_mode != "auto" or expected_source_sha256 is not None:
+                    raise
+                hf_loaded = False
+        if not hf_loaded:
             url = (
                 f"https://raw.githubusercontent.com/{PINNED_GSM8K_UPSTREAM_REPO}/"
                 f"{PINNED_GSM8K_UPSTREAM_COMMIT}/grade_school_math/data/{split}.jsonl"

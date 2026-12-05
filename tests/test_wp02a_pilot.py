@@ -493,3 +493,48 @@ def test_wp02a_budget_contract_and_summary_container_free_runtime_label(tmp_path
     md_text = sum_md.read_text(encoding="utf-8")
     assert "native:strict-bf16:vllm:0.20.1" in md_text
     assert "## Hardware Telemetry & Full-1,319 Extrapolation" in md_text
+
+
+def test_export_mit_gsm8k_auto_fallback_on_hf_failure(tmp_path: Path, monkeypatch):
+    import sys
+    import types
+
+    rows_payload = ("\n".join(json.dumps(r) for r in _sample_rows(10)) + "\n").encode("utf-8")
+
+    fake_hf = types.ModuleType("huggingface_hub")
+
+    def _boom(**_kwargs):
+        raise OSError("simulated transient HF Hub 502")
+
+    fake_hf.hf_hub_download = _boom  # type: ignore[attr-defined]
+    fake_pa = types.ModuleType("pyarrow")
+    fake_pq = types.ModuleType("pyarrow.parquet")
+    fake_pa.parquet = fake_pq  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+    monkeypatch.setitem(sys.modules, "pyarrow", fake_pa)
+    monkeypatch.setitem(sys.modules, "pyarrow.parquet", fake_pq)
+    monkeypatch.setattr(
+        "llm_loop_fix.pilot._default_fetch_https_bytes",
+        lambda url, max_bytes: rows_payload,
+    )
+
+    out_jsonl = tmp_path / "auto_fallback.jsonl"
+    receipt = export_mit_gsm8k_jsonl(
+        out_jsonl,
+        split="test",
+        source_mode="auto",
+        expected_row_count=10,
+    )
+    assert receipt.source_kind == "github_mit_jsonl"
+    assert receipt.row_count == 10
+    assert out_jsonl.is_file()
+
+    # Explicit source_mode='hf_parquet' must still fail closed.
+    with pytest.raises(OSError, match="simulated transient HF Hub 502"):
+        export_mit_gsm8k_jsonl(
+            tmp_path / "strict_hf.jsonl",
+            split="test",
+            source_mode="hf_parquet",
+            expected_row_count=10,
+        )
