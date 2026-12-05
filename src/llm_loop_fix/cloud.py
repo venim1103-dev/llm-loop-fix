@@ -416,12 +416,15 @@ def sync_run_checkpoints(
     direction: Literal["hydrate", "mirror"],
     receipt_path: str | Path | None = None,
     max_file_bytes: int = _MAX_SYNC_FILE_BYTES,
+    allow_jsonl_shrink: bool = False,
 ) -> CheckpointSyncReceipt:
     """Safely hydrate or mirror compact JSON/JSONL/Markdown run checkpoints without uploading weight shards."""
     if direction not in ("hydrate", "mirror"):
         raise ValueError("direction must be 'hydrate' or 'mirror'")
     if type(max_file_bytes) is not int or not 1024 <= max_file_bytes <= _MAX_SYNC_FILE_BYTES:
         raise ValueError(f"max_file_bytes must be an integer in [1024, {_MAX_SYNC_FILE_BYTES}]")
+    if type(allow_jsonl_shrink) is not bool:
+        raise ValueError("allow_jsonl_shrink must be a boolean")
 
     local_root = Path(local_dir)
     mirror_root = Path(mirror_dir)
@@ -432,8 +435,14 @@ def sync_run_checkpoints(
     src_root = mirror_root if direction == "hydrate" else local_root
     dst_root = local_root if direction == "hydrate" else mirror_root
 
-    if src_root.exists() and dst_root.exists() and src_root.resolve() == dst_root.resolve():
-        raise ValueError("local_dir and mirror_dir must resolve to distinct directories")
+    src_resolved = src_root.resolve()
+    dst_resolved = dst_root.resolve()
+    if (
+        src_resolved == dst_resolved
+        or src_resolved in dst_resolved.parents
+        or dst_resolved in src_resolved.parents
+    ):
+        raise ValueError("local_dir and mirror_dir must be distinct and non-nested directories")
 
     dst_root.mkdir(parents=True, exist_ok=True)
 
@@ -475,13 +484,31 @@ def sync_run_checkpoints(
 
                 src_sha, src_size, src_data = _sha256_regular_file(src_file, max_file_bytes)
                 dst_file = dst_root / rel
+                # Refuse symlinks along any intermediate destination directory component
+                probe = dst_root
+                for part in Path(rel).parts[:-1]:
+                    probe = probe / part
+                    if probe.is_symlink():
+                        raise ValueError(f"Refusing symlinked destination directory during checkpoint sync: {probe}")
                 if dst_file.is_symlink():
                     raise ValueError(f"Refusing to overwrite symlinked destination file: {dst_file}")
                 if dst_file.exists():
-                    dst_sha, _, _ = _sha256_regular_file(dst_file, max_file_bytes)
-                    if dst_sha == src_sha:
+                    dst_stat = dst_file.lstat()
+                    if not stat.S_ISREG(dst_stat.st_mode):
+                        raise ValueError(f"Refusing to overwrite non-regular destination path: {dst_file}")
+                    if (
+                        direction == "hydrate"
+                        and suffix == ".jsonl"
+                        and not allow_jsonl_shrink
+                        and dst_stat.st_size > src_size
+                    ):
                         unchanged.append(rel)
                         continue
+                    if dst_stat.st_size <= max_file_bytes:
+                        dst_sha, _, _ = _sha256_regular_file(dst_file, max_file_bytes)
+                        if dst_sha == src_sha:
+                            unchanged.append(rel)
+                            continue
                 _atomic_write_bytes(dst_file, src_data)
                 copied_bytes += src_size
                 copied.append({"relative_path": rel, "sha256": src_sha, "bytes": src_size})

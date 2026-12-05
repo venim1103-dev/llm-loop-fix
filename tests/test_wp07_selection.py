@@ -520,3 +520,51 @@ def test_cli_select_development_and_confirm_repair_roundtrip(tmp_path: Path):
     assert len(conf_payload["report_sha256"]) == 64
     assert conf_payload["development_run_sha256"] == dev_run.sha256
     assert conf_payload["confirmation_run_sha256"] == conf_run.sha256
+
+
+def test_confirmation_rejects_clean_run_prompt_overlap():
+    dev_run = _make_run("development", 4, prefix="dev-overlap")
+    conf_run = _make_run("confirmation", 16, prefix="conf-overlap")
+    # Deliberately copy a prompt from development_run into clean_run
+    overlapping_clean_items = (
+        EvaluationItem(
+            item_id="clean-overlap-0",
+            source="toy:clean",
+            source_revision="1" * 40,
+            role="clean_reference",
+            prompt=dev_run.dataset.items[0].prompt,
+            reference_answer="42",
+            evaluator_id="math-verify",
+        ),
+    )
+    clean_run = EvaluationRunIdentity(DatasetManifest(overlapping_clean_items), dev_run.profile, "a" * 40)
+
+    dev_base = tuple(_make_record(dev_run, key=k, candidate_id="base", correct=False) for k in dev_run.expected_keys)
+    dev_cand = tuple(_make_record(dev_run, key=k, candidate_id="cand-1", correct=True) for k in dev_run.expected_keys)
+    selection = select_development_candidate(
+        dev_run,
+        dev_base,
+        baseline_candidate_id="base",
+        candidates=[(CandidateSelectionSpec("cand-1", 1.0), dev_cand)],
+    )
+    assert selection.outcome == "selected"
+
+    conf_base = tuple(_make_record(conf_run, key=k, candidate_id="base", correct=False) for k in conf_run.expected_keys)
+    conf_cand = tuple(_make_record(conf_run, key=k, candidate_id="cand-1", correct=True) for k in conf_run.expected_keys)
+    clean_base = tuple(_make_record(clean_run, key=k, candidate_id="base", correct=True) for k in clean_run.expected_keys)
+    clean_cand = tuple(_make_record(clean_run, key=k, candidate_id="cand-1", correct=True) for k in clean_run.expected_keys)
+
+    report = evaluate_confirmation_gate(
+        selection,
+        development_run=dev_run,
+        confirmation_run=conf_run,
+        confirmation_baseline_records=conf_base,
+        confirmation_candidate_records=conf_cand,
+        clean_run=clean_run,
+        clean_baseline_records=clean_base,
+        clean_candidate_records=clean_cand,
+        policy=ConfirmationPolicy(min_problems=16),
+    )
+    assert report.outcome == "validation_failed"
+    assert report.overlap_disjoint is False
+    assert "clean_preservation_prompt_overlap" in report.failure_reasons

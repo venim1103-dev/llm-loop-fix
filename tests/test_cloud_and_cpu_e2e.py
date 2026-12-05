@@ -253,6 +253,84 @@ def test_sync_run_checkpoints_hydrate_mirror_heavy_exclusion_and_symlink_refusal
     assert cli_res["record_type"] == "checkpoint_sync_receipt"
     assert receipt_out.is_file()
 
+    # Refuses nested local/mirror directories
+    with pytest.raises(ValueError, match="non-nested"):
+        sync_run_checkpoints(local_dir, local_dir / "nested_mirror", direction="mirror")
+    with pytest.raises(ValueError, match="non-nested"):
+        sync_run_checkpoints(mirror_dir / "nested_local", mirror_dir, direction="hydrate")
+
+    # Refuses symlinked intermediate destination parent directory
+    real_outside = tmp_path / "outside_dir"
+    real_outside.mkdir()
+    sym_dest_root = tmp_path / "sym_dest_root"
+    sym_dest_root.mkdir()
+    (sym_dest_root / "dev").symlink_to(real_outside)
+    with pytest.raises(ValueError, match="symlinked destination directory"):
+        sync_run_checkpoints(local_dir, sym_dest_root, direction="mirror")
+
+    # Hydrate preserves newer/larger local resumable .jsonl unless allow_jsonl_shrink=True
+    (fresh_local / "dev" / "base.graded.jsonl").write_text(
+        '{"ok":true}\n{"ok":true,"chunk":2}\n', encoding="utf-8"
+    )
+    hyd_protect = sync_run_checkpoints(fresh_local, mirror_dir, direction="hydrate")
+    assert "dev/base.graded.jsonl" in hyd_protect.unchanged_files
+    assert "chunk" in (fresh_local / "dev" / "base.graded.jsonl").read_text(encoding="utf-8")
+    hyd_force = sync_run_checkpoints(
+        fresh_local, mirror_dir, direction="hydrate", allow_jsonl_shrink=True
+    )
+    assert any(c["relative_path"] == "dev/base.graded.jsonl" for c in hyd_force.copied_files)
+    assert (fresh_local / "dev" / "base.graded.jsonl").read_text(encoding="utf-8") == '{"ok":true}\n'
+
+    # Oversized destination file is safely overwritten rather than failing size check
+    tiny_src = tmp_path / "tiny_src"
+    tiny_dst = tmp_path / "tiny_dst"
+    tiny_src.mkdir()
+    tiny_dst.mkdir()
+    (tiny_src / "state.json").write_text('{"v":2}\n', encoding="utf-8")
+    (tiny_dst / "state.json").write_bytes(b"X" * 4096)
+    res_over = sync_run_checkpoints(tiny_src, tiny_dst, direction="mirror", max_file_bytes=2048)
+    assert any(c["relative_path"] == "state.json" for c in res_over.copied_files)
+    assert (tiny_dst / "state.json").read_text(encoding="utf-8") == '{"v":2}\n'
+
+
+def test_load_local_transformers_model_v5_dtype_and_vlm_fallback(tmp_path: Path, monkeypatch):
+    import transformers
+    from llm_loop_fix.runner import load_local_transformers_model
+
+    calls: list[tuple[str, dict]] = []
+
+    class _DummyModel:
+        def __init__(self) -> None:
+            self.moved_to = None
+            self.eval_called = False
+
+        def to(self, device: str):
+            self.moved_to = device
+            return self
+
+        def eval(self):
+            self.eval_called = True
+            return self
+
+    dummy = _DummyModel()
+
+    def _fail_causal(path: str, **kwargs):
+        calls.append(("causal", dict(kwargs)))
+        raise ValueError("Unrecognized configuration class Qwen3_5Config")
+
+    def _ok_vlm(path: str, **kwargs):
+        calls.append(("vlm", dict(kwargs)))
+        return dummy
+
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", staticmethod(_fail_causal))
+    monkeypatch.setattr(transformers.AutoModelForImageTextToText, "from_pretrained", staticmethod(_ok_vlm))
+    loaded = load_local_transformers_model(tmp_path, torch_dtype="auto", device="cpu")
+    assert loaded is dummy
+    assert dummy.moved_to == "cpu"
+    assert dummy.eval_called is True
+    assert [name for name, _ in calls] == ["causal", "vlm"]
+    assert all("dtype" in kw and "torch_dtype" not in kw for _, kw in calls)
+
 
 def test_transformers_backend_profile_isolation_and_resumable_generation(tmp_path: Path):
     raw_train = _write_fake_gsm8k_train(tmp_path / "train.jsonl", count=30)

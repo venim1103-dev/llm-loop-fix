@@ -269,6 +269,10 @@ def export_mit_gsm8k_jsonl(
         existing_receipt = _read_json_object(rec_path)
         existing_bytes = _read_regular_bytes(out_path, _MAX_EXPORT_BYTES)
         existing_sha = hashlib.sha256(existing_bytes).hexdigest()
+        expected_source_kind = {
+            "github_jsonl": "github_mit_jsonl",
+            "hf_parquet": "hf_parquet",
+        }.get(source_mode)
         if (
             existing_receipt.get("record_type") == "mit_gsm8k_export_receipt"
             and existing_receipt.get("split") == split
@@ -276,6 +280,14 @@ def export_mit_gsm8k_jsonl(
             and existing_receipt.get("row_count") == target_rows
             and existing_receipt.get("output_jsonl_sha256") == existing_sha
             and (expected_output_sha256 is None or existing_sha == expected_output_sha256)
+            and (
+                expected_source_sha256 is None
+                or existing_receipt.get("source_sha256") == expected_source_sha256
+            )
+            and (
+                expected_source_kind is None
+                or existing_receipt.get("source_kind") == expected_source_kind
+            )
         ):
             return Gsm8kExportReceipt(
                 split=str(existing_receipt["split"]),

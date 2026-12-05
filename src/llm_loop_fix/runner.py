@@ -500,15 +500,53 @@ class _BoundTransformersCompletion:
     stop_reason: int | str | None
 
 
+def load_local_transformers_model(
+    model_path: str | Path,
+    *,
+    torch_dtype: Any = "auto",
+    device: str = "auto",
+) -> Any:
+    """Load a local CausalLM or VLM (e.g. Qwen3.5) with Transformers v5 dtype compatibility."""
+    import inspect
+    import torch
+    import transformers as _transformers
+    from transformers import AutoModelForCausalLM
+
+    if device not in ("auto", "cpu", "cuda"):
+        raise ValueError("device must be one of 'auto', 'cpu', or 'cuda'")
+    if device == "cuda" and not torch.cuda.is_available():
+        raise ValueError("Requested device='cuda' but CUDA is unavailable")
+    resolved_device = "cuda" if (device == "cuda" or (device == "auto" and torch.cuda.is_available())) else "cpu"
+
+    load_kwargs: dict[str, Any] = {
+        "local_files_only": True,
+        "trust_remote_code": False,
+    }
+    sig_params = inspect.signature(AutoModelForCausalLM.from_pretrained).parameters
+    major_ver = int(str(getattr(_transformers, "__version__", "0")).split(".", 1)[0] or "0")
+    if "dtype" in sig_params or major_ver >= 5:
+        load_kwargs["dtype"] = torch_dtype
+    else:
+        load_kwargs["torch_dtype"] = torch_dtype
+    try:
+        model = AutoModelForCausalLM.from_pretrained(os.fspath(model_path), **load_kwargs)
+    except ValueError:
+        from transformers import AutoModelForImageTextToText
+
+        model = AutoModelForImageTextToText.from_pretrained(os.fspath(model_path), **load_kwargs)
+    model.to(resolved_device)
+    model.eval()
+    return model
+
+
 def _build_default_transformers_batch_fn(
     model_path: Path,
     run_identity: EvaluationRunIdentity,
     *,
     device: str = "auto",
 ) -> Callable[[tuple[tuple[EvaluationItem, str, tuple[int, ...]], ...], dict[str, Any]], Sequence[VllmRequestOutput]]:
-    import inspect
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoTokenizer
 
     if device not in ("auto", "cpu", "cuda"):
         raise ValueError("device must be one of 'auto', 'cpu', or 'cuda'")
@@ -532,26 +570,7 @@ def _build_default_transformers_batch_fn(
         local_files_only=True,
         trust_remote_code=False,
     )
-    load_kwargs: dict[str, Any] = {
-        "local_files_only": True,
-        "trust_remote_code": False,
-    }
-    import transformers as _transformers
-
-    sig_params = inspect.signature(AutoModelForCausalLM.from_pretrained).parameters
-    major_ver = int(str(getattr(_transformers, "__version__", "0")).split(".", 1)[0] or "0")
-    if "dtype" in sig_params or major_ver >= 5:
-        load_kwargs["dtype"] = torch_dtype
-    else:
-        load_kwargs["torch_dtype"] = torch_dtype
-    try:
-        model = AutoModelForCausalLM.from_pretrained(os.fspath(model_path), **load_kwargs)
-    except ValueError:
-        from transformers import AutoModelForImageTextToText
-
-        model = AutoModelForImageTextToText.from_pretrained(os.fspath(model_path), **load_kwargs)
-    model.to(resolved_device)
-    model.eval()
+    model = load_local_transformers_model(model_path, torch_dtype=torch_dtype, device=resolved_device)
 
     pad_token_id = tokenizer.pad_token_id
     if pad_token_id is None:

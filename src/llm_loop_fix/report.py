@@ -1442,7 +1442,6 @@ def build_paired_comparison_report(
         _write_atomic_text(Path(output_md_path), md_text)
         md_path_str = str(output_md_path)
 
-    json_path_str: str | None = None
     receipt = PairedReportReceipt(
         run_sha256=run_identity.sha256,
         task=profile.task,
@@ -1465,25 +1464,4 @@ def build_paired_comparison_report(
     )
     if output_json_path is not None:
         _write_atomic_text(Path(output_json_path), receipt.to_json() + "\n")
-        json_path_str = str(output_json_path)
-
-    return PairedReportReceipt(
-        run_sha256=receipt.run_sha256,
-        task=receipt.task,
-        track=receipt.track,
-        baseline_candidate_id=receipt.baseline_candidate_id,
-        candidate_id=receipt.candidate_id,
-        paired_samples=receipt.paired_samples,
-        problem_count=receipt.problem_count,
-        baseline_accuracy=receipt.baseline_accuracy,
-        candidate_accuracy=receipt.candidate_accuracy,
-        net_accuracy_gain=receipt.net_accuracy_gain,
-        rescued=receipt.rescued,
-        regressed=receipt.regressed,
-        loops_resolved=receipt.loops_resolved,
-        new_loops=receipt.new_loops,
-        output_html_path=receipt.output_html_path,
-        output_html_sha256=receipt.output_html_sha256,
-        output_md_path=receipt.output_md_path,
-        output_json_path=json_path_str,
-    )
+    return receipt

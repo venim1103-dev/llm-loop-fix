@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import math
-from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Sequence
 import torch
 import torch.nn as nn
 
@@ -409,7 +409,7 @@ class NormMatchedControlResult:
 
     targeted_proposal_sha256: str
     control_proposal: "PatchProposal"
-    kind: Literal["orthogonal_random_direction", "random_columns"]
+    kind: Literal["orthogonal_random_direction", "random_direction", "random_columns"]
     seed: int
     norm_rel_tol: float
     target_stored_frobenius_norm: float
@@ -446,6 +446,30 @@ class NormMatchedControlResult:
 
 
 @torch.no_grad()
+def _stored_delta_stats(
+    weight: torch.Tensor,
+    direction: torch.Tensor,
+    columns: tuple[int, ...],
+    alpha: float,
+) -> tuple[float, int]:
+    """Return exact post-cast stored-dtype Frobenius delta norm and bitwise changed count without mutating weight."""
+    col_idx = torch.tensor(columns, dtype=torch.long, device=weight.device)
+    sub_orig = weight.detach().index_select(1, col_idx).cpu().contiguous()
+    sub_f32 = sub_orig.float()
+    u = direction.detach().float().cpu()
+    proj = torch.mv(sub_f32.t(), u)
+    edited_f32 = sub_f32 - float(alpha) * torch.outer(u, proj)
+    edited_stored = edited_f32.to(dtype=weight.dtype).contiguous()
+    delta = edited_stored.float() - sub_f32
+    frob_norm = float(torch.linalg.norm(delta.double()).item())
+    elem_bytes = sub_orig.element_size()
+    orig_bytes = sub_orig.reshape(-1).view(torch.uint8).reshape(-1, elem_bytes)
+    edit_bytes = edited_stored.reshape(-1).view(torch.uint8).reshape(-1, elem_bytes)
+    changed_entries = int((orig_bytes != edit_bytes).any(dim=1).sum().item())
+    return frob_norm, changed_entries
+
+
+@torch.no_grad()
 def _stored_delta_frob_norm(
     weight: torch.Tensor,
     direction: torch.Tensor,
@@ -453,15 +477,31 @@ def _stored_delta_frob_norm(
     alpha: float,
 ) -> float:
     """Compute exact post-cast stored-dtype Frobenius delta norm without mutating weight."""
-    col_idx = torch.tensor(columns, dtype=torch.long, device=weight.device)
-    sub_orig = weight.detach().index_select(1, col_idx).cpu()
-    sub_f32 = sub_orig.float()
-    u = direction.detach().float().cpu()
-    proj = torch.mv(sub_f32.t(), u)
-    edited_f32 = sub_f32 - float(alpha) * torch.outer(u, proj)
-    edited_stored = edited_f32.to(dtype=weight.dtype)
-    delta = edited_stored.float() - sub_f32
-    return float(torch.linalg.norm(delta.double()).item())
+    frob_norm, _ = _stored_delta_stats(weight, direction, columns, alpha)
+    return frob_norm
+
+
+@torch.no_grad()
+def _control_within_budget(
+    targets: Sequence,
+    weights: Dict[str, torch.Tensor],
+    alpha: float,
+    budget: Any,
+) -> bool:
+    """Verify calibrated control respects per-matrix relative norm and nonzero bitwise-change budgets."""
+    total_changed = 0
+    for target in targets:
+        weight = weights[target.parameter.name]
+        u = torch.tensor(target.direction, dtype=torch.float32, device="cpu")
+        delta_norm, changed = _stored_delta_stats(weight, u, target.columns, alpha)
+        if not math.isfinite(delta_norm) or changed <= 0:
+            return False
+        orig_norm = float(torch.linalg.vector_norm(weight.detach().cpu().double()).item())
+        rel = delta_norm / orig_norm if orig_norm > 0.0 else (0.0 if delta_norm == 0.0 else math.inf)
+        if not math.isfinite(rel) or rel > budget.max_matrix_relative_frobenius_change:
+            return False
+        total_changed += changed
+    return 0 < total_changed <= budget.max_bitwise_changed_entries
 
 
 @torch.no_grad()
@@ -747,6 +787,9 @@ def build_norm_matched_random_direction_control(
     for target in proposal.targets:
         layer_groups.setdefault(target.layer_idx, []).append(target)
 
+    control_kind: Literal["orthogonal_random_direction", "random_direction"] = (
+        "orthogonal_random_direction" if orthogonalize else "random_direction"
+    )
     best_attempt: Optional[tuple[float, float, NormMatchedControlResult]] = None
     for draw in range(1, max_draws + 1):
         layer_dirs: Dict[int, tuple[float, ...]] = {}
@@ -794,6 +837,8 @@ def build_norm_matched_random_direction_control(
 
         if ctrl_alpha <= 0.0 or ctrl_alpha > proposal.budget.max_alpha:
             continue
+        if not _control_within_budget(control_targets, weights, ctrl_alpha, proposal.budget):
+            continue
         candidate = PatchProposal(
             baseline=proposal.baseline,
             budget=proposal.budget,
@@ -804,7 +849,7 @@ def build_norm_matched_random_direction_control(
         result = NormMatchedControlResult(
             targeted_proposal_sha256=proposal.sha256,
             control_proposal=candidate,
-            kind="orthogonal_random_direction",
+            kind=control_kind,
             seed=seed,
             norm_rel_tol=float(norm_rel_tol),
             target_stored_frobenius_norm=total_target_norm,
@@ -865,6 +910,8 @@ def build_norm_matched_random_column_control(
             control_targets, weights, total_target_norm, proposal.budget.max_alpha
         )
         if cal_alpha <= 0.0 or cal_alpha > proposal.budget.max_alpha:
+            continue
+        if not _control_within_budget(control_targets, weights, cal_alpha, proposal.budget):
             continue
         ctrl_total, total_rel, per_mat = _evaluate_control_norm_errors(
             control_targets, weights, target_norms, total_target_norm, cal_alpha

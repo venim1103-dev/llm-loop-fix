@@ -225,6 +225,14 @@ ensure_admitted() {
     fi
 }
 
+telemetry_is_completed() {
+    local telem_path=$1
+    [[ -s "$telem_path" ]] || return 1
+    local status
+    status=$(read_json_field "$telem_path" "status" 2>/dev/null || printf '')
+    [[ "$status" == "completed" ]]
+}
+
 generate_and_grade_split() {
     local split_rel=$1
     local run_sha=$2
@@ -245,7 +253,7 @@ generate_and_grade_split() {
         vram_args+=(--enforce-eager)
     fi
 
-    if [[ ! -s "$raw_host" || ! -s "$telem_host" ]]; then
+    if [[ ! -s "$raw_host" ]] || ! telemetry_is_completed "$telem_host"; then
         printf '[WP07] NGC generate-records split=%s candidate=%s\n' "$split_rel" "$candidate_id"
         run_in_ngc "$host_model_dir" generate-records \
             --run-manifest "/run/$split_rel/run.json" \
@@ -259,23 +267,30 @@ generate_and_grade_split() {
             "${vram_args[@]}" \
             --output-jsonl "/run/$out_dir_rel/${candidate_id}.jsonl" \
             --telemetry-out "/run/$out_dir_rel/${candidate_id}.telemetry.json"
+        rm -f "$graded_host" "$summary_host"
     else
-        printf '[WP07] Reusing existing raw records: %s\n' "$raw_host"
+        printf '[WP07] Reusing completed raw records: %s\n' "$raw_host"
     fi
 
     if [[ ! -s "$graded_host" || ! -s "$summary_host" ]]; then
         printf '[WP07] CPU grade-records split=%s candidate=%s\n' "$split_rel" "$candidate_id"
-        run_cpu_cli grade-records \
-            --run-manifest "$RUN_DIR/$split_rel/run.json" \
-            --expected-run-sha256 "$run_sha" \
-            --expected-prompt-contexts "$RUN_DIR/$split_rel/prompts.json" \
-            --expected-prompt-contexts-sha256 "$prompts_sha" \
-            --candidate-id "$candidate_id" \
-            --generations "$raw_host" \
-            --output-jsonl "$graded_host" \
-            --summary-out "$summary_host" \
-            --envelope profile \
+        local grade_args=(
+            grade-records
+            --run-manifest "$RUN_DIR/$split_rel/run.json"
+            --expected-run-sha256 "$run_sha"
+            --expected-prompt-contexts "$RUN_DIR/$split_rel/prompts.json"
+            --expected-prompt-contexts-sha256 "$prompts_sha"
+            --candidate-id "$candidate_id"
+            --generations "$raw_host"
+            --output-jsonl "$graded_host"
+            --summary-out "$summary_host"
+            --envelope profile
             --allow-gsm8k-projection-bridge
+        )
+        if [[ -n "${WHITESPACE_TOKEN_IDS:-}" ]]; then
+            grade_args+=(--whitespace-token-ids "$WHITESPACE_TOKEN_IDS")
+        fi
+        run_cpu_cli "${grade_args[@]}"
     else
         printf '[WP07] Reusing existing graded records: %s\n' "$graded_host"
     fi
@@ -569,9 +584,11 @@ stage_select() {
         --expected-prompt-contexts "$SPLITS_DIR/development/prompts.json"
         --expected-prompt-contexts-sha256 "$dev_prompts_sha"
         --envelope profile
-        --allow-unavailable-tail-health
         --output-json "$SELECTION_JSON"
     )
+    if [[ -z "${WHITESPACE_TOKEN_IDS:-}" ]]; then
+        sel_args+=(--allow-unavailable-tail-health)
+    fi
     if [[ "$MEASURE_PPL" == "1" ]]; then
         local base_ppl
         base_ppl=$(read_json_field "$PPL_OUT_DIR/base.perplexity.json" "clean_perplexity")
@@ -672,9 +689,11 @@ stage_confirm() {
         --clean-prompt-contexts-sha256 "$clean_prompts_sha"
         --min-problems "$CONF_COUNT"
         --envelope profile
-        --allow-unavailable-tail-health
         --output-json "$CONFIRMATION_JSON"
     )
+    if [[ -z "${WHITESPACE_TOKEN_IDS:-}" ]]; then
+        conf_args+=(--allow-unavailable-tail-health)
+    fi
     if [[ "$MEASURE_PPL" == "1" ]]; then
         local base_ppl winner_ppl
         base_ppl=$(read_json_field "$PPL_OUT_DIR/base.perplexity.json" "clean_perplexity")

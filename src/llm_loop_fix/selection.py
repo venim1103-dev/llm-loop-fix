@@ -1155,7 +1155,8 @@ def evaluate_confirmation_gate(
             overlap_disjoint=False,
         )
     combined_manifest = DatasetManifest(development_run.dataset.items + confirmation_run.dataset.items)
-    max_cmp = max(100000, len(development_run.dataset.items) * len(confirmation_run.dataset.items))
+    n_combined = len(combined_manifest.items)
+    max_cmp = max(100000, n_combined * (n_combined - 1) // 2)
     overlap_audit = audit_dataset_overlaps(
         combined_manifest,
         near_duplicate_threshold=active_policy.near_duplicate_threshold,
@@ -1167,6 +1168,21 @@ def evaluate_confirmation_gate(
             reasons=("development_confirmation_prompt_overlap",),
             overlap_disjoint=False,
         )
+    if clean_run is not None:
+        clean_ids = {item.item_id for item in clean_run.dataset.items}
+        if clean_ids & (dev_ids | conf_ids):
+            return _build_report(
+                outcome="validation_failed",
+                reasons=("clean_preservation_item_id_overlap",),
+                overlap_disjoint=False,
+            )
+        clean_contents = {(item.prompt, item.messages) for item in clean_run.dataset.items}
+        if clean_contents & (dev_contents | conf_contents):
+            return _build_report(
+                outcome="validation_failed",
+                reasons=("clean_preservation_prompt_overlap",),
+                overlap_disjoint=False,
+            )
 
     # 2. Validate and pair confirmation baseline and candidate batches
     conf_contexts = confirmation_run.snapshot_prompt_contexts(confirmation_prompt_contexts, limits=limits)

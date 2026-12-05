@@ -687,12 +687,52 @@ def test_colab_notebook_nbformat_ast_hygiene_and_cli_flag_parity():
     for subcmd in invoked_cli_subcommands:
         assert f'"{subcmd}"' in cli_src, f"Notebook references unknown CLI subcommand: {subcmd}"
 
-    # Verify runner script syntax and presence of stage + render-report wiring.
+    # Verify upstream repo URL and pinned [evaluation] extra in Colab notebook.
+    assert "https://github.com/venim1103/llm-loop-fix.git" in all_source
+    assert "venim1103-dev" not in all_source
+    assert "[evaluation]" in all_source
+
+    # Verify runner script syntax, telemetry completion resume guard, runtime-label, and confirm wiring.
     assert _RUNNER_SCRIPT.is_file()
     runner_text = _RUNNER_SCRIPT.read_text(encoding="utf-8")
     assert "stage-wp01" in runner_text
     assert "render-report" in runner_text
     assert "pilot_comparison_report.html" in runner_text
     assert "discovery_comparison_report.html" in runner_text
+    assert "telemetry_is_completed" in runner_text
+    assert "--runtime-label" in runner_text
+    assert "confirm-repair" in runner_text
     bash_check = subprocess.run(["bash", "-n", str(_RUNNER_SCRIPT)], capture_output=True, text=True, check=False)
     assert bash_check.returncode == 0, bash_check.stderr
+
+    wp07_script = _REPO_ROOT / "scripts" / "run_wp07_discovery.sh"
+    wp07_text = wp07_script.read_text(encoding="utf-8")
+    assert "telemetry_is_completed" in wp07_text
+    wp07_check = subprocess.run(["bash", "-n", str(wp07_script)], capture_output=True, text=True, check=False)
+    assert wp07_check.returncode == 0, wp07_check.stderr
+
+
+def test_stage_wp01_refuses_unpinned_replay_reuse(tmp_path: Path):
+    base_bytes = b"SYNTHETIC_BASE_SHARD"
+    edit_bytes = b"SYNTHETIC_EDIT_NPZ"
+    manifest_bytes = json.dumps({"schema_version": 1, "changed_tensors": 2}).encode("utf-8")
+    base_dir = tmp_path / "base"
+    replay_dir = tmp_path / "replay"
+    artifacts_dir = tmp_path / "artifacts"
+    base_sha = _write_fake_base_checkpoint(base_dir, base_bytes)
+    artifacts_dir.mkdir(parents=True)
+    (artifacts_dir / "edit.npz").write_bytes(edit_bytes)
+    (artifacts_dir / "manifest.json").write_bytes(manifest_bytes)
+    replay_dir.mkdir(parents=True)
+    (replay_dir / WP01_BASE_SAFETENSORS_FILENAME).write_bytes(b"UNVERIFIED_REPLAY")
+
+    with pytest.raises(ValueError, match="expected_replay_sha256"):
+        stage_wp01_checkpoints(
+            base_dir=base_dir,
+            replay_dir=replay_dir,
+            artifacts_dir=artifacts_dir,
+            expected_base_sha256=base_sha,
+            expected_edit_sha256=hashlib.sha256(edit_bytes).hexdigest(),
+            expected_manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
+            expected_replay_sha256=None,
+        )

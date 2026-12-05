@@ -242,6 +242,44 @@ def test_write_wp07_budget_contract_and_cli_roundtrip(tmp_path: Path, monkeypatc
     assert parsed["planned_trial_arms"] == 6
     assert cli_budget.is_file()
 
+    # Container-free runtime_label works without ngc_image or devcontainer_json
+    native_budget = tmp_path / "native_budget.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "llm-loop-fix",
+            "write-discovery-budget",
+            "--train-splits-receipt",
+            str(splits_dir / "splits_receipt.json"),
+            "--clean-corpus-receipt",
+            str(clean_dir / "clean_corpus_receipt.json"),
+            "--export-receipt",
+            str(export_rec_path),
+            "--output-json",
+            str(native_budget),
+            "--runtime-label",
+            "native:strict-bf16:vllm:0.20.1",
+            "--alphas",
+            "0.5,1.0",
+        ],
+    )
+    cli.main()
+    native_parsed = json.loads(capsys.readouterr().out)
+    assert native_parsed["ngc_image"] is None
+    assert native_parsed["runtime_label"] == "native:strict-bf16:vllm:0.20.1"
+    assert native_budget.is_file()
+
+    # Refuses when neither ngc_image, devcontainer_json, nor runtime_label is given
+    with pytest.raises(ValueError, match="runtime_label"):
+        write_wp07_budget_contract(
+            train_splits_receipt_path=splits_dir / "splits_receipt.json",
+            clean_corpus_receipt_path=clean_dir / "clean_corpus_receipt.json",
+            export_receipt_path=export_rec_path,
+            output_path=tmp_path / "missing_runtime.json",
+            alphas=(0.5,),
+        )
+
 
 def test_assemble_and_compare_causal_controls_verdicts(tmp_path: Path, monkeypatch, capsys):
     raw_train = _write_fake_gsm8k_train(tmp_path / "raw_train.jsonl", count=60)

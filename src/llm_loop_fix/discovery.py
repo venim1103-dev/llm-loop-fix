@@ -71,7 +71,7 @@ class DiscoveryBudgetContract:
     """Prospective WP05-WP07 resource, split, grid, and cleanup contract."""
 
     experiment_id: str
-    ngc_image: str
+    ngc_image: str | None
     gpu_target: str
     gpu_memory_utilization: float | None
     enforce_eager: bool
@@ -96,6 +96,7 @@ class DiscoveryBudgetContract:
     max_wall_minutes_per_arm: int
     max_disk_gib: float
     retention_dir: str
+    runtime_label: str | None = None
     repair_acceptance_validated: bool = False
     schema_version: int = 1
     record_type: str = "wp07_discovery_budget_contract"
@@ -123,6 +124,7 @@ def write_wp07_budget_contract(
     control_seed: int = 0,
     ngc_image: str | None = None,
     devcontainer_json: str | Path | None = None,
+    runtime_label: str | None = None,
     experiment_id: str = "wp07-gsm8k-discovery",
     gpu_target: str = "RTX A3000 (12 GB VRAM, WSL2)",
     gpu_memory_utilization: float | None = 0.80,
@@ -163,12 +165,18 @@ def write_wp07_budget_contract(
     if len(ordered_alphas) != len(alphas):
         raise ValueError("Candidate alphas must be unique")
 
+    pinned_image: str | None = None
+    cleaned_runtime_label: str | None = None
+    if runtime_label is not None:
+        if type(runtime_label) is not str or not runtime_label.strip() or len(runtime_label.encode("utf-8")) > 256:
+            raise ValueError("runtime_label must be a nonempty UTF-8 string of at most 256 bytes")
+        cleaned_runtime_label = runtime_label.strip()
     if ngc_image is not None:
         pinned_image = _validate_ngc_image(ngc_image)
     elif devcontainer_json is not None:
         pinned_image = read_pinned_ngc_image(devcontainer_json)
-    else:
-        raise ValueError("Either ngc_image or devcontainer_json must be provided")
+    elif cleaned_runtime_label is None:
+        raise ValueError("Either ngc_image, devcontainer_json, or runtime_label must be provided")
 
     splits_rec = _read_json_object(train_splits_receipt_path)
     if splits_rec.get("record_type") != "prepared_gsm8k_train_splits":
@@ -231,6 +239,7 @@ def write_wp07_budget_contract(
     contract = DiscoveryBudgetContract(
         experiment_id=experiment_id.strip(),
         ngc_image=pinned_image,
+        runtime_label=cleaned_runtime_label,
         gpu_target=gpu_target.strip(),
         gpu_memory_utilization=float(gpu_memory_utilization) if gpu_memory_utilization is not None else None,
         enforce_eager=enforce_eager,
