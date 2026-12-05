@@ -10,7 +10,7 @@ Research prototype for training-free, gradient-free diagnosis and repair of smal
 | --- | --- |
 | [docs/REVIEW.md](docs/REVIEW.md) | Dated publication/log analysis (F01–F18), code reviews, and the [2026-12-04 deep project review](docs/REVIEW.md#10-deep-project-and-architecture-review-2026-12-04) (R01–R08) |
 | [docs/DESIGN.md](docs/DESIGN.md) | Revised scope, data/evaluation contracts, numerical invariants, and acceptance policy |
-| [docs/PLAN.md](docs/PLAN.md) | Work packages, dependency map, [live execution queue](docs/PLAN.md#4-immediate-implementation-queue), and dated receipts |
+| [docs/PLAN.md](docs/PLAN.md) | Work packages, dependency map, and [live execution queue](docs/PLAN.md#4-immediate-implementation-queue) (dated Sections 5+ archived verbatim in [docs/PLAN_HISTORY.md](docs/PLAN_HISTORY.md)) |
 
 ## Approach
 
@@ -147,17 +147,36 @@ stored-dtype clean-reference perplexity for preservation gating
 (`export_validated_checkpoint` and `run` remain disabled).
 
 For a turnkey 16×2 RTX A3000 pilot with automatic receipt chaining (zero manual
-SHA-256 copy-paste) and a prospective budget contract, use
+SHA-256 copy-paste) and a prospective budget contract, run the read-only WSL2
+preflight doctor ([scripts/wsl_gpu_doctor.sh](scripts/wsl_gpu_doctor.sh)) and
 [scripts/run_wp02a_pilot.sh](scripts/run_wp02a_pilot.sh):
 
 ```bash
+# 0. Verify Podman/Docker, cached NGC image, GPU VRAM, disk headroom, and CPU math-verify:
+bash scripts/wsl_gpu_doctor.sh --engine podman --base-model /path/to/Qwen3.5-0.8B
+
+# 1. Run the bounded 16x2 WP02a base vs. WP01 replay pilot:
 BASE_MODEL_DIR=/path/to/Qwen3.5-0.8B \
 REPLAY_MODEL_DIR=/path/to/qwen35-wp01-replay \
 ENGINE=podman \
 bash scripts/run_wp02a_pilot.sh all   # or step-by-step: export, prepare, admit, generate, grade, status
+
+# 2. Run the turnkey WP05-WP07 automatic discovery, norm-matched controls, and confirmation pipeline:
+BASE_MODEL_DIR=/path/to/Qwen3.5-0.8B \
+ENGINE=podman \
+bash scripts/run_wp07_discovery.sh all   # or: doctor, prepare, admit, localize, evaluate-dev, select, confirm, prune, status
 ```
 
-Live RTX A3000 admission and pilot execution remain pending.
+`run_wp07_discovery.sh` enforces disjoint MIT GSM8K train splits (`diagnostic`,
+`development`, `confirmation`) plus the quarantined 32-item MIT clean
+preservation corpus, serializes GPU evaluation on a single 12 GB RTX A3000
+(`--gpu-memory-utilization 0.80 --enforce-eager`), runs an automated
+targeted-vs-norm-matched-controls specificity report (`compare-causal-controls`),
+and safely prunes bulky unvalidated `.safetensors` trial shards once their
+evidence receipts are verified on disk (`prune-trial-checkpoint`, always
+preserving `trial_manifest.json` and the read-only base checkpoint). Live RTX
+A3000 admission, pilot, and discovery execution remain pending; validated export
+and CLI `run` remain disabled.
 
 ## Implementation Owners
 
@@ -168,6 +187,7 @@ The separate [replay utility](src/llm_loop_fix/replay.py) reconstructs the pinne
 | [records.py](src/llm_loop_fix/records.py) | Frozen run manifests, `BatchLimits`, and streaming JSONL record contracts |
 | [prepare.py](src/llm_loop_fix/prepare.py) | Deterministic MIT GSM8K pilot, disjoint train-split, and clean-reference corpus builder |
 | [pilot.py](src/llm_loop_fix/pilot.py) | Lock-safe MIT GSM8K exporter, prospective WP02a budget contract, and feasibility summarizer |
+| [discovery.py](src/llm_loop_fix/discovery.py) | Prospective WP05–WP07 discovery budget, candidate assembly, causal-control comparator, fail-closed trial pruner, and run summarizer |
 | [runner.py](src/llm_loop_fix/runner.py) | NGC runtime admission checks and resumable vLLM generation runner |
 | [detector.py](src/llm_loop_fix/detector.py) | Independent generation-health observations and calibrated spans |
 | [evaluation.py](src/llm_loop_fix/evaluation.py) | Pinned math grading and `grade-records` health+grading bridge |

@@ -23,6 +23,14 @@ from .records import (
     load_generation_records_jsonl,
     record_to_json,
 )
+from .discovery import (
+    CLEANUP_POLICIES,
+    assemble_development_candidates,
+    compare_causal_controls,
+    prune_trial_checkpoint,
+    summarize_wp07_discovery,
+    write_wp07_budget_contract,
+)
 from .pilot import (
     export_mit_gsm8k_jsonl,
     read_pinned_ngc_image,
@@ -449,6 +457,85 @@ def main() -> None:
     conf.add_argument("--require-clean-perplexity", action="store_true")
     conf.add_argument("--max-clean-perplexity-ratio", type=float, default=1.25)
     conf.add_argument("--output-json", help="Optional atomic output path for the ConfirmationReport JSON")
+
+    disc_budget = subparsers.add_parser(
+        "write-discovery-budget",
+        help="Write a prospective WP05-WP07 discovery budget contract bound to frozen train splits and clean corpus",
+    )
+    disc_budget.add_argument("--train-splits-receipt", required=True)
+    disc_budget.add_argument("--clean-corpus-receipt", required=True)
+    disc_budget.add_argument("--export-receipt", required=True)
+    disc_budget.add_argument("--output-json", required=True)
+    disc_budget.add_argument("--alphas", default="0.5,1.0,2.0")
+    disc_budget.add_argument("--top-k-matrices", type=int, default=2)
+    disc_budget.add_argument("--top-k-columns", type=int, default=64)
+    disc_budget.add_argument("--no-norm-matched-controls", action="store_true")
+    disc_budget.add_argument("--control-seed", type=int, default=0)
+    disc_budget.add_argument("--ngc-image")
+    disc_budget.add_argument("--devcontainer-json")
+    disc_budget.add_argument("--experiment-id", default="wp07-gsm8k-discovery")
+    disc_budget.add_argument("--gpu-target", default="RTX A3000 (12 GB VRAM, WSL2)")
+    disc_budget.add_argument("--gpu-memory-utilization", type=float, default=0.80)
+    disc_budget.add_argument("--no-enforce-eager", action="store_true")
+    disc_budget.add_argument("--cleanup-policy", choices=CLEANUP_POLICIES, default="prune_controls_immediately")
+    disc_budget.add_argument("--max-wall-minutes-per-arm", type=int, default=90)
+    disc_budget.add_argument("--max-disk-gib", type=float, default=10.0)
+    disc_budget.add_argument("--retention-dir", default=".runs/wp07/discovery")
+
+    asm_dev = subparsers.add_parser(
+        "assemble-dev-candidates",
+        help="Assemble verified targeted-arm candidate specs for select-development from trial receipt and graded JSONLs",
+    )
+    asm_dev.add_argument("--trial-receipt", required=True)
+    asm_dev.add_argument("--dev-generations-dir", required=True)
+    asm_dev.add_argument("--output-json", required=True)
+    asm_dev.add_argument("--perplexity-dir")
+    asm_dev.add_argument("--require-clean-perplexity", action="store_true")
+    asm_dev.add_argument("--expected-clean-run-sha256")
+
+    cmp_ctrl = subparsers.add_parser(
+        "compare-causal-controls",
+        help="Compare targeted trial arms against norm-matched random-direction and random-column controls",
+    )
+    cmp_ctrl.add_argument("--dev-run-manifest", required=True)
+    cmp_ctrl.add_argument("--expected-dev-run-sha256", required=True)
+    cmp_ctrl.add_argument("--baseline-generations", required=True)
+    cmp_ctrl.add_argument("--baseline-candidate-id", default="base")
+    cmp_ctrl.add_argument("--trial-receipt", required=True)
+    cmp_ctrl.add_argument("--dev-generations-dir", required=True)
+    cmp_ctrl.add_argument("--output-json", required=True)
+    cmp_ctrl.add_argument("--output-md")
+    cmp_ctrl.add_argument("--expected-prompt-contexts")
+    cmp_ctrl.add_argument("--expected-prompt-contexts-sha256")
+    cmp_ctrl.add_argument("--perplexity-dir")
+    cmp_ctrl.add_argument("--baseline-perplexity")
+    cmp_ctrl.add_argument("--expected-clean-run-sha256")
+    cmp_ctrl.add_argument("--selection-artifact")
+    cmp_ctrl.add_argument("--norm-rel-tol", type=float, default=0.02)
+    cmp_ctrl.add_argument("--envelope", choices=("strict", "profile"), default="profile")
+
+    prune = subparsers.add_parser(
+        "prune-trial-checkpoint",
+        help="Fail-closed post-grading cleanup of unvalidated trial .safetensors shards (preserves manifests & base)",
+    )
+    prune.add_argument("--trial-dir", required=True)
+    prune.add_argument("--require-evidence", action="append", required=True, help="Verified evidence receipt file required before pruning (repeatable)")
+    prune.add_argument("--protect-candidate-id", action="append", default=[], help="Candidate ID to keep unpruned (repeatable)")
+
+    sum_disc = subparsers.add_parser(
+        "summarize-discovery",
+        help="Generate consolidated JSON + Markdown WP05-WP07 discovery, causal-control, and confirmation summary",
+    )
+    sum_disc.add_argument("--budget-contract", required=True)
+    sum_disc.add_argument("--trial-receipt", required=True)
+    sum_disc.add_argument("--output-json", required=True)
+    sum_disc.add_argument("--output-md")
+    sum_disc.add_argument("--admission-receipt")
+    sum_disc.add_argument("--causal-report")
+    sum_disc.add_argument("--selection-artifact")
+    sum_disc.add_argument("--confirmation-report")
+    sum_disc.add_argument("--telemetry", action="append", default=[])
+    sum_disc.add_argument("--pruned-receipt", action="append", default=[])
 
     for cmd in ("diagnose", "run"):
         sub = subparsers.add_parser(cmd)
@@ -1000,6 +1087,111 @@ def main() -> None:
                 _write_json_atomic(args.output_json, output_text + "\n")
             print(output_text)
         except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "write-discovery-budget":
+        try:
+            raw_alphas = [part.strip() for part in args.alphas.split(",") if part.strip()]
+            if not raw_alphas:
+                raise ValueError("Expected at least one float in --alphas")
+            alphas = tuple(float(part) for part in raw_alphas)
+            contract = write_wp07_budget_contract(
+                train_splits_receipt_path=args.train_splits_receipt,
+                clean_corpus_receipt_path=args.clean_corpus_receipt,
+                export_receipt_path=args.export_receipt,
+                output_path=args.output_json,
+                alphas=alphas,
+                top_k_matrices=args.top_k_matrices,
+                top_k_columns=args.top_k_columns,
+                include_norm_matched_controls=not args.no_norm_matched_controls,
+                control_seed=args.control_seed,
+                ngc_image=args.ngc_image,
+                devcontainer_json=args.devcontainer_json,
+                experiment_id=args.experiment_id,
+                gpu_target=args.gpu_target,
+                gpu_memory_utilization=args.gpu_memory_utilization,
+                enforce_eager=not args.no_enforce_eager,
+                cleanup_policy=args.cleanup_policy,
+                max_wall_minutes_per_arm=args.max_wall_minutes_per_arm,
+                max_disk_gib=args.max_disk_gib,
+                retention_dir=args.retention_dir,
+            )
+            payload = contract.to_dict()
+            payload["contract_sha256"] = contract.sha256
+            print(json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "assemble-dev-candidates":
+        try:
+            specs = assemble_development_candidates(
+                trial_receipt_path=args.trial_receipt,
+                dev_generations_dir=args.dev_generations_dir,
+                output_json_path=args.output_json,
+                perplexity_dir=args.perplexity_dir,
+                require_clean_perplexity=args.require_clean_perplexity,
+                expected_clean_run_sha256=args.expected_clean_run_sha256,
+            )
+            print(json.dumps(specs, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "compare-causal-controls":
+        try:
+            report = compare_causal_controls(
+                dev_run_manifest_path=args.dev_run_manifest,
+                expected_dev_run_sha256=args.expected_dev_run_sha256,
+                baseline_generations_path=args.baseline_generations,
+                baseline_candidate_id=args.baseline_candidate_id,
+                trial_receipt_path=args.trial_receipt,
+                dev_generations_dir=args.dev_generations_dir,
+                output_json_path=args.output_json,
+                output_md_path=args.output_md,
+                expected_prompt_contexts_path=args.expected_prompt_contexts,
+                expected_prompt_contexts_sha256=args.expected_prompt_contexts_sha256,
+                perplexity_dir=args.perplexity_dir,
+                baseline_perplexity_path=args.baseline_perplexity,
+                expected_clean_run_sha256=args.expected_clean_run_sha256,
+                selection_artifact_path=args.selection_artifact,
+                norm_rel_tol=args.norm_rel_tol,
+                envelope=args.envelope,
+            )
+            print(json.dumps(report, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "prune-trial-checkpoint":
+        try:
+            receipt = prune_trial_checkpoint(
+                args.trial_dir,
+                required_evidence_paths=args.require_evidence,
+                protected_candidate_ids=args.protect_candidate_id,
+            )
+            print(json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "summarize-discovery":
+        try:
+            summary = summarize_wp07_discovery(
+                budget_contract_path=args.budget_contract,
+                trial_receipt_path=args.trial_receipt,
+                output_json_path=args.output_json,
+                output_md_path=args.output_md,
+                admission_receipt_path=args.admission_receipt,
+                causal_report_path=args.causal_report,
+                selection_artifact_path=args.selection_artifact,
+                confirmation_report_path=args.confirmation_report,
+                telemetry_paths=args.telemetry,
+                pruned_receipt_paths=args.pruned_receipt,
+            )
+            print(json.dumps(summary, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
             parser.error(str(error))
         return
 

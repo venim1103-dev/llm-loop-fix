@@ -272,7 +272,15 @@ force-push. A blocked push does not invalidate local work or authorize expansion
     `admit-runtime`; and receipt-chained two-environment runner
     `scripts/run_wp02a_pilot.sh` with Podman/Docker NGC isolation and CI
     `shellcheck`).
-  Increments 4–6 await full GitHub Actions CI verification on push
+  - **Increment 7:** added the turnkey WP05–WP07 automatic discovery,
+    norm-matched causal control, and confirmation kit (`discovery.py` +
+    `write-discovery-budget`, `assemble-dev-candidates`,
+    `compare-causal-controls`, `prune-trial-checkpoint`, `summarize-discovery`;
+    read-only WSL2 RTX A3000 preflight doctor `scripts/wsl_gpu_doctor.sh`;
+    staged runner `scripts/run_wp07_discovery.sh` with disk-safe post-grading
+    trial `.safetensors` pruning; CI ShellCheck/packaging checks; and verbatim
+    archival of historical `docs/PLAN.md` Sections 5+ to `docs/PLAN_HISTORY.md`).
+  Increments 4–7 await full GitHub Actions CI verification on push
   (sandbox only has bare stdlib Python without `torch`/`pytest`/`math-verify`).
   The [advisory pilot][harness-pilot] remains fixture-tested only;
   instruction-level controls still apply.
@@ -281,11 +289,12 @@ force-push. A blocked push does not invalidate local work or authorize expansion
   matched real-model behavioral reproduction, automatic discovery/causal utility,
   independent confirmation, and accepted-repair export do not pass. Validated
   export (`export_validated_checkpoint`) and CLI `run` remain disabled.
-- **Critical path (decoupled WP02a):** push Increments 4–6 for green CI, then
-  run the turnkey 16×2 RTX A3000 pilot via `scripts/run_wp02a_pilot.sh`
-  (`export` -> `prepare` -> `admit` -> `generate` -> `grade`) against local
-  `Qwen/Qwen3.5-0.8B` + WP01 replay inside the digest-pinned NGC vLLM
-  `26.05-py3` container (`--gpu-memory-utilization 0.80 --enforce-eager`).
+- **Critical path (decoupled WP02a -> WP05–WP07):** push Increments 4–7 for
+  green CI, run `scripts/wsl_gpu_doctor.sh`, execute the 16×2 RTX A3000 WP02a
+  pilot via `scripts/run_wp02a_pilot.sh`, and then run the staged WP05–WP07
+  discovery & confirmation workflow via `scripts/run_wp07_discovery.sh` against
+  local `Qwen/Qwen3.5-0.8B` inside the digest-pinned NGC vLLM `26.05-py3`
+  container (`--gpu-memory-utilization 0.80 --enforce-eager`).
 - **Decoupled external blockers:** MATH-500 (**WP02b**, missing explicit card
   license / upstream competition rights) and IFEval (**WP02c**, NLTK `punkt_tab`
   and `langdetect` rights / checker kwargs) no longer block the WP02a GSM8K

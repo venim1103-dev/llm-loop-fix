@@ -64,7 +64,7 @@ jobs:
         run: >-
           python .github/scripts/run_with_annotations.py
           --title "Shellcheck (Python ${{ matrix.python }})" --
-          shellcheck .devcontainer/prepare-build.sh .devcontainer/gpu-ngc/check.sh scripts/run_wp02a_pilot.sh
+          shellcheck .devcontainer/prepare-build.sh .devcontainer/gpu-ngc/check.sh scripts/run_wp02a_pilot.sh scripts/wsl_gpu_doctor.sh scripts/run_wp07_discovery.sh
       - name: Offline Tiny-Model Smoke
         run: >-
           python .github/scripts/run_with_annotations.py
@@ -107,6 +107,7 @@ jobs:
               assert "llm_loop_fix/runner.py" in names
               assert "llm_loop_fix/prepare.py" in names
               assert "llm_loop_fix/pilot.py" in names
+              assert "llm_loop_fix/discovery.py" in names
               assert "llm_loop_fix/selection.py" in names
               assert "llm_loop_fix/cli.py" in names
           with tarfile.open(sdists[0], "r:gz") as tf:
@@ -115,6 +116,7 @@ jobs:
               assert any(m.endswith("src/llm_loop_fix/runner.py") for m in members)
               assert any(m.endswith("src/llm_loop_fix/prepare.py") for m in members)
               assert any(m.endswith("src/llm_loop_fix/pilot.py") for m in members)
+              assert any(m.endswith("src/llm_loop_fix/discovery.py") for m in members)
               assert any(m.endswith("src/llm_loop_fix/selection.py") for m in members)
           print("Verified artifacts:", wheels[0].name, sdists[0].name)
           '
@@ -142,28 +144,40 @@ jobs:
             /tmp/wheel-smoke/bin/llm-loop-fix localize-candidates --help
             /tmp/wheel-smoke/bin/llm-loop-fix select-development --help
             /tmp/wheel-smoke/bin/llm-loop-fix confirm-repair --help
+            /tmp/wheel-smoke/bin/llm-loop-fix write-discovery-budget --help
+            /tmp/wheel-smoke/bin/llm-loop-fix assemble-dev-candidates --help
+            /tmp/wheel-smoke/bin/llm-loop-fix compare-causal-controls --help
+            /tmp/wheel-smoke/bin/llm-loop-fix prune-trial-checkpoint --help
+            /tmp/wheel-smoke/bin/llm-loop-fix summarize-discovery --help
             /tmp/wheel-smoke/bin/python -c '
           import llm_loop_fix
           from llm_loop_fix import (
               BUILTIN_MIT_CLEAN_ITEMS,
+              CLEANUP_POLICIES,
               TRIAL_CHECKPOINT_SCHEMA,
               BatchLimits,
               admit_ngc_runtime,
+              assemble_development_candidates,
               build_trial_candidate_grid,
+              compare_causal_controls,
               evaluate_confirmation_gate,
               export_mit_gsm8k_jsonl,
               grade_and_observe_batch,
               materialize_trial_checkpoint,
               prepare_clean_corpus,
               prepare_gsm8k_pilot,
+              prune_trial_checkpoint,
               run_resumable_generation,
               select_development_candidate,
               summarize_wp02a_pilot,
+              summarize_wp07_discovery,
               write_wp02a_budget_contract,
+              write_wp07_budget_contract,
           )
           assert llm_loop_fix.__file__.startswith("/tmp/wheel-smoke/")
           assert BatchLimits.strict_default().max_samples == 16
           assert len(BUILTIN_MIT_CLEAN_ITEMS) == 32
+          assert len(CLEANUP_POLICIES) == 3
           assert TRIAL_CHECKPOINT_SCHEMA == "llm-loop-fix/unvalidated-trial-checkpoint/1"
           print("Wheel smoke passed:", llm_loop_fix.__file__)
           '

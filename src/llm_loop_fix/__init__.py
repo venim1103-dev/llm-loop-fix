@@ -4,8 +4,17 @@ from importlib import import_module as _import_module
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from . import detector as detector, evaluation as evaluation, localize as localize, manifest as manifest, patch as patch, prepare as prepare, probe as probe, records as records, runner as runner, selection as selection, verify as verify
+    from . import detector as detector, discovery as discovery, evaluation as evaluation, localize as localize, manifest as manifest, patch as patch, pilot as pilot, prepare as prepare, probe as probe, records as records, runner as runner, selection as selection, verify as verify
     from .detector import LoopAnalysis, detect_loop_onset
+    from .discovery import (
+        CLEANUP_POLICIES,
+        DiscoveryBudgetContract,
+        assemble_development_candidates,
+        compare_causal_controls,
+        prune_trial_checkpoint,
+        summarize_wp07_discovery,
+        write_wp07_budget_contract,
+    )
     from .evaluation import grade_and_observe_batch, summarize_graded_batch
     from .localize import (
         CulpritMatrix,
@@ -167,6 +176,13 @@ __all__ = [
     "read_pinned_ngc_image",
     "write_wp02a_budget_contract",
     "summarize_wp02a_pilot",
+    "CLEANUP_POLICIES",
+    "DiscoveryBudgetContract",
+    "write_wp07_budget_contract",
+    "assemble_development_candidates",
+    "compare_causal_controls",
+    "prune_trial_checkpoint",
+    "summarize_wp07_discovery",
 ]
 
 _EXPORT_MODULES = {
@@ -251,6 +267,13 @@ _EXPORT_MODULES = {
     "read_pinned_ngc_image": "pilot",
     "write_wp02a_budget_contract": "pilot",
     "summarize_wp02a_pilot": "pilot",
+    "CLEANUP_POLICIES": "discovery",
+    "DiscoveryBudgetContract": "discovery",
+    "write_wp07_budget_contract": "discovery",
+    "assemble_development_candidates": "discovery",
+    "compare_causal_controls": "discovery",
+    "prune_trial_checkpoint": "discovery",
+    "summarize_wp07_discovery": "discovery",
 }
 _SUBMODULES = frozenset(_EXPORT_MODULES.values())
 
