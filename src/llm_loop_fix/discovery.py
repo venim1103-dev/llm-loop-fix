@@ -189,13 +189,24 @@ def write_wp07_budget_contract(
         raise ValueError("Export receipt must declare MIT license")
 
     train_sha = _validate_sha256(export_rec.get("output_jsonl_sha256"), "export.output_jsonl_sha256")
-    if splits_rec.get("source_jsonl_sha256") != train_sha:
-        raise ValueError("Train splits receipt source_jsonl_sha256 does not match export receipt")
+    export_rows = export_rec.get("row_count")
+    if type(export_rows) is not int or export_rows < 1:
+        raise ValueError("Export receipt must declare a positive integer row_count")
+    if splits_rec.get("source_rows_total") != export_rows:
+        raise ValueError("Train splits receipt source_rows_total does not match export receipt row_count")
 
-    diag_art = splits_rec["diagnostic"]
-    dev_art = splits_rec["development"]
-    conf_art = splits_rec["confirmation"]
-    clean_art = clean_rec["artifact"]
+    artifacts = splits_rec.get("artifacts")
+    if not isinstance(artifacts, dict):
+        raise ValueError("Train splits receipt must contain an 'artifacts' mapping")
+    for role in ("diagnostic", "development", "confirmation"):
+        if not isinstance(artifacts.get(role), dict):
+            raise ValueError(f"Train splits receipt missing '{role}' artifact entry")
+    diag_art = artifacts["diagnostic"]
+    dev_art = artifacts["development"]
+    conf_art = artifacts["confirmation"]
+    clean_art = clean_rec.get("artifact")
+    if not isinstance(clean_art, dict):
+        raise ValueError("Clean corpus receipt must contain an 'artifact' mapping")
 
     diag_sha = _validate_sha256(diag_art.get("run_sha256"), "diagnostic.run_sha256")
     dev_sha = _validate_sha256(dev_art.get("run_sha256"), "development.run_sha256")
@@ -206,7 +217,10 @@ def write_wp07_budget_contract(
     dev_n = int(dev_art["item_count"])
     conf_n = int(conf_art["item_count"])
     clean_n = int(clean_art["item_count"])
-    samples_per_item = int(dev_art["samples_per_item"])
+    dev_samples_total = int(dev_art["sample_count"])
+    if dev_n < 1 or dev_samples_total < dev_n or dev_samples_total % dev_n != 0:
+        raise ValueError("Development split artifact has inconsistent item_count/sample_count")
+    samples_per_item = dev_samples_total // dev_n
     if conf_n < 16:
         raise ValueError("Confirmation split requires at least 16 problems for calibrated WP07 confirmation")
 
@@ -395,6 +409,10 @@ def _evaluate_arm_against_baseline(
         expected_keys=dev_run.expected_keys,
     )
     paired = _summarize_paired_batch(pairs)
+    if not paired["quality_complete"]:
+        raise ValueError(
+            f"Candidate '{candidate_id}' has incomplete or incomparable quality grading against baseline"
+        )
     base_rep_rate, base_cap_rate = _repetition_and_cap_rates(baseline_records)
     cand_rep_rate, cand_cap_rate = _repetition_and_cap_rates(validated_arm)
 
@@ -404,15 +422,15 @@ def _evaluate_arm_against_baseline(
 
     return {
         "candidate_id": candidate_id,
-        "paired_records": paired["paired_records"],
-        "base_accuracy": paired["base_accuracy"],
+        "paired_records": paired["paired_samples"],
+        "base_accuracy": paired["baseline_accuracy"],
         "candidate_accuracy": paired["candidate_accuracy"],
         "net_accuracy_gain": paired["net_accuracy_gain"],
         "rescued": paired["rescued"],
         "regressed": paired["regressed"],
         "net_rescued": paired["rescued"] - paired["regressed"],
         "correctness_regression_rate": paired["correctness_regression_rate"],
-        "usability_regressions": paired["usability_regressions"],
+        "usability_regressions": paired["usable_regressions"],
         "new_tail_degenerations": paired["new_tail_degenerations"],
         "base_literal_repetition_rate": base_rep_rate,
         "candidate_literal_repetition_rate": cand_rep_rate,

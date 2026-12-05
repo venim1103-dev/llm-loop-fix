@@ -48,7 +48,7 @@ DATA_DIR="$RUN_DIR/data"
 GSM8K_TRAIN_JSONL="$DATA_DIR/gsm8k_train.jsonl"
 EXPORT_RECEIPT="$DATA_DIR/gsm8k_train.export_receipt.json"
 SPLITS_DIR="$RUN_DIR/splits"
-SPLITS_RECEIPT="$SPLITS_DIR/train_splits_receipt.json"
+SPLITS_RECEIPT="$SPLITS_DIR/splits_receipt.json"
 CLEAN_DIR="$RUN_DIR/clean_reference"
 CLEAN_RECEIPT="$CLEAN_DIR/clean_corpus_receipt.json"
 BUDGET_CONTRACT="$RUN_DIR/wp07_budget_contract.json"
@@ -404,8 +404,8 @@ stage_localize() {
     ensure_admitted
 
     local diag_sha diag_prompts_sha
-    diag_sha=$(read_json_field "$SPLITS_RECEIPT" "diagnostic.run_sha256")
-    diag_prompts_sha=$(read_json_field "$SPLITS_RECEIPT" "diagnostic.prompts_sha256")
+    diag_sha=$(read_json_field "$SPLITS_RECEIPT" "artifacts.diagnostic.run_sha256")
+    diag_prompts_sha=$(read_json_field "$SPLITS_RECEIPT" "artifacts.diagnostic.prompts_sha256")
 
     generate_and_grade_split "splits/diagnostic" "$diag_sha" "$diag_prompts_sha" "$BASE_MODEL_DIR" "base" "diag"
 
@@ -499,8 +499,8 @@ stage_evaluate_dev() {
     fi
 
     local dev_sha dev_prompts_sha
-    dev_sha=$(read_json_field "$SPLITS_RECEIPT" "development.run_sha256")
-    dev_prompts_sha=$(read_json_field "$SPLITS_RECEIPT" "development.prompts_sha256")
+    dev_sha=$(read_json_field "$SPLITS_RECEIPT" "artifacts.development.run_sha256")
+    dev_prompts_sha=$(read_json_field "$SPLITS_RECEIPT" "artifacts.development.prompts_sha256")
 
     # Evaluate immutable baseline once
     generate_and_grade_split "splits/development" "$dev_sha" "$dev_prompts_sha" "$BASE_MODEL_DIR" "base" "dev"
@@ -539,8 +539,8 @@ stage_select() {
     fi
 
     local dev_sha dev_prompts_sha clean_sha
-    dev_sha=$(read_json_field "$SPLITS_RECEIPT" "development.run_sha256")
-    dev_prompts_sha=$(read_json_field "$SPLITS_RECEIPT" "development.prompts_sha256")
+    dev_sha=$(read_json_field "$SPLITS_RECEIPT" "artifacts.development.run_sha256")
+    dev_prompts_sha=$(read_json_field "$SPLITS_RECEIPT" "artifacts.development.prompts_sha256")
     clean_sha=$(read_json_field "$CLEAN_RECEIPT" "artifact.run_sha256")
 
     local asm_args=(
@@ -638,9 +638,9 @@ stage_confirm() {
     local winner_id sel_sha dev_sha conf_sha conf_prompts_sha clean_sha clean_prompts_sha
     winner_id=$(read_json_field "$SELECTION_JSON" "selected_candidate_id")
     sel_sha=$(read_json_field "$SELECTION_JSON" "artifact_sha256")
-    dev_sha=$(read_json_field "$SPLITS_RECEIPT" "development.run_sha256")
-    conf_sha=$(read_json_field "$SPLITS_RECEIPT" "confirmation.run_sha256")
-    conf_prompts_sha=$(read_json_field "$SPLITS_RECEIPT" "confirmation.prompts_sha256")
+    dev_sha=$(read_json_field "$SPLITS_RECEIPT" "artifacts.development.run_sha256")
+    conf_sha=$(read_json_field "$SPLITS_RECEIPT" "artifacts.confirmation.run_sha256")
+    conf_prompts_sha=$(read_json_field "$SPLITS_RECEIPT" "artifacts.confirmation.prompts_sha256")
     clean_sha=$(read_json_field "$CLEAN_RECEIPT" "artifact.run_sha256")
     clean_prompts_sha=$(read_json_field "$CLEAN_RECEIPT" "artifact.prompts_sha256")
 

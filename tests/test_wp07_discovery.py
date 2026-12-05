@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -9,7 +10,7 @@ import sys
 import pytest
 
 from llm_loop_fix import cli
-from llm_loop_fix.detector import RepetitionObservation
+from llm_loop_fix.detector import observe_generation_health
 from llm_loop_fix.discovery import (
     TRIAL_CHECKPOINT_SCHEMA_ID,
     assemble_development_candidates,
@@ -22,7 +23,6 @@ from llm_loop_fix.pilot import _digest_dict, export_mit_gsm8k_jsonl
 from llm_loop_fix.prepare import prepare_clean_corpus, prepare_gsm8k_train_splits
 from llm_loop_fix.records import (
     EvaluationRunIdentity,
-    GenerationHealth,
     GenerationRecord,
     QualityObservation,
     SampleKey,
@@ -63,51 +63,44 @@ def _make_graded_jsonl(
         is_ok = correct_flags[item.item_id]
         is_loop = loop_flags.get(item.item_id, False)
         for s_idx in range(run.profile.samples_per_item):
-            rep = RepetitionObservation(
-                status="complete",
-                spec_sha256="a" * 64,
-                token_count=4,
-                spans=((0, 4, 2, 2),) if is_loop else (),
-                first_onset_token=0 if is_loop else None,
-                repeated_token_count=4 if is_loop else 0,
-                repeated_token_ratio=1.0 if is_loop else 0.0,
-                recovered_after_onset=False,
-            )
-            health = GenerationHealth(
-                observation_version="finish-thinking-patterns-v2",
-                cap_hit=is_loop,
-                thinking="closed" if not is_loop else "unclosed",
-                repetition=rep,
-                tail_degeneration_detected=False,
-            )
             quality = QualityObservation(
-                extraction_version=run.profile.extraction_version,
-                grader_id=f"{run.profile.grader}@{run.profile.grader_version}",
+                extractor_id="source-boxed-v1",
+                grader_id=f"{run.profile.grader}-{run.profile.grader_version}",
                 extracted_answer=item.reference_answer if is_ok else "99999",
                 usability="usable",
                 correctness=is_ok,
-                status="graded",
+                grader_status="graded",
             )
-            rec = GenerationRecord(
+            gen_tokens = (
+                (10, 11, 12) * 4
+                if is_loop
+                else (10, 11, 12, run.profile.eos_token_ids[0])
+            )
+            base_rec = GenerationRecord(
                 experiment_id=run.sha256,
                 candidate_id=candidate_id,
                 profile_id=run.profile.sha256,
                 key=SampleKey(item.item_id, s_idx, run.profile.sampling_seed + s_idx),
                 prompt_tokens=len(p_ids),
-                generated_token_ids=(10, 11, 12, run.profile.eos_token_ids[0]),
+                generated_token_ids=gen_tokens,
                 generated_text=(
                     f"done</think>\\boxed{{{item.reference_answer}}}"
                     if is_ok
-                    else "wrong</think>\\boxed{99999}"
+                    else ("looping forever" if is_loop else "wrong</think>\\boxed{99999}")
                 ),
                 finish_reason="length" if is_loop else "stop",
                 thinking_open_from_prompt=open_think,
                 prompt_token_ids=p_ids,
                 backend_finish_reason="length" if is_loop else "stop",
                 backend_stop_reason=None if is_loop else run.profile.eos_token_ids[0],
-                health=health,
                 quality=quality,
             )
+            health = observe_generation_health(
+                base_rec,
+                thinking_required=run.profile.thinking,
+                profile=run.profile,
+            )
+            rec = replace(base_rec, health=health)
             lines.append(record_to_json(rec))
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -198,7 +191,7 @@ def test_write_wp07_budget_contract_and_cli_roundtrip(tmp_path: Path, monkeypatc
     )
     budget_out = tmp_path / "wp07_budget_contract.json"
     contract = write_wp07_budget_contract(
-        train_splits_receipt_path=splits_dir / "train_splits_receipt.json",
+        train_splits_receipt_path=splits_dir / "splits_receipt.json",
         clean_corpus_receipt_path=clean_dir / "clean_corpus_receipt.json",
         export_receipt_path=export_rec_path,
         output_path=budget_out,
@@ -214,7 +207,7 @@ def test_write_wp07_budget_contract_and_cli_roundtrip(tmp_path: Path, monkeypatc
     # Refuses alpha > 6.0 (exceeds PatchBudget envelope)
     with pytest.raises(ValueError, match="alphas"):
         write_wp07_budget_contract(
-            train_splits_receipt_path=splits_dir / "train_splits_receipt.json",
+            train_splits_receipt_path=splits_dir / "splits_receipt.json",
             clean_corpus_receipt_path=clean_dir / "clean_corpus_receipt.json",
             export_receipt_path=export_rec_path,
             output_path=tmp_path / "bad_budget.json",
@@ -231,7 +224,7 @@ def test_write_wp07_budget_contract_and_cli_roundtrip(tmp_path: Path, monkeypatc
             "llm-loop-fix",
             "write-discovery-budget",
             "--train-splits-receipt",
-            str(splits_dir / "train_splits_receipt.json"),
+            str(splits_dir / "splits_receipt.json"),
             "--clean-corpus-receipt",
             str(clean_dir / "clean_corpus_receipt.json"),
             "--export-receipt",
@@ -263,7 +256,7 @@ def test_assemble_and_compare_causal_controls_verdicts(tmp_path: Path, monkeypat
         samples_per_item=1,
         seed=0,
     )
-    dev_art = splits_rec.development
+    dev_art = splits_rec.artifacts["development"]
     dev_run = EvaluationRunIdentity.from_json(
         Path(dev_art.run_path).read_text(encoding="utf-8"),
         expected_sha256=dev_art.run_sha256,
@@ -345,7 +338,7 @@ def test_assemble_and_compare_causal_controls_verdicts(tmp_path: Path, monkeypat
         "record_type": "trial_candidate_grid_receipt",
         "repair_acceptance_validated": False,
         "outcome": "materialized",
-        "diagnostic_run_sha256": splits_rec.diagnostic.run_sha256,
+        "diagnostic_run_sha256": splits_rec.artifacts["diagnostic"].run_sha256,
         "candidates": [
             {"candidate_id": "targeted_a1", "arm": "targeted", "alpha": 1.0, "proposal_sha256": "1" * 64, "stored_delta_frobenius_norm": 0.50},
             {"candidate_id": "ctrl_dir_a1", "arm": "random_direction_control", "alpha": 1.0, "proposal_sha256": "2" * 64, "stored_delta_frobenius_norm": 0.501, "control_metrics": {"total_relative_error": 0.002}},
