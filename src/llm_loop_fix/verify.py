@@ -1412,8 +1412,8 @@ def build_trial_candidate_grid(
         raise ValueError("control_seed must be a nonnegative integer")
     if not alphas or len(alphas) > 16:
         raise ValueError("alphas must contain between 1 and 16 positive floats")
-    if any(isinstance(a, bool) or not isinstance(a, (int, float)) or not math.isfinite(a) or float(a) <= 0.0 for a in alphas):
-        raise ValueError("All candidate alphas must be finite positive floats")
+    if any(isinstance(a, bool) or not isinstance(a, (int, float)) or not math.isfinite(a) or not (0.0 < float(a) <= 6.0) for a in alphas):
+        raise ValueError("All candidate alphas must be finite floats in (0, 6]")
     ordered_alphas = tuple(sorted(set(float(a) for a in alphas)))
     if len(ordered_alphas) != len(alphas):
         raise ValueError("Candidate alphas must be unique")
@@ -1495,10 +1495,10 @@ def build_trial_candidate_grid(
         if probe_budget is not None
         else ProbeCaptureBudget(
             max_sequences=max(16, len(observed_records)),
-            max_sequence_length=max(64, max_seq_len),
-            max_tokens_per_span=max(256, max_seq_len),
+            max_sequence_tokens=max(64, max_seq_len),
             max_total_tokens=max(512, total_tokens),
-            max_activation_bytes=max(8192, total_tokens * 65536),
+            max_summary_elements=max(65536, len(observed_records) * 1024 * 1024),
+            max_reduction_elements=max(262144, total_tokens * 1024 * 1024),
         )
     )
     activations = collect_recorded_contrastive_activations(
@@ -1520,14 +1520,13 @@ def build_trial_candidate_grid(
         return _emit_abstained(localization.abstention_reason or "localization_abstained")
 
     baseline = capture_model_baseline(model)
-    max_alpha = max(ordered_alphas)
     effective_patch_budget = (
         patch_budget
         if patch_budget is not None
         else PatchBudget(
-            max_alpha=max(max_alpha, 10.0),
+            max_alpha=6.0,
             max_matrices=max(top_k_matrices, 4),
-            max_columns_per_matrix=max(top_k_columns, 128),
+            max_distinct_layers=max(top_k_matrices, 4),
             max_touched_entries=max(1024 * 1024, top_k_matrices * top_k_columns * 16384),
             max_bitwise_changed_entries=max(1024 * 1024, top_k_matrices * top_k_columns * 16384),
             max_matrix_relative_frobenius_change=1.0,
