@@ -1,7 +1,7 @@
 """Contrastive activation and layer input probing via PyTorch forward hooks."""
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Literal, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 import torch
 import torch.nn as nn
 
@@ -152,8 +152,10 @@ def generated_span_activation_bounds(
     return start, end
 
 
-def find_transformer_layers(model: nn.Module) -> List[nn.Module]:
+def find_transformer_layers(model: nn.Module, *, allow_fallback: bool = True) -> List[nn.Module]:
     """Locate the sequential list of transformer decoder blocks across common architectures."""
+    if type(allow_fallback) is not bool:
+        raise ValueError("allow_fallback must be a boolean")
     paths = [
         "model.language_model.layers",
         "language_model.layers",
@@ -185,7 +187,9 @@ def find_transformer_layers(model: nn.Module) -> List[nn.Module]:
 
     if declared_qwen:
         raise ValueError("Declared Qwen3.5 text stack is missing or incompatible")
-    # Fallback: find the first ModuleList inside the model
+    if not allow_fallback:
+        raise ValueError("Could not locate a recognized transformer layer list without fallback.")
+    # Legacy fallback: find the first ModuleList inside the model
     for module in model.modules():
         if isinstance(module, nn.ModuleList) and len(module) > 0:
             return list(module)
@@ -195,9 +199,11 @@ def find_transformer_layers(model: nn.Module) -> List[nn.Module]:
 def find_output_projections(
     model: nn.Module,
     target_suffixes: Tuple[str, ...] = ("down_proj", "o_proj", "c_proj", "out_proj"),
+    *,
+    allow_fallback: bool = True,
 ) -> Dict[str, Tuple[int, nn.Linear]]:
     """Return mapping of `module_name -> (layer_idx, nn.Linear)` for residual-writing matrices."""
-    layers = find_transformer_layers(model)
+    layers = find_transformer_layers(model, allow_fallback=allow_fallback)
     canonical_names = {id(module): name for name, module in model.named_modules()}
 
     results: Dict[str, Tuple[int, nn.Linear]] = {}
@@ -454,18 +460,26 @@ def collect_recorded_contrastive_activations(
     target_projections: Optional[Sequence[str]] = None,
     prompt_balanced: bool = True,
     capture_budget: ProbeCaptureBudget | None = None,
+    include_post_recovery_clean: bool = False,
+    balance_by: Literal["item", "sample"] = "item",
 ) -> TrajectoryActivations:
     """Reduce declared recorded spans; optional work bounds do not authenticate a run.
 
     Consumes persisted `GenerationRecord.health.repetition.spans` directly rather than
     recomputing repetition labels, maps spans under an explicit position convention,
-    and hooks only requested layers and output projections. Prompt balancing gives
-    each record unit weight, not each problem or an independently validated sample set.
+    and hooks only requested layers and output projections (refusing arbitrary fallback
+    ModuleList discovery). When `prompt_balanced=True`, `balance_by="item"` weights each
+    contributing problem (`item_id`) equally across its samples; `include_post_recovery_clean=True`
+    additionally includes non-overlapping clean spans occurring between or after loop spans.
     """
     if type(convention) is not str or convention not in ("observed_token", "predictive_next_token"):
         raise ValueError("Recorded probe requires an explicit supported position convention")
     if type(prompt_balanced) is not bool:
         raise ValueError("Recorded probe prompt_balanced flag must be boolean")
+    if type(include_post_recovery_clean) is not bool:
+        raise ValueError("Recorded probe include_post_recovery_clean flag must be boolean")
+    if type(balance_by) is not str or balance_by not in ("item", "sample"):
+        raise ValueError("Recorded probe balance_by must be 'item' or 'sample'")
     if capture_budget is not None and type(capture_budget) is not ProbeCaptureBudget:
         raise ValueError("Probe capture budget requires a frozen ProbeCaptureBudget")
     if type(records) not in (list, tuple) or not records or any(not isinstance(r, GenerationRecord) for r in records):
@@ -490,7 +504,7 @@ def collect_recorded_contrastive_activations(
         ):
             raise ValueError("Recorded probe target_projections must be nonempty unique module names")
 
-    prepared_items: List[Tuple[Tuple[int, ...], slice, Tuple[slice, ...]]] = []
+    prepared_items: List[Tuple[str, Tuple[int, ...], Tuple[slice, ...], Tuple[slice, ...]]] = []
     total_tokens = 0
     declaration = (records[0].experiment_id, records[0].candidate_id, records[0].profile_id)
     repetition_spec = None
@@ -524,18 +538,27 @@ def collect_recorded_contrastive_activations(
         gen_len = len(record.generated_token_ids)
         spans = record.health.repetition.spans
         if spans:
-            first_span = spans[0]
-            if first_span.start > 0:
-                c_start, c_end = generated_span_activation_bounds(
+            ordered_spans = sorted(spans, key=lambda span: (span.start, span.end))
+            clean_intervals: List[Tuple[int, int]] = []
+            if include_post_recovery_clean:
+                cursor = 0
+                for span in ordered_spans:
+                    if span.start > cursor:
+                        clean_intervals.append((cursor, span.start))
+                    cursor = max(cursor, span.end)
+                if cursor < gen_len:
+                    clean_intervals.append((cursor, gen_len))
+            elif ordered_spans[0].start > 0:
+                clean_intervals.append((0, ordered_spans[0].start))
+            clean_slices = tuple(
+                slice(*generated_span_activation_bounds(
                     sequence_tokens=seq_len,
                     prompt_tokens=record.prompt_tokens,
-                    generated_start=0,
-                    generated_end=first_span.start,
+                    generated_start=start,
+                    generated_end=end,
                     convention=convention,
-                )
-                clean_slice = slice(c_start, c_end)
-            else:
-                clean_slice = slice(0, 0)
+                )) for start, end in clean_intervals
+            )
             loop_slices = tuple(
                 slice(*generated_span_activation_bounds(
                     sequence_tokens=seq_len,
@@ -543,7 +566,7 @@ def collect_recorded_contrastive_activations(
                     generated_start=span.start,
                     generated_end=span.end,
                     convention=convention,
-                )) for span in spans
+                )) for span in ordered_spans
             )
         else:
             c_start, c_end = generated_span_activation_bounds(
@@ -553,12 +576,12 @@ def collect_recorded_contrastive_activations(
                 generated_end=gen_len,
                 convention=convention,
             )
-            clean_slice = slice(c_start, c_end)
+            clean_slices = (slice(c_start, c_end),)
             loop_slices = ()
-        prepared_items.append((record.prompt_token_ids + record.generated_token_ids, clean_slice, loop_slices))
+        prepared_items.append((record.key.item_id, record.prompt_token_ids + record.generated_token_ids, clean_slices, loop_slices))
 
-    all_layers = find_transformer_layers(model)
-    all_projs = find_output_projections(model)
+    all_layers = find_transformer_layers(model, allow_fallback=False)
+    all_projs = find_output_projections(model, allow_fallback=False)
     if target_layers is not None:
         if any(idx >= len(all_layers) for idx in target_layers):
             raise ValueError("Recorded probe target_layers index is out of range")
@@ -578,11 +601,16 @@ def collect_recorded_contrastive_activations(
     current_layer_outputs: Dict[int, Dict[str, Tuple[torch.Tensor, int]]] = {}
     current_proj_inputs: Dict[str, Dict[str, Tuple[torch.Tensor, int]]] = {}
     hooks = []
-    active_clean = slice(0, 0)
+    active_cleans: Tuple[slice, ...] = ()
     active_loops: Tuple[slice, ...] = ()
     expected_sequence_tokens = 0
     summary_elements = 0
     reduction_elements = 0
+
+    item_layer_clean: Dict[int, Dict[str, Tuple[torch.Tensor, int]]] = {}
+    item_layer_loop: Dict[int, Dict[str, Tuple[torch.Tensor, int]]] = {}
+    item_proj_clean: Dict[str, Dict[str, Tuple[torch.Tensor, int]]] = {}
+    item_proj_loop: Dict[str, Dict[str, Tuple[torch.Tensor, int]]] = {}
 
     def summarize_spans(hidden: torch.Tensor) -> Dict[str, Tuple[torch.Tensor, int]]:
         nonlocal summary_elements, reduction_elements
@@ -596,7 +624,7 @@ def collect_recorded_contrastive_activations(
             raise ValueError("Probe capture budget requires full single-sequence activation shapes")
         summary: Dict[str, Tuple[torch.Tensor, int]] = {}
         values = hidden.detach()[0]
-        for label, spans in (("clean", (active_clean,)), ("loop", active_loops)):
+        for label, spans in (("clean", active_cleans), ("loop", active_loops)):
             spans = tuple(span for span in spans if span.stop > span.start)
             if spans:
                 count = sum(span.stop - span.start for span in spans)
@@ -628,6 +656,14 @@ def collect_recorded_contrastive_activations(
 
         return hook
 
+    def _accum_item(store: Dict[Any, Dict[str, Tuple[torch.Tensor, int]]], key: Any, item_id: str, mean_vec: torch.Tensor) -> None:
+        bucket = store.setdefault(key, {})
+        if item_id in bucket:
+            prev_sum, prev_count = bucket[item_id]
+            bucket[item_id] = (prev_sum + mean_vec, prev_count + 1)
+        else:
+            bucket[item_id] = (mean_vec, 1)
+
     try:
         for idx, layer in selected_layers:
             hooks.append(layer.register_forward_hook(make_layer_hook(idx)))
@@ -635,10 +671,11 @@ def collect_recorded_contrastive_activations(
             hooks.append(mod.register_forward_hook(make_proj_hook(name)))
 
         device = next(model.parameters()).device
-        for token_ids, clean_slice, loop_slices in prepared_items:
+        use_item_balancing = prompt_balanced and balance_by == "item"
+        for item_id, token_ids, clean_slices, loop_slices in prepared_items:
             current_layer_outputs.clear()
             current_proj_inputs.clear()
-            active_clean = clean_slice
+            active_cleans = clean_slices
             active_loops = loop_slices
             expected_sequence_tokens = len(token_ids)
             seq_tensor = torch.tensor(token_ids, dtype=torch.int64)
@@ -651,34 +688,72 @@ def collect_recorded_contrastive_activations(
             for idx, summary in current_layer_outputs.items():
                 if "clean" in summary:
                     c_sum, c_count = summary["clean"]
-                    vec = (c_sum / float(c_count)) if prompt_balanced else c_sum
-                    weight = 1 if prompt_balanced else c_count
-                    stats.residual_clean_sum[idx] = stats.residual_clean_sum.get(idx, torch.zeros_like(vec)) + vec
-                    stats.residual_clean_count[idx] = stats.residual_clean_count.get(idx, 0) + weight
+                    if use_item_balancing:
+                        _accum_item(item_layer_clean, idx, item_id, c_sum / float(c_count))
+                    else:
+                        vec = (c_sum / float(c_count)) if prompt_balanced else c_sum
+                        weight = 1 if prompt_balanced else c_count
+                        stats.residual_clean_sum[idx] = stats.residual_clean_sum.get(idx, torch.zeros_like(vec)) + vec
+                        stats.residual_clean_count[idx] = stats.residual_clean_count.get(idx, 0) + weight
                 if "loop" in summary:
                     l_sum, l_count = summary["loop"]
-                    vec = (l_sum / float(l_count)) if prompt_balanced else l_sum
-                    weight = 1 if prompt_balanced else l_count
-                    stats.residual_loop_sum[idx] = stats.residual_loop_sum.get(idx, torch.zeros_like(vec)) + vec
-                    stats.residual_loop_count[idx] = stats.residual_loop_count.get(idx, 0) + weight
+                    if use_item_balancing:
+                        _accum_item(item_layer_loop, idx, item_id, l_sum / float(l_count))
+                    else:
+                        vec = (l_sum / float(l_count)) if prompt_balanced else l_sum
+                        weight = 1 if prompt_balanced else l_count
+                        stats.residual_loop_sum[idx] = stats.residual_loop_sum.get(idx, torch.zeros_like(vec)) + vec
+                        stats.residual_loop_count[idx] = stats.residual_loop_count.get(idx, 0) + weight
 
             for name, summary in current_proj_inputs.items():
                 if "clean" in summary:
                     c_sum, c_count = summary["clean"]
-                    vec = (c_sum / float(c_count)) if prompt_balanced else c_sum
-                    weight = 1 if prompt_balanced else c_count
+                    if use_item_balancing:
+                        _accum_item(item_proj_clean, name, item_id, c_sum / float(c_count))
+                    else:
+                        vec = (c_sum / float(c_count)) if prompt_balanced else c_sum
+                        weight = 1 if prompt_balanced else c_count
+                        stats.module_input_clean_sum[name] = (
+                            stats.module_input_clean_sum.get(name, torch.zeros_like(vec)) + vec
+                        )
+                        stats.module_input_clean_count[name] = stats.module_input_clean_count.get(name, 0) + weight
+                if "loop" in summary:
+                    l_sum, l_count = summary["loop"]
+                    if use_item_balancing:
+                        _accum_item(item_proj_loop, name, item_id, l_sum / float(l_count))
+                    else:
+                        vec = (l_sum / float(l_count)) if prompt_balanced else l_sum
+                        weight = 1 if prompt_balanced else l_count
+                        stats.module_input_loop_sum[name] = (
+                            stats.module_input_loop_sum.get(name, torch.zeros_like(vec)) + vec
+                        )
+                        stats.module_input_loop_count[name] = stats.module_input_loop_count.get(name, 0) + weight
+
+        if use_item_balancing:
+            for idx, per_item in item_layer_clean.items():
+                for item_sum, item_samples in per_item.values():
+                    vec = item_sum / float(item_samples)
+                    stats.residual_clean_sum[idx] = stats.residual_clean_sum.get(idx, torch.zeros_like(vec)) + vec
+                    stats.residual_clean_count[idx] = stats.residual_clean_count.get(idx, 0) + 1
+            for idx, per_item in item_layer_loop.items():
+                for item_sum, item_samples in per_item.values():
+                    vec = item_sum / float(item_samples)
+                    stats.residual_loop_sum[idx] = stats.residual_loop_sum.get(idx, torch.zeros_like(vec)) + vec
+                    stats.residual_loop_count[idx] = stats.residual_loop_count.get(idx, 0) + 1
+            for name, per_item in item_proj_clean.items():
+                for item_sum, item_samples in per_item.values():
+                    vec = item_sum / float(item_samples)
                     stats.module_input_clean_sum[name] = (
                         stats.module_input_clean_sum.get(name, torch.zeros_like(vec)) + vec
                     )
-                    stats.module_input_clean_count[name] = stats.module_input_clean_count.get(name, 0) + weight
-                if "loop" in summary:
-                    l_sum, l_count = summary["loop"]
-                    vec = (l_sum / float(l_count)) if prompt_balanced else l_sum
-                    weight = 1 if prompt_balanced else l_count
+                    stats.module_input_clean_count[name] = stats.module_input_clean_count.get(name, 0) + 1
+            for name, per_item in item_proj_loop.items():
+                for item_sum, item_samples in per_item.values():
+                    vec = item_sum / float(item_samples)
                     stats.module_input_loop_sum[name] = (
                         stats.module_input_loop_sum.get(name, torch.zeros_like(vec)) + vec
                     )
-                    stats.module_input_loop_count[name] = stats.module_input_loop_count.get(name, 0) + weight
+                    stats.module_input_loop_count[name] = stats.module_input_loop_count.get(name, 0) + 1
     finally:
         for h in hooks:
             h.remove()

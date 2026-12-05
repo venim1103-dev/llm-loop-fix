@@ -29,6 +29,7 @@ from .verify import SweepResult
 MANIFEST_SCHEMA = "llm-loop-fix/edit-manifest/1"
 CHECKPOINT_EXPORT_SCHEMA = "llm-loop-fix/recorded-checkpoint-export/1"
 PATCH_DISTRIBUTION_SCHEMA = "llm-loop-fix/exact-patch-distribution/1"
+TRIAL_CHECKPOINT_SCHEMA = "llm-loop-fix/unvalidated-trial-checkpoint/1"
 MAX_MANIFEST_BYTES = 1024 * 1024
 
 
@@ -205,6 +206,29 @@ def validate_edit_manifest(manifest: Dict[str, Any]) -> None:
     if not isinstance(edited_matrices, list):
         raise ValueError("Manifest edited_matrices must be a list")
 
+    intervention = manifest["intervention"]
+    mode = intervention.get("mode")
+    alpha = intervention.get("alpha")
+    top_k_matrices = intervention.get("top_k_matrices")
+    top_k_columns = intervention.get("top_k_columns")
+    sparse_fraction = intervention.get("sparse_column_fraction")
+    if (
+        type(mode) is not str
+        or mode not in ("top_k_columns", "sparse_columns", "rank1")
+        or isinstance(alpha, bool)
+        or not isinstance(alpha, (int, float))
+        or not math.isfinite(alpha)
+        or type(top_k_matrices) is not int
+        or top_k_matrices < 1
+        or type(top_k_columns) is not int
+        or top_k_columns < 1
+        or isinstance(sparse_fraction, bool)
+        or not isinstance(sparse_fraction, (int, float))
+        or not math.isfinite(sparse_fraction)
+        or not 0.0 < sparse_fraction <= 1.0
+    ):
+        raise ValueError("Manifest intervention parameters are invalid or out of bounds")
+
     summary = manifest["summary"]
     touched = summary.get("touched_params")
     changed = summary.get("bitwise_changed_params")
@@ -224,9 +248,16 @@ def validate_edit_manifest(manifest: Dict[str, Any]) -> None:
     if not isinstance(mod_modules, list) or len(mod_modules) != len(edited_matrices):
         raise ValueError("Manifest modified_modules must match edited_matrices length")
 
+    sum_touched = 0
+    sum_changed = 0
+    matrix_modules: list[str] = []
     for entry in edited_matrices:
         if not isinstance(entry, dict):
             raise ValueError("Manifest edited_matrices entries must be JSON objects")
+        module_name = entry.get("module_name")
+        if type(module_name) is not str or not module_name.strip():
+            raise ValueError("Manifest matrix entry requires a nonempty module_name")
+        matrix_modules.append(module_name)
         sel_cols = entry.get("selected_columns")
         num_cols = entry.get("num_selected_columns")
         m_touched = entry.get("touched_entries")
@@ -237,10 +268,13 @@ def validate_edit_manifest(manifest: Dict[str, Any]) -> None:
             or num_cols != len(sel_cols)
             or type(m_touched) is not int
             or type(m_changed) is not int
+            or m_touched < 0
             or m_changed < 0
             or m_changed > m_touched
         ):
             raise ValueError("Manifest matrix entry counts or selected_columns are inconsistent")
+        sum_touched += m_touched
+        sum_changed += m_changed
         for digest_key in ("pre_edit_sha256", "post_edit_sha256"):
             digest_val = entry.get(digest_key)
             if (
@@ -249,6 +283,13 @@ def validate_edit_manifest(manifest: Dict[str, Any]) -> None:
                 or any(ch not in "0123456789abcdef" for ch in digest_val)
             ):
                 raise ValueError(f"Manifest matrix entry has invalid {digest_key}")
+        if (m_changed > 0) != (entry["pre_edit_sha256"] != entry["post_edit_sha256"]):
+            raise ValueError("Manifest matrix entry digest change is inconsistent with bitwise_changed_entries")
+
+    if len(set(matrix_modules)) != len(matrix_modules) or mod_modules != matrix_modules:
+        raise ValueError("Manifest modified_modules must match unique edited_matrices module names")
+    if sum_touched != touched or sum_changed != changed:
+        raise ValueError("Manifest summary parameter counts do not match aggregate edited_matrices totals")
 
     recorded_hash = manifest["manifest_sha256"]
     if (
@@ -1107,3 +1148,223 @@ def apply_exact_patch_distribution(
         }
     finally:
         staging.unlink(missing_ok=True)
+
+
+@torch.no_grad()
+def materialize_trial_checkpoint(
+    *,
+    base_checkpoint_dir: str | Path,
+    proposal: PatchProposal,
+    output_dir: str | Path,
+    candidate_id: str,
+    arm: Literal["targeted", "random_direction_control", "random_column_control"] = "targeted",
+    extra_metadata: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Materialize an unvalidated trial checkpoint directory for NGC evaluation, preserving all untouched/MTP bytes."""
+    if not isinstance(proposal, PatchProposal):
+        raise ValueError("Trial materialization requires a frozen PatchProposal")
+    if proposal.alpha <= 0.0 or not proposal.targets:
+        raise ValueError("Trial materialization requires a non-zero proposal")
+    if type(candidate_id) is not str or not candidate_id.strip() or len(candidate_id.encode("utf-8")) > 256:
+        raise ValueError("candidate_id must be a nonempty string of at most 256 UTF-8 bytes")
+    if arm not in ("targeted", "random_direction_control", "random_column_control"):
+        raise ValueError("arm must be targeted, random_direction_control, or random_column_control")
+
+    base_dir = Path(base_checkpoint_dir)
+    out_dir = Path(output_dir)
+    if base_dir.is_symlink() or not base_dir.is_dir():
+        raise ValueError(f"Base checkpoint directory must be a real non-symlink directory: {base_dir}")
+    if out_dir.exists() or out_dir.is_symlink():
+        raise FileExistsError(f"Trial output directory already exists; refusing overwrite: {out_dir}")
+    if out_dir.resolve() == base_dir.resolve():
+        raise FileExistsError("Trial output directory cannot collide with base checkpoint directory")
+
+    entries = sorted(base_dir.iterdir(), key=lambda p: p.name)
+    shard_paths = [p for p in entries if p.suffix == ".safetensors"]
+    if not shard_paths:
+        raise ValueError(f"No .safetensors shards found in base checkpoint directory: {base_dir}")
+    for entry in entries:
+        if entry.is_symlink():
+            raise ValueError(f"Base checkpoint directory must not contain symlinks: {entry}")
+
+    shard_audits: Dict[str, Dict[str, Any]] = {}
+    tensor_to_shard: Dict[str, str] = {}
+    for shard in shard_paths:
+        audit = audit_safetensors(shard)
+        shard_audits[shard.name] = audit
+        for ckpt_name in audit["tensors"]:
+            if ckpt_name in tensor_to_shard:
+                raise ValueError(f"Duplicate tensor key across base shards: {ckpt_name}")
+            tensor_to_shard[ckpt_name] = shard.name
+
+    # Resolve each proposal target to a unique checkpoint tensor matching shape, dtype, and exact baseline SHA-256.
+    updates_by_shard: Dict[str, Dict[str, tuple[bytes, str, str, list[int], list[int], float, int]]] = {}
+    delta_norm_squared = 0.0
+    total_changed_entries = 0
+    edited_entries: list[Dict[str, Any]] = []
+
+    for target in proposal.targets:
+        runtime_name = target.parameter.name
+        candidates: list[tuple[str, str]] = []
+        if runtime_name in tensor_to_shard:
+            candidates.append((tensor_to_shard[runtime_name], runtime_name))
+        else:
+            for ckpt_name, shard_name in tensor_to_shard.items():
+                if ckpt_name.endswith("." + runtime_name) or runtime_name.endswith("." + ckpt_name):
+                    info = shard_audits[shard_name]["tensors"][ckpt_name]
+                    if (
+                        tuple(info["shape"]) == target.parameter.shape
+                        and info["sha256"] == target.parameter.sha256
+                    ):
+                        candidates.append((shard_name, ckpt_name))
+        if len(candidates) != 1:
+            raise ValueError(
+                f"Could not uniquely map runtime target {runtime_name!r} into base safetensors shards "
+                f"(matches={len(candidates)})"
+            )
+        shard_name, ckpt_name = candidates[0]
+        ckpt_info = shard_audits[shard_name]["tensors"][ckpt_name]
+        if tuple(ckpt_info["shape"]) != target.parameter.shape or ckpt_info["sha256"] != target.parameter.sha256:
+            raise ValueError(f"Base checkpoint tensor mismatch for {ckpt_name}")
+
+        with safe_open(str(base_dir / shard_name), framework="pt", device="cpu") as reader:
+            original = reader.get_tensor(ckpt_name).contiguous()
+        if _tensor_sha256(original) != target.parameter.sha256:
+            raise ValueError(f"Loaded base tensor digest mismatch for {ckpt_name}")
+
+        expected = _materialize_stored_update(
+            original,
+            torch.tensor(target.direction, dtype=torch.float32),
+            proposal.alpha,
+            list(target.columns),
+        )
+        if not bool(torch.isfinite(expected).all()):
+            raise ValueError(f"Nonfinite stored trial update for {ckpt_name}")
+        original_norm = float(torch.linalg.vector_norm(original.double()).item())
+        delta_norm = float(torch.linalg.vector_norm(expected.double() - original.double()).item())
+        if not math.isfinite(original_norm) or not math.isfinite(delta_norm):
+            raise ValueError(f"Nonfinite perturbation norm for {ckpt_name}")
+        relative_change = delta_norm / original_norm if original_norm else (0.0 if delta_norm == 0.0 else math.inf)
+        if relative_change > proposal.budget.max_matrix_relative_frobenius_change:
+            raise ValueError(f"Trial update matrix perturbation exceeds budget for {ckpt_name}")
+        changed_entries = _bitwise_changed_entries(original, expected)
+        if changed_entries <= 0:
+            raise ValueError(f"Trial proposal produced a stored-dtype no-op for {ckpt_name}")
+
+        post_sha = _tensor_sha256(expected)
+        raw_bytes = expected.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
+        if hashlib.sha256(raw_bytes).hexdigest() != post_sha:
+            raise ValueError(f"Raw byte serialization digest mismatch for {ckpt_name}")
+
+        delta_norm_squared += delta_norm ** 2
+        total_changed_entries += changed_entries
+        updates_by_shard.setdefault(shard_name, {})[ckpt_name] = (
+            raw_bytes,
+            target.parameter.sha256,
+            post_sha,
+            list(target.parameter.shape),
+            list(target.columns),
+            delta_norm,
+            changed_entries,
+        )
+        edited_entries.append({
+            "shard": shard_name,
+            "checkpoint_name": ckpt_name,
+            "runtime_name": runtime_name,
+            "dtype": ckpt_info["dtype"],
+            "shape": list(target.parameter.shape),
+            "selected_columns": list(target.columns),
+            "base_sha256": target.parameter.sha256,
+            "edited_sha256": post_sha,
+            "stored_delta_frobenius_norm": delta_norm,
+            "relative_frobenius_change": relative_change,
+            "bitwise_changed_entries": changed_entries,
+        })
+
+    if total_changed_entries > proposal.budget.max_bitwise_changed_entries:
+        raise ValueError("Trial update total bitwise changed entries exceed proposal budget")
+
+    stored_delta_frobenius_norm = math.sqrt(delta_norm_squared)
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.", suffix=".trial", dir=out_dir.parent))
+    try:
+        # Copy regular metadata/tokenizer/config files cleanly.
+        for entry in entries:
+            if entry.is_file() and entry.suffix != ".safetensors" and entry.name != "trial_manifest.json":
+                shutil.copyfile(entry, staging_dir / entry.name)
+
+        shard_digests: Dict[str, Dict[str, str]] = {}
+        for shard in shard_paths:
+            staged_shard = staging_dir / shard.name
+            shutil.copyfile(shard, staged_shard)
+            shard_updates = updates_by_shard.get(shard.name, {})
+            base_audit = shard_audits[shard.name]
+            if shard_updates:
+                header, data_start = _layout(staged_shard)
+                with staged_shard.open("r+b") as dest:
+                    for ckpt_name, (raw_bytes, *_rest) in shard_updates.items():
+                        begin, end = header[ckpt_name]["data_offsets"]
+                        if end - begin != len(raw_bytes):
+                            raise ValueError(f"Safetensors byte span mismatch for {ckpt_name}")
+                        dest.seek(data_start + begin)
+                        dest.write(raw_bytes)
+                    dest.flush()
+                    os.fsync(dest.fileno())
+                fresh_audit = audit_safetensors(staged_shard)
+                if _layout(staged_shard) != (header, data_start) or set(fresh_audit["tensors"]) != set(base_audit["tensors"]):
+                    raise ValueError(f"Fresh-load trial shard layout or tensor set mismatch: {shard.name}")
+                expected_tensors = {name: dict(info) for name, info in base_audit["tensors"].items()}
+                for ckpt_name, (_raw, _pre, post_sha, *_rest) in shard_updates.items():
+                    expected_tensors[ckpt_name]["sha256"] = post_sha
+                if fresh_audit["tensors"] != expected_tensors:
+                    raise ValueError(f"Fresh-load trial shard tensor hash mismatch: {shard.name}")
+                shard_digests[shard.name] = {
+                    "base_file_sha256": base_audit["file_sha256"],
+                    "trial_file_sha256": fresh_audit["file_sha256"],
+                }
+            else:
+                fresh_audit = audit_safetensors(staged_shard)
+                if fresh_audit["file_sha256"] != base_audit["file_sha256"]:
+                    raise ValueError(f"Untouched trial shard copy drifted: {shard.name}")
+                shard_digests[shard.name] = {
+                    "base_file_sha256": base_audit["file_sha256"],
+                    "trial_file_sha256": fresh_audit["file_sha256"],
+                }
+
+            # Verify immutable base shard remained byte-for-byte untouched.
+            if shard.stat().st_size != base_audit["size_bytes"]:
+                raise ValueError(f"Base shard size changed during trial staging: {shard.name}")
+            with shard.open("rb") as src:
+                if _hash_range(src, 0, base_audit["size_bytes"]) != base_audit["file_sha256"]:
+                    raise ValueError(f"Base shard bytes changed during trial staging: {shard.name}")
+
+        manifest_body: Dict[str, Any] = {
+            "schema": TRIAL_CHECKPOINT_SCHEMA,
+            "claim_scope": "unvalidated_trial_candidate_only",
+            "repair_acceptance_validated": False,
+            "trial_only_unvalidated": True,
+            "candidate_id": candidate_id,
+            "arm": arm,
+            "alpha": float(proposal.alpha),
+            "proposal_sha256": proposal.sha256,
+            "baseline_sha256": proposal.baseline.sha256,
+            "stored_delta_frobenius_norm": stored_delta_frobenius_norm,
+            "bitwise_changed_entries": total_changed_entries,
+            "shards": shard_digests,
+            "edited_tensors": edited_entries,
+        }
+        if extra_metadata:
+            manifest_body["extra_metadata"] = dict(extra_metadata)
+        manifest_body["manifest_sha256"] = digest_object(manifest_body)
+        (staging_dir / "trial_manifest.json").write_text(
+            json.dumps(manifest_body, indent=2, sort_keys=True, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        if out_dir.exists() or out_dir.is_symlink():
+            raise FileExistsError("Trial output directory appeared concurrently before promotion")
+        _promote_directory(staging_dir, out_dir)
+        return manifest_body
+    finally:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+

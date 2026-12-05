@@ -583,3 +583,226 @@ review does not resume the paused research queue or renew closed allowances.
 [review-localize]: ../src/llm_loop_fix/localize.py
 [review-replay-tests]: ../tests/test_replay.py
 [review-pipeline-tests]: ../tests/test_pipeline.py
+
+## 10. Deep Project and Architecture Review (2026-12-04)
+
+Scope: full static audit of all 11 production modules under `src/llm_loop_fix/`
+(~6,413 LOC), all 6 test suites under `tests/` (~9,989 LOC, 439 test functions),
+all container/CI/hook configurations, all tracked JSON evidence artifacts under
+`docs/`, and `README.md`, `AGENTS.md`, `PLAN_REVIEW.md`, `docs/DESIGN.md`,
+`docs/PLAN.md`, and Sections 1–9 of this document. This is a bounded
+documentation and architecture review: no source code, tests, locks, or
+experiment allowances were modified, and no pretrained model execution or
+test-suite rerun was performed. Historical Sections 1–9 above remain unchanged
+dated records.
+
+### 10.1 Executive Assessment
+
+The project sits at a sharp inflection point between **mature offline contract
+engineering** and **zero real-model behavioral execution**:
+
+- **What is genuinely strong (`locally_reproduced` / offline-verified):**
+  - **WP00 (Complete):** dual Python 3.10 / 3.12 hash-locked CPU environments,
+    CUDA 12.8 lock, GitHub Actions CI (`ci.yml`, `containers.yml`), Ruff
+    (`E4/E7/E9/F`), ShellCheck, and offline tiny-model wiring.
+  - **WP01 (Complete):** exact published-artifact replay (`replay.py`) of
+    `Qwen/Qwen3.5-0.8B` (`2fc06364715b967f1860aea9cf38778875588b17`) verified
+    bitwise on layers 15 and 19 (`130,188` bit-changed entries, `486` untouched
+    tensors).
+  - **WP03–WP09 Offline Contracts (`implemented_unvalidated`):** substantial
+    progress since the 2026-11-06 audits. Raw-byte BF16/FP16/FP32 hashing,
+    pre-mutation validation, atomic rollback (`patch_trial` / `RestorationError`),
+    canonical module naming, hook-local `O(L*d)` span reduction, strict positive
+    writer filtering, immutable checkpoint-coverage plans, and atomic
+    recorded-byte export/slice fixtures all exist in production modules.
+  - **NGC vLLM Container Candidate (2026-11-19):** the opt-in digest-pinned
+    `nvcr.io/nvidia/vllm@sha256:6d7f9c392e37f43fba103924bd3f94e7e123234f7fcc71428a123f34419be8be`
+    (`26.05-py3`, bundled vLLM `0.20.1`, Torch `2.12.0a0+5aff3928d8.nv26.05`,
+    CUDA `13.2.1`) passed isolated and in-container WSL/Podman GPU smoke on the
+    operator's RTX A3000, bypassing the previously blocked standalone-wheel/HSTU
+    build path.
+  - **MIT-Licensed Math Dataset Ready (`openai/gsm8k`):** `wp02-gsm8k-preflight-20261110.json`
+    confirms MIT licensing, exact 1,319-row test parity, and zero overlap with
+    the quarantined incidental PRM800K example.
+- **What is holding the project back:**
+  - **Zero real-model behavioral evidence:** no `Qwen/Qwen3.5-0.8B` generation
+    pilot, matched base-vs-edit behavioral comparison, real-model activation
+    probe, or real causal localization trial has executed locally.
+  - **Hardcoded fixture-sized ceilings inside production APIs:** multiple
+    production entry points (`detector.py`, `records.py`, `evaluation.py`,
+    `verify.py`, `cli.py`) enforce `<= 16` sample, `<= 32,768` / `<= 262,144`
+    aggregate token, and `1–4 MiB` file limits that immediately reject a real
+    32K-token pilot before a single benchmark finishes.
+  - **No live vLLM generation runner or NGC Qwen3.5 runtime check:** the
+    codebase has a record converter (`record_vllm_generations`), not an
+    executable resumable runner that loads the base and WP01 checkpoints in NGC,
+    verifies live EOS/stop and 15 auxiliary MTP tensors, and persists JSONL.
+  - **Analysis paralysis and document bloat:** `docs/PLAN.md` expanded to
+    20,963 lines (1.39 MB) across 392 sections and
+    `docs/wp02-artifact-and-resolution-20261110.json` reached 4,024 lines
+    (213 KB) during Nov 10–17 transitive C/C++ header and license micro-audits
+    that yielded zero empirical forward passes.
+
+### 10.2 Status Matrix of Prior Findings (2026-11-06 Audits vs. Current Code)
+
+#### Original Review Findings (Sections 1–8, F01–F18)
+
+| ID | Original finding | Status on 2026-12-04 | Current code/evidence reality |
+| --- | --- | --- | --- |
+| F01 | Verifier rewards loss of useful output | Partial (offline) | `evaluation.py` + `verify.py` separate correctness rescues/regressions from health transitions; legacy `run_alpha_sweep` remains health-only and WP07 selection/confirmation is not implemented. |
+| F02 | Completed/parity claims exceed evidence | Resolved | `README.md`, `DESIGN.md`, `PLAN.md`, and `cli.py` (`run` disabled) distinguish replay, offline wiring, and unvalidated repair. |
+| F03 | Failure categories conflated / not propagated | Partial (offline) | `detector.py` separates finish reason, repetition spans, thinking closure, and token-tail degeneration on recorded paths; legacy `cli.py diagnose` still bypasses this contract. |
+| F04 | Correlational localization treated as causal | Partial (offline) | `localize.py` adds random-direction, random-column, and layer-isolated builders plus stability metrics; post-cast Frobenius norm matching (`norm_matching_validated: False`) and empirical causal trials remain missing. |
+| F05 | BF16 hashing fails; counts not bitwise | Resolved | `patch.py` hashes raw tensor storage bytes (`uint8` view) and counts exact bitwise differences across BF16/FP16/FP32. |
+| F06 | Failed verification leaks edits; non-transactional export | Resolved (offline) | `verify.py` wraps `run_alpha_sweep` and `patch_trial` in `try...finally` baseline restoration with `RestorationError`; `manifest.py` stages and atomically promotes recorded exports (`export_validated_checkpoint` remains disabled). |
+| F07 | Baseline test suite fails / broken toy fixture | Resolved | Toy fixture fixed; WP00 dual-CPU CI and offline tiny-model smoke pass (1,461 tests last reported 2026-11-19). |
+| F08 | Missing item identity, answers, roles, boundaries | Partial (offline) | `records.py` implements immutable roles, complete-key pairing, and prompt-context snapshots; hardcoded micro-batch/token ceilings block real benchmark scale (R01). |
+| F09 | Generation protocol mismatches source experiment | Partial (offline) | `EvaluationProfile` encodes `source_reproduction` parameters and `vllm_sampling_kwargs`; no live vLLM runner exists (R02) and legacy `cli.py diagnose` still runs FP32 greedy 192-token decoding (R04). |
+| F10 | Implicit architecture, module paths, activation positions | Partial (offline) | `probe.py` adds `QwenTextAdapter`, root `named_modules()` canonical naming, and explicit `observed_token` / `predictive_next_token` bounds; `find_transformer_layers` still retains a non-Qwen3.5 `ModuleList` fallback (R04). |
+| F11 | Sweep baseline/abstention unreliable | Partial (offline) | `run_alpha_sweep` evaluates explicit `alpha=0.0` baseline and rejects empty references; WP07 utility selection, tie-breaking, and confirmation gate remain unimplemented (R05). |
+| F12 | Manifest lacks strict schema / provenance | Partial (offline) | `RECORDED_CHECKPOINT_MANIFEST_SCHEMA` and `CheckpointCoveragePlan` are strict; legacy `validate_edit_manifest` still omits aggregate sum and pre/post digest-change invariants (R08). |
+| F13 | Memory/compute budgets undefined; `O(L*T*d)` probing | Partial (offline) | Hook-local `O(L*d)` aggregation and `ProbeCaptureBudget` exist in `probe.py`; real-model hardware pilot measurements have not been executed. |
+| F14 | CPU lock / dependency / CI policy incomplete | Resolved | Dual Python 3.10/3.12 CPU locks, CUDA 12.8 lock, Ruff policy, and CI workflows are complete and verified. |
+| F15 | Projection math lacks prevalidation / budget invariants | Resolved (offline) | `patch.py` prevalidates unit directions, unique in-range columns, perturbation budgets, and cast-erased `is_noop` status before any tensor mutation. |
+| F16 | LLM editor unspecified | Deferred (WP11) | Correctly held out of scope until deterministic discovery is evaluated. |
+| F17 | Delta export contract & licensing | Partial (offline) | `export_exact_patch_distribution` / `apply_exact_patch_distribution` implement exact slice round-trip and idempotence on recorded fixtures; validated distribution waits on WP08. |
+| F18 | Attention/quantization/broad model expansion premature | Deferred (WP10–WP11) | Correctly held out of scope pending initial behavioral and discovery results. |
+
+#### `PLAN_REVIEW.md` Findings (2026-11-06, Findings 1–7)
+
+| Finding | Summary | Status on 2026-12-04 | Remaining gap |
+| --- | --- | --- | --- |
+| Finding 1 | `verify.py` exception leak, side-effect mutation, grid-order baseline | Resolved | `run_alpha_sweep` restores in `try...finally`, evaluates `alpha=0.0` explicitly, and rejects empty references; WP07 confirmation itself remains pending (R05). |
+| Finding 2 | `patch.py` prevalidation, `u_t_w.abs()` fallback, duplicate columns, no-op | Resolved | Full preflight validation, signed-only columns, and `is_effective`/`is_noop` are implemented. |
+| Finding 3 | `probe.py` canonical module path mismatch and `ModuleList` fallback | Mostly resolved | Canonical paths resolved via `model.named_modules()`; non-Qwen3.5 `ModuleList` fallback still exists at `probe.py:189-191` (R04). |
+| Finding 4 | `probe.py` `O(L*T*d)` hook memory and `p_len - 1` boundary | Mostly resolved | Hook-local reduction implemented; legacy `collect_contrastive_activations` still defaults `convention=None` (`p_len - 1` boundary) and is still called by `cli.py diagnose` (R04). |
+| Finding 5 | `localize.py` token-weighted imbalance and negative-column selection | Mostly resolved | Strict `col_contributions > 0` filtering and separated `static_alignment_control` are implemented; `collect_recorded_contrastive_activations` balances per sample rather than per problem `item_id` (R04). |
+| Finding 6 | Decouple WP02 math pilot from quarantined IFEval blocker | **Still open** | WP02 remained monolithic in `docs/PLAN.md`, stalling MIT GSM8K behind MATH-500 and IFEval blockers (R03). |
+| Finding 7 | Cross-field invariants in legacy `validate_edit_manifest` | Partial | Basic bounds/lengths checked (`manifest.py:208-263`); aggregate sum, digest-change, and `intervention` checks still missing (R08). |
+
+### 10.3 New Prioritized Findings (R01–R08)
+
+1. **R01 — P0: Hardcoded fixture-sized ceilings block real 32K-token pilots and full benchmarks.**
+   - **Evidence (inspection):**
+     - [detector.py][review-detector] (`lines 194, 212, 218`): `diagnose_generation_batch` rejects any batch with `> 128` records, `sum(len(record.generated_token_ids)) > 32,768`, or `> 1 MiB` of text. Under the pinned `source_reproduction` ceiling (`max_new_tokens=32,768`), **two** cap-hitting samples exceed `32,768` total generated tokens and immediately fail.
+     - [records.py][review-records] (`lines 1038, 1054, 1092, 1098`): `EvaluationRunIdentity.validate_generations` rejects `sum(prompt_tokens + len(generated_token_ids)) > 262,144` or `> 1 MiB` of UTF-8 generated text. **Eight** 32K cap-hitting samples (4 GSM8K problems × 2 samples, or 2 MATH-500 problems × 4 samples) exceed this limit.
+     - [evaluation.py][review-evaluation] (`lines 104, 121, 183`) and [verify.py][review-verify] (`lines 172, 269, 451, 713, 806`): hard-cap `expected_keys` and generation batches at **16 samples** (`len(...) <= 16`).
+     - [cli.py][review-cli] (`lines 28–29, 101, 112`): hard-caps run manifests at `1 MiB`, generation JSONL at `4 MiB` and `<= 128` lines. Full GSM8K (`1,319 × 2 = 2,638` samples) or MATH-500 (`500 × 4 = 2,000` samples) at up to 32K tokens easily produces tens to hundreds of MiB of JSONL.
+   - **Impact:** Even if the NGC GPU backend generates valid `Qwen/Qwen3.5-0.8B` outputs tomorrow, the existing CLI and verification APIs cannot ingest, diagnose, or grade a modest 16-problem pilot, let alone a full benchmark.
+   - **Fix:** Replace fixture-sized constants with explicit, profile-derived or caller-configured `BatchLimits` / streaming JSONL readers (keeping tight default safety caps for untrusted unit inputs, while allowing declared pilot/benchmark envelopes and chunked/streaming diagnosis & grading).
+
+2. **R02 — P0: Missing live vLLM generation runner and NGC Qwen3.5-0.8B runtime admission check.**
+   - **Evidence (inspection):** `records.py` provides `EvaluationProfile.vllm_sampling_kwargs` and `record_vllm_generations`, which only adapt already-collected in-memory output objects. There is no production runner module or CLI subcommand that loads `Qwen/Qwen3.5-0.8B` (and the WP01 replayed checkpoint) inside the NGC vLLM container, checks live EOS/stop IDs (`248046` `<|im_end|>` vs `248044` `<|endoftext|>`), chat-template `<think>\n` behavior, and the 15 auxiliary MTP tensors, checkpoints per-item progress for resumption, and writes schema-valid `GenerationRecord` JSONL.
+   - **Impact:** The NGC vLLM container already passed model-free GPU smoke on the RTX A3000 (2026-11-19), so the absence of a small live admission probe + resumable runner is now the primary engineering barrier to real behavioral data.
+   - **Fix:** Implement a minimal, self-contained NGC runner + live admission check (bounded to a tiny smoke prompt first, then the MIT GSM8K pilot) that records exact package/CUDA/model/checkpoint digests and streams `GenerationRecord` JSONL under ignored `.runs/`.
+
+3. **R03 — P0: Monolithic WP02 stalls MIT-licensed GSM8K behind unresolved MATH-500 and IFEval rights.**
+   - **Evidence (inspection):** [wp02-gsm8k-preflight-20261110.json](wp02-gsm8k-preflight-20261110.json) confirms `openai/gsm8k` is MIT-licensed (1,319 test rows, exact parity with `openai/grade-school-math`, 0 matches against the quarantined incidental PRM800K example). Furthermore, `openai/gsm8k:main/train` (7,473 MIT-licensed rows) is a natural source for disjoint `diagnostic`, `development`, and `confirmation` splits while keeping `test` strictly reserved as `benchmark`. By contrast, `HuggingFaceH4/MATH-500` lacks an explicit card license / upstream competition-problem clearance, and IFEval remains blocked on NLTK `punkt_tab` / `langdetect` rights and checker kwargs.
+   - **Impact:** Keeping WP02 monolithic prevents any real-model pilot or math behavioral reproduction until two unrelated third-party licensing questions are settled.
+   - **Fix:** Split WP02 into **WP02a** (NGC runtime admission, bounded MIT GSM8K pilot, and GSM8K behavioral reproduction), **WP02b** (MATH-500 behavioral reproduction pending upstream rights decision), and **WP02c** (IFEval generalization pending NLP resource rights). Also bridge `SourceGsm8kProjection`'s `source-mathqa-is-correct` contract to the pinned `math-verify` grader cleanly (with explicit discrepancy reporting).
+
+4. **R04 — P1: Split-brain legacy vs. recorded pipeline paths.**
+   - **Evidence (inspection):**
+     - [cli.py][review-cli] (`lines 142–188`): `cmd_diagnose` still calls `load_prompts` (drops IDs), loads `torch.float32`, runs greedy `max_new_tokens=192` without chat templates, calls legacy `collect_contrastive_activations` with `convention=None` (retaining prompt-boundary token `p_len - 1` and token-pooled sums), and invokes legacy `detect_loop_onset` without cap/EOS/whitespace metadata.
+     - [probe.py][review-probe] (`lines 189–191`): `find_transformer_layers` fails closed for declared `qwen3_5` / `qwen3_5_text`, but still falls back to the first `nn.ModuleList` for all other models, violating `DESIGN.md` §5.
+     - [probe.py][review-probe] (`lines 526–539`): `collect_recorded_contrastive_activations` collects all repetition spans for `loop_slices`, but only takes `[0, first_span.start)` as `clean_slice`, discarding non-repetitive recovery spans between/after repetition blocks; additionally `prompt_balanced=True` normalizes per *sample record*, not per *problem* (`item_id`).
+     - [verify.py][review-verify] (`lines 816–842`): `run_recorded_discovery_trial` calls `observe_generation_health` without `token_tail_spec` (so tail degeneration is always unavailable during trials), enforces `min_positive_columns=config.top_k_columns` (forcing full abstention rather than allowing smaller supported sets), and evaluates only a single `alpha`.
+   - **Fix:** Retire or deprecate the legacy FP32 `cli.py diagnose` path in favor of recorded/profile-bound flows; remove the arbitrary `ModuleList` fallback; add problem-level (`item_id`) balancing and recovery-span handling in `probe.py`; thread `TokenTailSpec` and configurable smaller-K / multi-alpha trial policy into `verify.py`.
+
+5. **R05 — P1: WP07 selection/confirmation engine and norm-matched causal controls are still missing.**
+   - **Evidence (inspection):** In [verify.py][review-verify], `DevelopmentGridIdentity` summarizes candidate arms with `selection_decision: None`; `ProblemResamplingSpec` emits a descriptive band with `confidence_coverage_claimed: False` and `acceptance_decision: None` (and `DESIGN.md` §8 documents its 50% finite-sample coverage counterexample at `N=2`); and `audit_control_perturbations` (`line 706`) explicitly reports `norm_matching_validated: False` because `build_random_direction_control` in [localize.py][review-localize] matches unit-vector norm and column count, not post-cast BF16 Frobenius perturbation norm.
+   - **Impact:** Even after WP02a passes, automatic discovery (WP06) cannot run true norm-matched causal controls and WP07 cannot freeze, confirm, or unlock `export_validated_checkpoint`.
+   - **Fix:** Implement (a) post-cast Frobenius norm calibration for random-direction/random-column controls in `localize.py` / `patch.py`, (b) deterministic predeclared development selection + clean-preservation gating in `verify.py`, and (c) a calibrated problem-clustered confirmation procedure (with minimum-N / paired permutation or studentized-t / BCa coverage criteria declared before confirmation) plus a clean non-math preservation corpus.
+
+6. **R06 — P1: The two-environment execution boundary (NGC GPU vs. locked CPU) needs first-class design support.**
+   - **Evidence (inspection):** The NGC container (`26.05-py3`) bundles Torch `2.12.0a0+5aff3928d8.nv26.05`, vLLM `0.20.1`, and CUDA `13.2.1`, whereas the pinned math-grading stack (`math-verify==0.9.0`, `latex2sympy2-extended==1.11.0`, `antlr4-python3-runtime==4.13.2`) lives in the locked Python 3.10/3.12 CPU environments (`Torch 2.10.0+cpu`). Trying to install both stacks into one container creates unnecessary wheel/ABI conflicts.
+   - **Fix:** Formalize the two-stage artifact boundary: (1) **Generate & probe** inside the NGC GPU container, writing versioned `EvaluationRunIdentity` JSON + `GenerationRecord` JSONL (plus compact activation summaries) under `.runs/<experiment_id>/`; (2) **Grade, diagnose, compare, and verify** offline inside the locked CPU environment against the pinned JSONL artifacts.
+
+7. **R07 — P2: Documentation bloat, stale root review, and unverified process hooks.**
+   - **Evidence (inspection):** `docs/PLAN.md` grew to 20,963 lines (1.39 MB, 392 sections) and `docs/wp02-artifact-and-resolution-20261110.json` to 4,024 lines (213 KB) during Nov 10–17 static dependency/license investigations; root `PLAN_REVIEW.md` remained frozen at 2026-11-06; `.github/hooks/outcome-checkpoint.json` is fixture-tested only and unverified in the host.
+   - **Fix:** Keep live planning strictly confined to `docs/PLAN.md` Section 4 and `AGENTS.md` Current State; update `PLAN_REVIEW.md` with a 2026-12-04 supersession notice; stop adding numbered `PLAN.md` sections for intermediate lookups; optionally archive `docs/PLAN.md` Sections 5–392 into a linked history file (`docs/PLAN_HISTORY.md`) in a future explicit maintenance commit if repository tooling/readability benefits; treat `.github/hooks/` as optional until host-verified or retire it cleanly.
+
+8. **R08 — P2: Residual legacy manifest invariants and Linux-only atomic promotion.**
+   - **Evidence (inspection):** `validate_edit_manifest` in [manifest.py][review-manifest] (`lines 193–263`) checks per-matrix `0 <= bitwise_changed_entries <= touched_entries` and `len(modified_modules) == len(edited_matrices)`, but still omits `sum(m_touched) == summary["touched_params"]`, `sum(m_changed) == summary["bitwise_changed_params"]`, `pre_edit_sha256 != post_edit_sha256` when `bitwise_changed_entries > 0` (and equality when `0`), `modified_modules` name alignment, unique nonnegative integer checks on `selected_columns`, and `intervention` field validation. Separately, `manifest.py` (`lines 45–47`) uses Linux `renameat2` via `ctypes`, which intentionally fails closed on non-Linux hosts (acceptable for the Linux target, worth noting explicitly).
+   - **Fix:** Close the remaining cross-field checks in `validate_edit_manifest` (or retire the legacy schema once WP08 validated export supersedes it).
+
+### 10.4 Strategic Roadmap — Where to Move Next
+
+To break out of offline-only hardening and obtain decisive empirical results
+without weakening safety or rights boundaries, execute in four focused phases:
+
+1. **Phase 1 — Unblock Real-Scale Execution (Engineering, Offline + NGC Admission):**
+   - **1a. Lift/parameterize batch & streaming limits (R01):** Introduce
+     profile-derived or explicit `BatchLimits` and streaming JSONL ingestion
+     across `records.py`, `detector.py`, `evaluation.py`, `verify.py`, and
+     `cli.py` so 32K-token cohorts (16–32 problem pilots up to full 2,638-sample
+     GSM8K) validate, diagnose, and grade without hitting `32K`/`262K` token or
+     `1–4 MiB` file ceilings.
+   - **1b. NGC Qwen3.5-0.8B runtime admission check (R02):** Inside the already
+     smoke-tested `gpu-ngc-podman` container on RTX A3000, run a tiny bounded
+     runtime verification on `Qwen/Qwen3.5-0.8B` (base + WP01 replayed
+     checkpoint): confirm effective EOS/stop IDs (`248046` vs `248044`),
+     `<think>\n` chat-template framing, BF16 loading, and exact preservation/
+     handling of the 15 auxiliary MTP tensors.
+   - **1c. Minimal resumable vLLM runner (R02, R06):** Add a compact runner
+     producing versioned `EvaluationRunIdentity` + `GenerationRecord` JSONL
+     under `.runs/` with per-item checkpointing and resource telemetry (VRAM,
+     tokens/s, wall time, cap-hit counts).
+
+2. **Phase 2 — WP02a Bounded Pilot & First Matched Behavioral Reproduction (MIT GSM8K):**
+   - **2a. Bounded pilot:** Under a prospectively recorded budget, run 16–32
+     problems from MIT `openai/gsm8k:main/test` (`samples_per_item=2`, 32–64
+     samples per arm) on immutable base vs. WP01 replayed checkpoint inside NGC;
+     grade and compare offline in the locked CPU environment via updated
+     `compare-records` / `diagnose-records`. Measure actual throughput, VRAM,
+     cap-hit share, and accuracy delta to size the full run.
+   - **2b. Full WP02a GSM8K behavioral reproduction:** If the pilot envelope is
+     feasible on RTX A3000, run all 1,319 MIT GSM8K test items (`2,638` samples
+     per arm) under frozen `source_reproduction` and record the first locally
+     reproduced behavioral comparison (including exact discrepancies vs.
+     `source_reported` metrics).
+
+3. **Phase 3 — Unify Discovery & Run Controlled WP05/WP06/WP07 Experiments:**
+   - **3a. Pipeline unification (R04):** Retire legacy FP32 `cli.py diagnose`,
+     remove the non-Qwen3.5 `ModuleList` fallback in `probe.py`, add
+     problem-level (`item_id`) balancing and recovery-span handling, and wire
+     `TokenTailSpec` into `run_recorded_discovery_trial`.
+   - **3b. Disjoint MIT splits + clean preservation corpus:** Partition
+     `openai/gsm8k:main/train` (7,473 MIT rows) into immutable disjoint
+     `diagnostic`, `development`, and `confirmation` splits (never touching
+     `test`), and admit an explicit MIT/CC0/public-domain clean non-math
+     preservation corpus.
+   - **3c. Norm-matched controls & WP07 engine (R05):** Implement post-cast
+     Frobenius norm-matched random controls (`localize.py`), deterministic
+     development alpha/K selection, clean-preservation gating, and a calibrated
+     problem-clustered confirmation test (`verify.py`). Execute WP06 causal
+     comparison (targeted vs. random-direction, random-column, and
+     layer-isolated controls) on real `Qwen/Qwen3.5-0.8B` activations; accept
+     "no edit" honestly if controls match or outperform targeted edits.
+
+4. **Phase 4 — Validated Export & Conditional Tracks (WP08–WP11, WP02b/c):**
+   - Enable `export_validated_checkpoint` and CLI `run` only after WP07 passes
+     untouched confirmation and fresh-load verification on the materialized
+     checkpoint (including all 15 auxiliary MTP tensors).
+   - Keep **WP02b (MATH-500)** and **WP02c (IFEval)** explicitly decoupled until
+     upstream rights/licensing decisions are made by the user. Keep **WP10**
+     (second model/domain) and **WP11** (LLM editor / attention / quantization)
+     deferred until Phase 3 establishes whether deterministic weight-space
+     discovery works on real models.
+
+### 10.5 Verification Scope and Limits
+
+This 2026-12-04 review inspected all current Python source modules, test files,
+container/CI/hook definitions, tracked JSON inventories, and Markdown documents
+directly. Because this was a bounded documentation-only review and the workspace
+snapshot has no `.git` metadata, the Python test suite, Ruff, offline smoke,
+and `git diff --check` were not rerun; only Markdown link and whitespace checks
+were executed after updating documentation. All closed historical budgets and
+attempts (native approaches 369/373/376, failed census 387/389, the 64-KiB
+system-header envelope, and unresolved MATH-500/IFEval rights) remain closed.
+
+[review-detector]: ../src/llm_loop_fix/detector.py
+[review-records]: ../src/llm_loop_fix/records.py
+[review-evaluation]: ../src/llm_loop_fix/evaluation.py
+[review-verify]: ../src/llm_loop_fix/verify.py
+[review-cli]: ../src/llm_loop_fix/cli.py

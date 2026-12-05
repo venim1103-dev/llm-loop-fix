@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Literal, Optional, Sequence, Set
 import math
 import hashlib
@@ -12,12 +13,23 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .detector import LoopAnalysis, NoEditDiagnosis, RepetitionSpec, detect_loop_onset, diagnose_generation_batch, observe_generation_health
+from .detector import LoopAnalysis, NoEditDiagnosis, RepetitionSpec, TokenTailSpec, detect_loop_onset, diagnose_generation_batch, observe_generation_health
 from .evaluation import InstructionRegistry, _validate_grading_batch, evaluate_generation_batch
-from .localize import LocalizationReport, localize_loop_culprits
-from .patch import ModelBaseline, PatchConfig, PatchProposal, PatchResult, RestorationError, _tensor_sha256, _validate_patch_config, apply_patch_proposal, apply_surgical_patch, capture_model_baseline, freeze_patch_proposal, restore_weights
+from .localize import (
+    LocalizationReport,
+    build_norm_matched_random_column_control,
+    build_norm_matched_random_direction_control,
+    localize_loop_culprits,
+)
+from .patch import ModelBaseline, PatchBudget, PatchConfig, PatchProposal, PatchResult, RestorationError, _tensor_sha256, _validate_patch_config, apply_patch_proposal, apply_surgical_patch, capture_model_baseline, freeze_patch_proposal, restore_weights
 from .probe import ProbeCaptureBudget, collect_recorded_contrastive_activations, find_output_projections
-from .records import EvaluationRunIdentity, GenerationRecord, pair_generation_records, record_to_json
+from .records import BatchLimits, EvaluationRunIdentity, GenerationRecord, pair_generation_records, record_to_json
+from .selection import (
+    CandidateSelectionSpec,
+    DevelopmentSelectionPolicy,
+    FrozenSelectionArtifact,
+    select_development_candidate,
+)
 
 
 _PROBLEM_RESAMPLING_MAX_CELLS = 524288
@@ -79,43 +91,48 @@ class ProposalEvaluationIdentity:
     def pair_records(
         self, baseline: Sequence[GenerationRecord], candidate: Sequence[GenerationRecord], *,
         expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]] | None = None,
+        limits: BatchLimits | None = None,
     ) -> tuple[tuple[GenerationRecord, GenerationRecord], ...]:
-        contexts = self.run_identity.snapshot_prompt_contexts(expected_prompt_contexts)
+        contexts = self.run_identity.snapshot_prompt_contexts(expected_prompt_contexts, limits=limits)
         original = self.run_identity.validate_generations(baseline, candidate_id=self.baseline_candidate_id,
-                                                         expected_prompt_contexts=contexts)
+                                                         expected_prompt_contexts=contexts, limits=limits)
         edited = self.run_identity.validate_generations(candidate, candidate_id=self.proposal_candidate_id,
-                                                       expected_prompt_contexts=contexts)
+                                                       expected_prompt_contexts=contexts, limits=limits)
         return pair_generation_records(original, edited, expected_keys=self.run_identity.expected_keys)
 
     def summarize_quality(
         self, baseline: Sequence[GenerationRecord], candidate: Sequence[GenerationRecord], *,
         expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]] | None = None,
+        limits: BatchLimits | None = None,
     ) -> dict:
         """Count recorded quality transitions without accepting or selecting an edit."""
-        pairs = self.pair_records(baseline, candidate, expected_prompt_contexts=expected_prompt_contexts)
+        pairs = self.pair_records(baseline, candidate, expected_prompt_contexts=expected_prompt_contexts, limits=limits)
         return {"scope": "recorded_quality_counts_only", "proposal_evaluation_sha256": self.sha256,
                 **_paired_quality_counts(pairs)}
 
     def summarize_quality_by_item(
         self, baseline: Sequence[GenerationRecord], candidate: Sequence[GenerationRecord], *,
         expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]] | None = None,
+        limits: BatchLimits | None = None,
     ) -> tuple[dict, ...]:
         """Keep descriptive sample counts grouped by problem, without uncertainty claims."""
-        pairs = self.pair_records(baseline, candidate, expected_prompt_contexts=expected_prompt_contexts)
+        pairs = self.pair_records(baseline, candidate, expected_prompt_contexts=expected_prompt_contexts, limits=limits)
         return _paired_quality_by_item(pairs, self.sha256)
 
     def summarize_outcomes(
         self, baseline: Sequence[GenerationRecord], candidate: Sequence[GenerationRecord], *,
         expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]] | None = None,
+        limits: BatchLimits | None = None,
     ) -> dict:
         """Keep reported usability and health distinct from recorded correctness."""
-        pairs = self.pair_records(baseline, candidate, expected_prompt_contexts=expected_prompt_contexts)
+        pairs = self.pair_records(baseline, candidate, expected_prompt_contexts=expected_prompt_contexts, limits=limits)
         return _paired_outcome_summary(pairs, self.sha256)
 
     def summarize_quality_resampling(
         self, baseline: Sequence[GenerationRecord], candidate: Sequence[GenerationRecord], *,
         resampling_spec: ProblemResamplingSpec,
         expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]] | None = None,
+        limits: BatchLimits | None = None,
     ) -> dict:
         """Resample complete recorded problems without coverage or acceptance claims."""
         if type(resampling_spec) is not ProblemResamplingSpec:
@@ -124,7 +141,7 @@ class ProposalEvaluationIdentity:
         item_count = len(self.run_identity.dataset.items)
         if item_count * resampling_spec.replicates > _PROBLEM_RESAMPLING_MAX_CELLS:
             raise ValueError("Problem resampling exceeds the sampled-problem work budget")
-        pairs = self.pair_records(baseline, candidate, expected_prompt_contexts=expected_prompt_contexts)
+        pairs = self.pair_records(baseline, candidate, expected_prompt_contexts=expected_prompt_contexts, limits=limits)
         rows = _paired_quality_by_item(pairs, self.sha256)
         result = {"scope": "recorded_problem_resampling_only", "proposal_evaluation_sha256": self.sha256,
                   "resampling_spec_sha256": resampling_spec.sha256, "method": resampling_spec.method,
@@ -163,17 +180,21 @@ class DevelopmentGridIdentity:
 
     run_identity: EvaluationRunIdentity
     proposals: tuple[PatchProposal, ...]
+    limits: BatchLimits | None = None
 
     def __post_init__(self) -> None:
         if (type(self.run_identity) is not EvaluationRunIdentity
                 or self.run_identity.profile.track != "validated_repair"
                 or any(item.role != "development" for item in self.run_identity.dataset.items)):
             raise ValueError("Development grid requires one frozen repair run with only development roles")
+        if self.limits is not None and type(self.limits) is not BatchLimits:
+            raise ValueError("Development grid limits must be a BatchLimits instance")
         if (type(self.proposals) is not tuple or not 0 < len(self.proposals) <= 16
                 or any(type(proposal) is not PatchProposal for proposal in self.proposals)):
             raise ValueError("Development grid requires 1 to 16 immutable numerical proposals")
         planned_samples = len(self.run_identity.expected_keys) * (len(self.proposals) + 1)
-        if planned_samples > 4096:
+        max_planned = 4096 if self.limits is None else self.limits.max_samples * (len(self.proposals) + 1)
+        if planned_samples > max_planned:
             raise ValueError("Development grid exceeds the total planned-sample envelope")
         if any(proposal.alpha == 0.0 or not proposal.targets for proposal in self.proposals):
             raise ValueError("Development candidates require nonzero alpha and nonempty support; baseline is separate")
@@ -209,9 +230,10 @@ class DevelopmentGridIdentity:
     def summarize_quality(
         self, baseline: Sequence[GenerationRecord], candidates: dict[str, Sequence[GenerationRecord]], *,
         expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]] | None = None,
+        limits: BatchLimits | None = None,
     ) -> dict:
         """Join every recorded candidate before reporting descriptive quality."""
-        paired_batches = self._pair_batches(baseline, candidates, expected_prompt_contexts=expected_prompt_contexts)
+        paired_batches = self._pair_batches(baseline, candidates, expected_prompt_contexts=expected_prompt_contexts, limits=limits)
         rows = tuple({
             "alpha": identity.proposal.alpha, "candidate_id": identity.proposal_candidate_id,
             "quality": {"scope": "recorded_quality_counts_only", "proposal_evaluation_sha256": identity.sha256,
@@ -225,9 +247,10 @@ class DevelopmentGridIdentity:
     def summarize_outcomes(
         self, baseline: Sequence[GenerationRecord], candidates: dict[str, Sequence[GenerationRecord]], *,
         expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]] | None = None,
+        limits: BatchLimits | None = None,
     ) -> dict:
         """Report all recorded outcomes without selecting or accepting an edit."""
-        paired_batches = self._pair_batches(baseline, candidates, expected_prompt_contexts=expected_prompt_contexts)
+        paired_batches = self._pair_batches(baseline, candidates, expected_prompt_contexts=expected_prompt_contexts, limits=limits)
         rows = tuple({"alpha": identity.proposal.alpha, "candidate_id": identity.proposal_candidate_id,
                       "outcomes": _paired_outcome_summary(pairs, identity.sha256)}
                      for identity, pairs in paired_batches)
@@ -235,18 +258,67 @@ class DevelopmentGridIdentity:
                 "baseline_candidate_id": self.baseline_candidate_id, "candidates": rows,
                 "selection_decision": None, "repair_acceptance_validated": False}
 
+    def select_candidate(
+        self,
+        baseline: Sequence[GenerationRecord],
+        candidates: dict[str, Sequence[GenerationRecord]],
+        *,
+        policy: DevelopmentSelectionPolicy | None = None,
+        stored_norms: dict[str, float] | None = None,
+        clean_perplexities: dict[str, float] | None = None,
+        baseline_clean_perplexity: float | None = None,
+        expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]] | None = None,
+        limits: BatchLimits | None = None,
+    ) -> FrozenSelectionArtifact:
+        """Run deterministic WP07 development selection across this grid and emit a frozen selection artifact."""
+        identities = self.candidate_identities
+        expected_ids = {identity.proposal_candidate_id for identity in identities}
+        if type(candidates) is not dict or set(candidates) != expected_ids:
+            raise ValueError("Development grid selection requires exactly the declared candidate batches")
+        effective_limits = limits if limits is not None else self.limits
+        entries = [
+            (
+                CandidateSelectionSpec(
+                    candidate_id=identity.proposal_candidate_id,
+                    alpha=identity.proposal.alpha,
+                    proposal_sha256=identity.proposal.sha256,
+                    stored_delta_frobenius_norm=(
+                        None if stored_norms is None else stored_norms.get(identity.proposal_candidate_id)
+                    ),
+                    clean_perplexity=(
+                        None if clean_perplexities is None else clean_perplexities.get(identity.proposal_candidate_id)
+                    ),
+                ),
+                candidates[identity.proposal_candidate_id],
+            )
+            for identity in identities
+        ]
+        return select_development_candidate(
+            self.run_identity,
+            baseline,
+            baseline_candidate_id=self.baseline_candidate_id,
+            candidates=entries,
+            policy=policy,
+            baseline_clean_perplexity=baseline_clean_perplexity,
+            expected_prompt_contexts=expected_prompt_contexts,
+            limits=effective_limits,
+            development_grid_sha256=self.sha256,
+        )
+
     def _pair_batches(
         self, baseline: Sequence[GenerationRecord], candidates: dict[str, Sequence[GenerationRecord]], *,
         expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]] | None,
+        limits: BatchLimits | None = None,
     ) -> tuple[tuple[ProposalEvaluationIdentity, tuple[tuple[GenerationRecord, GenerationRecord], ...]], ...]:
         identities = self.candidate_identities
         if (type(candidates) is not dict or any(type(key) is not str for key in candidates)
                 or set(candidates) != {identity.proposal_candidate_id for identity in identities}):
             raise ValueError("Development grid requires exactly the declared candidate batches")
+        effective_limits = limits if limits is not None else self.limits
         batches = dict(candidates)
-        contexts = self.run_identity.snapshot_prompt_contexts(expected_prompt_contexts)
+        contexts = self.run_identity.snapshot_prompt_contexts(expected_prompt_contexts, limits=effective_limits)
         paired_batches = tuple(identity.pair_records(baseline, batches[identity.proposal_candidate_id],
-                                                     expected_prompt_contexts=contexts)
+                                                     expected_prompt_contexts=contexts, limits=effective_limits)
                                for identity in identities)
         return tuple(zip(identities, paired_batches))
 
@@ -259,6 +331,7 @@ class RecordedBaseline:
     baseline: ModelBaseline
     records: tuple[GenerationRecord, ...]
     prompt_contexts: tuple[tuple[str, tuple[int, ...], bool], ...]
+    limits: BatchLimits | None = None
     records_sha256: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -266,23 +339,28 @@ class RecordedBaseline:
                 or self.run_identity.profile.track != "validated_repair"
                 or any(item.role != "development" for item in self.run_identity.dataset.items)):
             raise ValueError("Recorded baseline requires a frozen development run and registered baseline")
-        if (type(self.records) is not tuple or not 0 < len(self.records) <= 16
+        if self.limits is not None and type(self.limits) is not BatchLimits:
+            raise ValueError("Recorded baseline limits must be a BatchLimits instance")
+        max_records = 16 if self.limits is None else self.limits.max_samples
+        max_serialized = 8 * 1024 * 1024 if self.limits is None else max(8 * 1024 * 1024, self.limits.max_jsonl_bytes)
+        if (type(self.records) is not tuple or not 0 < len(self.records) <= max_records
                 or any(type(record) is not GenerationRecord for record in self.records)):
-            raise ValueError("Recorded baseline requires at most 16 immutable generation records")
-        if (type(self.prompt_contexts) is not tuple or not 0 < len(self.prompt_contexts) <= 16
+            raise ValueError(f"Recorded baseline requires at most {max_records} immutable generation records")
+        if (type(self.prompt_contexts) is not tuple or not 0 < len(self.prompt_contexts) <= max_records
                 or any(type(context) is not tuple or len(context) != 3 or type(context[0]) is not str
                        for context in self.prompt_contexts)
                 or len({context[0] for context in self.prompt_contexts}) != len(self.prompt_contexts)):
             raise ValueError("Recorded baseline requires unique immutable independent prompt contexts")
         contexts = {item_id: (tokens, thinking) for item_id, tokens, thinking in self.prompt_contexts}
         records = self.run_identity.validate_generations(
-            self.records, candidate_id="baseline:" + self.baseline.sha256, expected_prompt_contexts=contexts)
+            self.records, candidate_id="baseline:" + self.baseline.sha256,
+            expected_prompt_contexts=contexts, limits=self.limits)
         digest = hashlib.sha256()
         serialized_bytes = 0
         for record in records:
             encoded = record_to_json(record).encode("utf-8")
             serialized_bytes += 8 + len(encoded)
-            if serialized_bytes > 8 * 1024 * 1024:
+            if serialized_bytes > max_serialized:
                 raise ValueError("Recorded baseline exceeds the serialized-record byte envelope")
             digest.update(len(encoded).to_bytes(8, "big"))
             digest.update(encoded)
@@ -316,7 +394,7 @@ class RecordedBaseline:
             raise ValueError("Recorded baseline content digest does not match the independent pin")
         if self.run_identity.sha256 != grid.run_identity.sha256 or self.baseline != grid.baseline_proposal.baseline:
             raise ValueError("Recorded baseline does not match the full grid run/numerical identity")
-        contexts = self.run_identity.snapshot_prompt_contexts(expected_prompt_contexts)
+        contexts = self.run_identity.snapshot_prompt_contexts(expected_prompt_contexts, limits=self.limits)
         if contexts is None or tuple(sorted((item_id, tokens, thinking) for item_id, (tokens, thinking) in contexts.items())) != self.prompt_contexts:
             raise ValueError("Recorded baseline does not match independent grid prompt contexts")
         return self.records
@@ -443,32 +521,46 @@ def compare_recorded_generations(
     candidate_id: str,
     registry: InstructionRegistry | None = None,
     expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]] | None = None,
+    limits: BatchLimits | None = None,
+    allow_gsm8k_projection_bridge: bool = False,
 ) -> dict:
     """Regrade complete source-reproduction pairs without selecting a repair."""
+    if limits is not None and type(limits) is not BatchLimits:
+        raise ValueError("Recorded comparison limits must be a BatchLimits instance")
+    if type(allow_gsm8k_projection_bridge) is not bool:
+        raise ValueError("allow_gsm8k_projection_bridge must be a boolean")
+    max_samples = 16 if limits is None else limits.max_samples
     if (type(run_identity) is not EvaluationRunIdentity
             or run_identity.profile.track != "source_reproduction"
             or any(item.role == "confirmation" for item in run_identity.dataset.items)
-            or len(run_identity.expected_keys) > 16):
-        raise ValueError("Recorded comparison requires a source-reproduction run with at most 16 samples and no confirmation items")
+            or len(run_identity.expected_keys) > max_samples):
+        raise ValueError(f"Recorded comparison requires a source-reproduction run with at most {max_samples} samples and no confirmation items")
     if baseline_candidate_id == candidate_id:
         raise ValueError("Recorded comparison requires distinct baseline and candidate IDs")
-    contexts = run_identity.snapshot_prompt_contexts(expected_prompt_contexts)
+    contexts = run_identity.snapshot_prompt_contexts(expected_prompt_contexts, limits=limits)
     batches = tuple(
         _validate_grading_batch(
             run_identity,
-            run_identity.validate_generations(records, candidate_id=identifier, expected_prompt_contexts=contexts),
-            candidate_id=identifier, registry=registry,
+            run_identity.validate_generations(records, candidate_id=identifier, expected_prompt_contexts=contexts, limits=limits),
+            candidate_id=identifier, registry=registry, limits=limits,
+            allow_gsm8k_projection_bridge=allow_gsm8k_projection_bridge,
         )
         for records, identifier in ((baseline_generations, baseline_candidate_id), (candidate_generations, candidate_id))
     )
     pair_generation_records(*batches, expected_keys=run_identity.expected_keys)
-    baseline = evaluate_generation_batch(run_identity, batches[0], candidate_id=baseline_candidate_id, registry=registry)
-    candidate = evaluate_generation_batch(run_identity, batches[1], candidate_id=candidate_id, registry=registry)
+    baseline = evaluate_generation_batch(
+        run_identity, batches[0], candidate_id=baseline_candidate_id, registry=registry,
+        limits=limits, allow_gsm8k_projection_bridge=allow_gsm8k_projection_bridge,
+    )
+    candidate = evaluate_generation_batch(
+        run_identity, batches[1], candidate_id=candidate_id, registry=registry,
+        limits=limits, allow_gsm8k_projection_bridge=allow_gsm8k_projection_bridge,
+    )
     pairs = pair_generation_records(baseline, candidate, expected_keys=run_identity.expected_keys)
     counts = _paired_outcome_counts(pairs)
     quality = counts["quality"]
     grouped = _pairs_by_item(pairs)
-    return {
+    report = {
         "schema_version": 1, "record_type": "recorded_comparison",
         "scope": "source_reproduction_recorded_comparison_only", "run_sha256": run_identity.sha256,
         "baseline_candidate_id": baseline_candidate_id, "candidate_id": candidate_id,
@@ -482,6 +574,11 @@ def compare_recorded_generations(
         "by_item": tuple({"item_id": item_id, **_paired_outcome_counts(grouped[item_id])} for item_id in sorted(grouped)),
         "selection_decision": None, "repair_acceptance_validated": False,
     }
+    if allow_gsm8k_projection_bridge:
+        report["gsm8k_projection_bridge_used"] = any(
+            item.evaluator_id == "source-mathqa-is-correct" for item in run_identity.dataset.items
+        )
+    return report
 
 
 @dataclass
@@ -554,6 +651,104 @@ def compute_sequence_perplexity(
         return math.exp(avg_nll)
     except OverflowError as error:
         raise ValueError("Measured perplexity is not representable as a finite float") from error
+
+
+@dataclass(frozen=True)
+class CleanPerplexityReceipt:
+    """Canonical receipt for clean-reference perplexity measured on a frozen prompt bundle."""
+
+    run_sha256: str
+    prompts_sha256: str
+    model_label: str
+    dtype: str
+    sequence_count: int
+    total_predicted_tokens: int
+    clean_perplexity: float
+    schema_version: int = field(default=1, init=False)
+    record_type: str = field(default="clean_perplexity_receipt", init=False)
+
+    def __post_init__(self) -> None:
+        for name in ("run_sha256", "prompts_sha256"):
+            digest = getattr(self, name)
+            if type(digest) is not str or len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+                raise ValueError(f"{name} must be a 64-character lowercase SHA-256")
+        if not isinstance(self.model_label, str) or not self.model_label.strip():
+            raise ValueError("model_label must be a nonempty string")
+        if not isinstance(self.dtype, str) or not self.dtype.strip():
+            raise ValueError("dtype must be a nonempty string")
+        if type(self.sequence_count) is not int or self.sequence_count < 1:
+            raise ValueError("sequence_count must be a positive integer")
+        if type(self.total_predicted_tokens) is not int or self.total_predicted_tokens < 1:
+            raise ValueError("total_predicted_tokens must be a positive integer")
+        if type(self.clean_perplexity) not in (int, float) or not math.isfinite(self.clean_perplexity) or self.clean_perplexity < 1.0:
+            raise ValueError("clean_perplexity must be a finite float >= 1.0")
+
+    def to_dict(self) -> Dict[str, object]:
+        return asdict(self)
+
+    @property
+    def sha256(self) -> str:
+        encoded = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    def to_json(self) -> str:
+        payload = dict(self.to_dict())
+        payload["receipt_sha256"] = self.sha256
+        return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+@torch.no_grad()
+def measure_recorded_clean_perplexity(
+    model: nn.Module,
+    run_identity: EvaluationRunIdentity,
+    prompt_contexts: Dict[str, tuple[tuple[int, ...], bool]],
+    *,
+    limits: BatchLimits | None = None,
+    model_label: str = "in_memory",
+    prompts_sha256: str | None = None,
+) -> CleanPerplexityReceipt:
+    """Measure deterministic clean-reference perplexity on a pinned clean_reference bundle."""
+    if not isinstance(run_identity, EvaluationRunIdentity):
+        raise ValueError("measure_recorded_clean_perplexity requires a frozen EvaluationRunIdentity")
+    if run_identity.profile.track != "validated_repair":
+        raise ValueError("Clean perplexity measurement requires a validated_repair run profile")
+    if any(item.role != "clean_reference" for item in run_identity.dataset.items):
+        raise ValueError("Clean perplexity measurement requires a pure clean_reference run manifest")
+    validated = run_identity.snapshot_prompt_contexts(prompt_contexts, limits=limits)
+    if validated is None:
+        raise ValueError("Clean perplexity measurement requires complete pinned prompt contexts")
+
+    ordered_ids = sorted(item.item_id for item in run_identity.dataset.items)
+    sequences: List[torch.Tensor] = []
+    total_predicted_tokens = 0
+    for item_id in ordered_ids:
+        token_ids, _thinking_open = validated[item_id]
+        if len(token_ids) < 2:
+            raise ValueError(f"Clean reference item {item_id} requires at least 2 prompt tokens for perplexity")
+        sequences.append(torch.tensor(token_ids, dtype=torch.int64))
+        total_predicted_tokens += len(token_ids) - 1
+
+    perplexity = float(compute_sequence_perplexity(model, sequences))
+    if not math.isfinite(perplexity) or perplexity < 1.0:
+        raise ValueError("Measured clean perplexity must be finite and >= 1.0")
+
+    if prompts_sha256 is None:
+        serialized = {item_id: [list(validated[item_id][0]), validated[item_id][1]] for item_id in ordered_ids}
+        prompts_sha256 = hashlib.sha256(
+            json.dumps(serialized, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        ).hexdigest()
+
+    first_param = next(model.parameters(), None)
+    dtype_name = str(first_param.dtype) if first_param is not None else "unknown"
+    return CleanPerplexityReceipt(
+        run_sha256=run_identity.sha256,
+        prompts_sha256=prompts_sha256,
+        model_label=model_label,
+        dtype=dtype_name,
+        sequence_count=len(sequences),
+        total_predicted_tokens=total_predicted_tokens,
+        clean_perplexity=perplexity,
+    )
 
 
 def _build_trial_restorer(model: nn.Module, backup: Dict[str, torch.Tensor]) -> Callable[[], None]:
@@ -647,15 +842,25 @@ def patch_trial(model: nn.Module, proposal: PatchProposal) -> Iterator[PatchResu
 
 
 def audit_control_perturbations(
-    model: nn.Module, targeted: PatchProposal, controls: dict[str, PatchProposal],
+    model: nn.Module,
+    targeted: PatchProposal,
+    controls: dict[str, PatchProposal],
+    *,
+    norm_rel_tol: float | None = None,
+    require_per_matrix_match: bool = True,
 ) -> dict:
-    """Measure stored numerical controls without forwards, selection or matching claims."""
+    """Measure stored numerical controls serially with guaranteed rollback; optionally verify post-cast norm matching."""
     if (not isinstance(model, nn.Module) or type(targeted) is not PatchProposal
             or type(controls) is not dict or not 0 < len(controls) <= 8):
         raise ValueError("Control comparison requires a model, target and 1 to 8 declared controls")
     if (any(type(label) is not str or not 0 < len(label) <= 64 or label != label.strip() for label in controls)
             or any(type(proposal) is not PatchProposal for proposal in controls.values())):
         raise ValueError("Control comparison requires bounded plain labels and frozen proposals")
+    if norm_rel_tol is not None:
+        if isinstance(norm_rel_tol, bool) or not isinstance(norm_rel_tol, (int, float)) or not math.isfinite(norm_rel_tol) or not 0.0 < norm_rel_tol <= 1.0:
+            raise ValueError("Control norm_rel_tol must be finite and in (0, 1]")
+    if type(require_per_matrix_match) is not bool:
+        raise ValueError("require_per_matrix_match must be a boolean")
     declarations = dict(controls)
     proposals = (targeted, *declarations.values())
     if any(proposal.alpha == 0.0 or not proposal.targets for proposal in proposals):
@@ -693,18 +898,67 @@ def audit_control_perturbations(
         return snapshot
 
     target_audit = audit(targeted)
+    target_total = target_audit["stored_delta_frobenius_norm"]
+    target_by_module = {
+        metric["module_name"]: metric["stored_delta_frobenius_norm"]
+        for metric in target_audit["matrix_metrics"]
+    }
     rows = []
+    all_within_tol = norm_rel_tol is not None and target_total > 0.0
     for label in sorted(declarations):
         control_audit = audit(declarations[label])
-        rows.append({
+        ctrl_total = control_audit["stored_delta_frobenius_norm"]
+        row = {
             "label": label, "audit": control_audit,
-            "stored_norm_difference": control_audit["stored_delta_frobenius_norm"] - target_audit["stored_delta_frobenius_norm"],
+            "stored_norm_difference": ctrl_total - target_total,
             "support_entries_difference": control_audit["support_entries"] - target_audit["support_entries"],
             "bitwise_changed_entries_difference": control_audit["bitwise_changed_entries"] - target_audit["bitwise_changed_entries"],
-        })
-    return {"scope": "registered_stored_control_comparison_only", "baseline_sha256": targeted.baseline.sha256,
-            "targeted": target_audit, "controls": tuple(rows), "norm_matching_validated": False,
-            "causal_utility_measured": False, "repair_acceptance_validated": False}
+        }
+        if norm_rel_tol is not None:
+            total_rel_err = (
+                abs(ctrl_total - target_total) / target_total
+                if target_total > 0.0
+                else (0.0 if ctrl_total == 0.0 else math.inf)
+            )
+            ctrl_by_module = {
+                metric["module_name"]: metric["stored_delta_frobenius_norm"]
+                for metric in control_audit["matrix_metrics"]
+            }
+            same_modules = set(ctrl_by_module) == set(target_by_module)
+            per_mat_errors: dict[str, float] = {}
+            for mod_name in sorted(target_by_module):
+                t_val = target_by_module[mod_name]
+                if mod_name not in ctrl_by_module:
+                    per_mat_errors[mod_name] = math.inf
+                else:
+                    c_val = ctrl_by_module[mod_name]
+                    per_mat_errors[mod_name] = (
+                        abs(c_val - t_val) / t_val
+                        if t_val > 0.0
+                        else (0.0 if c_val == 0.0 else math.inf)
+                    )
+            within_total = target_total > 0.0 and total_rel_err <= norm_rel_tol
+            within_mats = same_modules and all(err <= norm_rel_tol for err in per_mat_errors.values())
+            within = within_total and (within_mats if require_per_matrix_match else True)
+            row["stored_norm_relative_error"] = total_rel_err
+            row["per_matrix_relative_errors"] = per_mat_errors
+            row["within_norm_tolerance"] = within
+            if not within:
+                all_within_tol = False
+        rows.append(row)
+    report = {
+        "scope": "registered_stored_control_comparison_only",
+        "baseline_sha256": targeted.baseline.sha256,
+        "targeted": target_audit,
+        "controls": tuple(rows),
+        "norm_matching_validated": all_within_tol if norm_rel_tol is not None else False,
+        "causal_utility_measured": False,
+        "repair_acceptance_validated": False,
+    }
+    if norm_rel_tol is not None:
+        report["norm_rel_tol"] = float(norm_rel_tol)
+        report["require_per_matrix_match"] = require_per_matrix_match
+    return report
 
 
 def _freeze_record_prompt_contexts(
@@ -771,21 +1025,21 @@ class RecordedDiscoveryTrial:
     pairs: tuple[tuple[GenerationRecord, GenerationRecord], ...] = ()
 
 
-def run_recorded_discovery_trial(
+def _run_recorded_discovery_candidates(
     model: nn.Module, run: EvaluationRunIdentity,
     record_callback: Callable[[nn.Module, str], Sequence[GenerationRecord]], *,
     expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]],
     repetition_spec: RepetitionSpec, probe_budget: ProbeCaptureBudget,
     position_convention: Literal["observed_token", "predictive_next_token"],
-    patch_config: PatchConfig, registry: InstructionRegistry | None = None,
-) -> RecordedDiscoveryTrial:
-    """Localize and test one signed-writer proposal, without selecting or exporting it.
-
-    The caller supplies raw captures from an already admitted runtime. Neither
-    runtime/checkpoint admission nor matched-behavior or repair acceptance is
-    established here. Only fresh token observations influence the proposal;
-    task grading happens after both baseline and candidate transactions close.
-    """
+    patch_config: PatchConfig, alphas: tuple[float, ...],
+    registry: InstructionRegistry | None = None,
+    tail_spec: TokenTailSpec | None = None,
+    limits: BatchLimits | None = None,
+    min_positive_columns: int | None = None,
+    include_post_recovery_clean: bool = False,
+    balance_by: Literal["item", "sample"] = "item",
+    allow_gsm8k_projection_bridge: bool = False,
+) -> tuple[RecordedDiscoveryTrial, ...]:
     if (type(run) is not EvaluationRunIdentity or run.profile.track != "validated_repair"
             or any(item.role not in ("diagnostic", "development") for item in run.dataset.items)):
         raise ValueError("Recorded discovery trial requires repair diagnostic/development roles")
@@ -794,62 +1048,179 @@ def run_recorded_discovery_trial(
     if (type(repetition_spec) is not RepetitionSpec or type(probe_budget) is not ProbeCaptureBudget
             or position_convention not in ("observed_token", "predictive_next_token")):
         raise ValueError("Recorded discovery trial requires bounded repetition and probe declarations")
+    if tail_spec is not None and type(tail_spec) is not TokenTailSpec:
+        raise ValueError("Recorded discovery trial requires a frozen TokenTailSpec or None")
+    if limits is not None and type(limits) is not BatchLimits:
+        raise ValueError("Recorded discovery trial requires a BatchLimits instance or None")
+    if type(allow_gsm8k_projection_bridge) is not bool:
+        raise ValueError("allow_gsm8k_projection_bridge must be a boolean")
     if type(patch_config) is not PatchConfig:
         raise ValueError("Recorded discovery trial requires a patch configuration")
-    config = replace(patch_config)
-    _validate_patch_config(config)
-    if (config.baseline is None or config.budget is None or config.alpha == 0
-            or not 0 < config.top_k_matrices <= config.budget.max_matrices
-            or config.mode != "top_k_columns"):
+    if not alphas or len(alphas) > 16:
+        raise ValueError("Recorded discovery requires between 1 and 16 candidate alphas")
+    if any(isinstance(a, bool) or not isinstance(a, (int, float)) or not math.isfinite(a) or a <= 0.0 for a in alphas):
+        raise ValueError("Recorded discovery candidate alphas must be finite positive floats")
+    if len(set(float(a) for a in alphas)) != len(alphas):
+        raise ValueError("Recorded discovery candidate alphas must be unique")
+
+    base_config = replace(patch_config, alpha=float(alphas[0]))
+    for alpha in alphas:
+        _validate_patch_config(replace(patch_config, alpha=float(alpha)))
+    if (base_config.baseline is None or base_config.budget is None
+            or not 0 < base_config.top_k_matrices <= base_config.budget.max_matrices
+            or base_config.mode != "top_k_columns"):
         raise ValueError("Recorded discovery trial requires a nonzero, baseline-bound top-k writer configuration")
-    contexts = run.snapshot_prompt_contexts(expected_prompt_contexts)
-    if contexts is None or len(run.expected_keys) > min(16, probe_budget.max_sequences):
+    resolved_min_pos = base_config.top_k_columns if min_positive_columns is None else min_positive_columns
+    if type(resolved_min_pos) is not int or not 1 <= resolved_min_pos <= base_config.top_k_columns:
+        raise ValueError("min_positive_columns must be an integer between 1 and top_k_columns")
+
+    contexts = run.snapshot_prompt_contexts(expected_prompt_contexts, limits=limits)
+    max_samples = 16 if limits is None else limits.max_samples
+    if contexts is None or len(run.expected_keys) > min(max_samples, probe_budget.max_sequences):
         raise ValueError("Recorded discovery trial requires independent contexts and a bounded cohort")
 
-    zero = ProposalEvaluationIdentity(run, PatchProposal(config.baseline, config.budget, 0.0, ()))
+    zero = ProposalEvaluationIdentity(run, PatchProposal(base_config.baseline, base_config.budget, 0.0, ()))
 
     def capture(candidate_id: str) -> tuple[GenerationRecord, ...]:
-        records = run.validate_generations(record_callback(model, candidate_id), candidate_id=candidate_id,
-                                           expected_prompt_contexts=contexts)
+        records = run.validate_generations(
+            record_callback(model, candidate_id), candidate_id=candidate_id,
+            expected_prompt_contexts=contexts, limits=limits,
+        )
         if any(record.health is not None or record.quality is not None for record in records):
             raise ValueError("Recorded discovery trial requires raw captures without health or grades")
         return tuple(replace(record, health=observe_generation_health(
-            record, thinking_required=run.profile.thinking, profile=run.profile, repetition_spec=repetition_spec,
+            record, thinking_required=run.profile.thinking, profile=run.profile,
+            repetition_spec=repetition_spec, tail_spec=tail_spec,
         )) for record in records)
 
     with patch_trial(model, zero.proposal):
         baseline = capture(zero.baseline_candidate_id)
-        diagnosis = diagnose_generation_batch(run, baseline, candidate_id=zero.baseline_candidate_id,
-                                              expected_prompt_contexts=contexts)
-        _validate_grading_batch(run, baseline, candidate_id=zero.baseline_candidate_id, registry=registry)
+        diagnosis = diagnose_generation_batch(
+            run, baseline, candidate_id=zero.baseline_candidate_id,
+            expected_prompt_contexts=contexts, limits=limits,
+        )
+        _validate_grading_batch(
+            run, baseline, candidate_id=zero.baseline_candidate_id, registry=registry,
+            limits=limits, allow_gsm8k_projection_bridge=allow_gsm8k_projection_bridge,
+        )
         observations = tuple(record.health.repetition for record in baseline if record.health is not None)
         if (len(observations) != len(baseline) or any(obs is None or obs.status != "complete" for obs in observations)
                 or any(not record.generated_token_ids for record in baseline)):
-            return RecordedDiscoveryTrial("abstained", diagnosis, "baseline_repetition_unavailable")
+            return (RecordedDiscoveryTrial("abstained", diagnosis, "baseline_repetition_unavailable"),)
         if "literal_repetition_observed" not in diagnosis.reasons:
-            return RecordedDiscoveryTrial("abstained", diagnosis, "no_literal_repetition")
+            return (RecordedDiscoveryTrial("abstained", diagnosis, "no_literal_repetition"),)
         if all(obs.spans for obs in observations if obs is not None):
-            return RecordedDiscoveryTrial("abstained", diagnosis, "no_nonrepetitive_trajectory")
+            return (RecordedDiscoveryTrial("abstained", diagnosis, "no_nonrepetitive_trajectory"),)
         activations = collect_recorded_contrastive_activations(
             model, baseline, convention=position_convention, capture_budget=probe_budget,
+            include_post_recovery_clean=include_post_recovery_clean, balance_by=balance_by,
         )
         localization = localize_loop_culprits(
-            model, activations, top_columns_per_matrix=config.top_k_columns,
-            min_positive_columns=config.top_k_columns,
+            model, activations, top_columns_per_matrix=base_config.top_k_columns,
+            min_positive_columns=resolved_min_pos,
         )
         if localization.abstained:
-            return RecordedDiscoveryTrial("abstained", diagnosis, localization.abstention_reason)
-        proposal = freeze_patch_proposal(localization, config)
+            return (RecordedDiscoveryTrial("abstained", diagnosis, localization.abstention_reason),)
+        freeze_mode = "declared_columns" if min_positive_columns is not None else base_config.mode
+        proposals = tuple(
+            freeze_patch_proposal(localization, replace(base_config, alpha=float(alpha), mode=freeze_mode))
+            for alpha in alphas
+        )
 
-    identity = ProposalEvaluationIdentity(run, proposal)
-    with patch_trial(model, proposal) as patch_result:
-        if patch_result.is_noop:
-            return RecordedDiscoveryTrial("abstained", diagnosis, "no_stored_effect", proposal, patch_result)
-        candidate = capture(identity.proposal_candidate_id)
-    baseline = evaluate_generation_batch(run, baseline, candidate_id=identity.baseline_candidate_id, registry=registry)
-    candidate = evaluate_generation_batch(run, candidate, candidate_id=identity.proposal_candidate_id, registry=registry)
-    pairs = identity.pair_records(baseline, candidate, expected_prompt_contexts=contexts)
-    return RecordedDiscoveryTrial("trial_observed", diagnosis, proposal=proposal, patch_result=patch_result, pairs=pairs)
+    graded_baseline: tuple[GenerationRecord, ...] | None = None
+    trials: list[RecordedDiscoveryTrial] = []
+    for proposal in proposals:
+        identity = ProposalEvaluationIdentity(run, proposal)
+        with patch_trial(model, proposal) as patch_result:
+            if patch_result.is_noop:
+                trials.append(RecordedDiscoveryTrial("abstained", diagnosis, "no_stored_effect", proposal, patch_result))
+                continue
+            candidate = capture(identity.proposal_candidate_id)
+        if graded_baseline is None:
+            graded_baseline = evaluate_generation_batch(
+                run, baseline, candidate_id=identity.baseline_candidate_id, registry=registry,
+                limits=limits, allow_gsm8k_projection_bridge=allow_gsm8k_projection_bridge,
+            )
+        graded_candidate = evaluate_generation_batch(
+            run, candidate, candidate_id=identity.proposal_candidate_id, registry=registry,
+            limits=limits, allow_gsm8k_projection_bridge=allow_gsm8k_projection_bridge,
+        )
+        pairs = identity.pair_records(
+            graded_baseline, graded_candidate, expected_prompt_contexts=contexts, limits=limits,
+        )
+        trials.append(RecordedDiscoveryTrial("trial_observed", diagnosis, proposal=proposal, patch_result=patch_result, pairs=pairs))
+    return tuple(trials)
+
+
+def run_recorded_discovery_trial(
+    model: nn.Module, run: EvaluationRunIdentity,
+    record_callback: Callable[[nn.Module, str], Sequence[GenerationRecord]], *,
+    expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]],
+    repetition_spec: RepetitionSpec, probe_budget: ProbeCaptureBudget,
+    position_convention: Literal["observed_token", "predictive_next_token"],
+    patch_config: PatchConfig, registry: InstructionRegistry | None = None,
+    tail_spec: TokenTailSpec | None = None,
+    limits: BatchLimits | None = None,
+    min_positive_columns: int | None = None,
+    include_post_recovery_clean: bool = False,
+    balance_by: Literal["item", "sample"] = "item",
+    allow_gsm8k_projection_bridge: bool = False,
+) -> RecordedDiscoveryTrial:
+    """Localize and test one signed-writer proposal, without selecting or exporting it.
+
+    The caller supplies raw captures from an already admitted runtime. Neither
+    runtime/checkpoint admission nor matched-behavior or repair acceptance is
+    established here. Only fresh token observations influence the proposal;
+    task grading happens after both baseline and candidate transactions close.
+    """
+    if type(patch_config) is not PatchConfig:
+        raise ValueError("Recorded discovery trial requires a patch configuration")
+    if isinstance(patch_config.alpha, bool) or not isinstance(patch_config.alpha, (int, float)) or not math.isfinite(patch_config.alpha) or patch_config.alpha == 0:
+        raise ValueError("Recorded discovery trial requires a nonzero, baseline-bound top-k writer configuration")
+    return _run_recorded_discovery_candidates(
+        model, run, record_callback,
+        expected_prompt_contexts=expected_prompt_contexts,
+        repetition_spec=repetition_spec, probe_budget=probe_budget,
+        position_convention=position_convention,
+        patch_config=patch_config, alphas=(float(patch_config.alpha),),
+        registry=registry, tail_spec=tail_spec, limits=limits,
+        min_positive_columns=min_positive_columns,
+        include_post_recovery_clean=include_post_recovery_clean,
+        balance_by=balance_by,
+        allow_gsm8k_projection_bridge=allow_gsm8k_projection_bridge,
+    )[0]
+
+
+def run_recorded_alpha_sweep(
+    model: nn.Module, run: EvaluationRunIdentity,
+    record_callback: Callable[[nn.Module, str], Sequence[GenerationRecord]], *,
+    expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]],
+    repetition_spec: RepetitionSpec, probe_budget: ProbeCaptureBudget,
+    position_convention: Literal["observed_token", "predictive_next_token"],
+    patch_config: PatchConfig, alphas: Sequence[float],
+    registry: InstructionRegistry | None = None,
+    tail_spec: TokenTailSpec | None = None,
+    limits: BatchLimits | None = None,
+    min_positive_columns: int | None = None,
+    include_post_recovery_clean: bool = False,
+    balance_by: Literal["item", "sample"] = "item",
+    allow_gsm8k_projection_bridge: bool = False,
+) -> tuple[RecordedDiscoveryTrial, ...]:
+    """Evaluate a bounded sequence of candidate alphas from one frozen zero baseline without selecting or exporting."""
+    if type(alphas) not in (tuple, list):
+        raise ValueError("Recorded alpha sweep requires a tuple or list of candidate alphas")
+    return _run_recorded_discovery_candidates(
+        model, run, record_callback,
+        expected_prompt_contexts=expected_prompt_contexts,
+        repetition_spec=repetition_spec, probe_budget=probe_budget,
+        position_convention=position_convention,
+        patch_config=patch_config, alphas=tuple(alphas),
+        registry=registry, tail_spec=tail_spec, limits=limits,
+        min_positive_columns=min_positive_columns,
+        include_post_recovery_clean=include_post_recovery_clean,
+        balance_by=balance_by,
+        allow_gsm8k_projection_bridge=allow_gsm8k_projection_bridge,
+    )
 
 
 @torch.no_grad()
@@ -996,3 +1367,277 @@ def run_alpha_sweep(
         best_regressed_count=best.regressed_count,
         candidates=candidates,
     )
+
+
+def _alpha_slug(alpha: float) -> str:
+    return f"{float(alpha):.6g}".replace("-", "m").replace(".", "p")
+
+
+@torch.no_grad()
+def build_trial_candidate_grid(
+    model: nn.Module,
+    *,
+    base_checkpoint_dir: str | Path,
+    diagnostic_run: EvaluationRunIdentity,
+    diagnostic_records: Sequence[GenerationRecord],
+    output_dir: str | Path,
+    candidate_id: str,
+    expected_prompt_contexts: Dict[str, tuple[tuple[int, ...], bool]],
+    alphas: Sequence[float],
+    top_k_matrices: int = 2,
+    top_k_columns: int = 64,
+    min_positive_columns: int | None = None,
+    include_norm_matched_controls: bool = True,
+    control_seed: int = 0,
+    repetition_spec: RepetitionSpec | None = None,
+    tail_spec: TokenTailSpec | None = None,
+    probe_budget: ProbeCaptureBudget | None = None,
+    patch_budget: PatchBudget | None = None,
+    position_convention: Literal["observed_token", "predictive_next_token"] = "observed_token",
+    include_post_recovery_clean: bool = True,
+    balance_by: Literal["item", "sample"] = "item",
+    limits: BatchLimits | None = None,
+    dev_generations_dir: str = ".runs/wp07/dev",
+) -> Dict[str, object]:
+    """Localize on diagnostic records and materialize unvalidated trial checkpoints for NGC evaluation."""
+    if type(diagnostic_run) is not EvaluationRunIdentity or diagnostic_run.profile.track != "validated_repair":
+        raise ValueError("Trial candidate grid requires a frozen validated_repair diagnostic run")
+    if any(item.role != "diagnostic" for item in diagnostic_run.dataset.items):
+        raise ValueError("Trial candidate grid requires a pure diagnostic run manifest (zero leakage)")
+    if not isinstance(model, nn.Module) or any(m.training for m in model.modules()):
+        raise ValueError("Trial candidate grid requires an eval-mode model")
+    if type(include_norm_matched_controls) is not bool or type(include_post_recovery_clean) is not bool:
+        raise ValueError("include_norm_matched_controls and include_post_recovery_clean must be booleans")
+    if type(control_seed) is not int or control_seed < 0:
+        raise ValueError("control_seed must be a nonnegative integer")
+    if not alphas or len(alphas) > 16:
+        raise ValueError("alphas must contain between 1 and 16 positive floats")
+    if any(isinstance(a, bool) or not isinstance(a, (int, float)) or not math.isfinite(a) or not (0.0 < float(a) <= 6.0) for a in alphas):
+        raise ValueError("All candidate alphas must be finite floats in (0, 6]")
+    ordered_alphas = tuple(sorted(set(float(a) for a in alphas)))
+    if len(ordered_alphas) != len(alphas):
+        raise ValueError("Candidate alphas must be unique")
+
+    effective_limits = BatchLimits.for_run(diagnostic_run) if limits is None else limits
+    contexts = diagnostic_run.snapshot_prompt_contexts(expected_prompt_contexts, limits=effective_limits)
+    if contexts is None:
+        raise ValueError("Trial candidate grid requires complete pinned prompt contexts")
+
+    validated = diagnostic_run.validate_generations(
+        diagnostic_records,
+        candidate_id=candidate_id,
+        expected_prompt_contexts=contexts,
+        limits=effective_limits,
+    )
+    profile = diagnostic_run.profile
+    effective_rep_spec = (
+        repetition_spec
+        if repetition_spec is not None
+        else RepetitionSpec(max_tokens=max(9, min(profile.max_new_tokens, 32768)))
+    )
+    observed_records: list[GenerationRecord] = []
+    for rec in validated:
+        if rec.health is None or rec.health.repetition is None or (tail_spec is not None and rec.health.token_tail is None):
+            health = observe_generation_health(
+                rec,
+                thinking_required=profile.thinking,
+                repetition_spec=effective_rep_spec,
+                tail_spec=tail_spec,
+                profile=profile,
+            )
+            observed_records.append(replace(rec, health=health))
+        else:
+            observed_records.append(rec)
+
+    out_root = Path(output_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    diagnosis = diagnose_generation_batch(
+        diagnostic_run,
+        tuple(observed_records),
+        candidate_id=candidate_id,
+        expected_prompt_contexts=contexts,
+        limits=effective_limits,
+    )
+    observations = tuple(r.health.repetition for r in observed_records if r.health is not None)
+
+    def _emit_abstained(reason: str) -> Dict[str, object]:
+        receipt: Dict[str, object] = {
+            "schema_version": 1,
+            "record_type": "trial_candidate_grid_receipt",
+            "repair_acceptance_validated": False,
+            "outcome": "abstained",
+            "abstention_reason": reason,
+            "diagnostic_run_sha256": diagnostic_run.sha256,
+            "diagnosis_reasons": list(diagnosis.reasons),
+            "candidates": [],
+        }
+        (out_root / "trial_candidates_receipt.json").write_text(
+            json.dumps(receipt, indent=2, sort_keys=True, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        return receipt
+
+    if (
+        len(observations) != len(observed_records)
+        or any(obs is None or obs.status != "complete" for obs in observations)
+        or any(not r.generated_token_ids for r in observed_records)
+    ):
+        return _emit_abstained("baseline_repetition_unavailable")
+    if "literal_repetition_observed" not in diagnosis.reasons:
+        return _emit_abstained("no_literal_repetition")
+    if all(obs.spans for obs in observations if obs is not None):
+        return _emit_abstained("no_nonrepetitive_trajectory")
+
+    max_seq_len = max(len(r.prompt_token_ids) + len(r.generated_token_ids) for r in observed_records)
+    total_tokens = sum(len(r.prompt_token_ids) + len(r.generated_token_ids) for r in observed_records)
+    effective_probe_budget = (
+        probe_budget
+        if probe_budget is not None
+        else ProbeCaptureBudget(
+            max_sequences=max(16, len(observed_records)),
+            max_sequence_tokens=max(64, max_seq_len),
+            max_total_tokens=max(512, total_tokens),
+            max_summary_elements=max(65536, len(observed_records) * 1024 * 1024),
+            max_reduction_elements=max(262144, total_tokens * 1024 * 1024),
+        )
+    )
+    activations = collect_recorded_contrastive_activations(
+        model,
+        tuple(observed_records),
+        convention=position_convention,
+        capture_budget=effective_probe_budget,
+        include_post_recovery_clean=include_post_recovery_clean,
+        balance_by=balance_by,
+    )
+    resolved_min_pos = top_k_columns if min_positive_columns is None else min_positive_columns
+    localization = localize_loop_culprits(
+        model,
+        activations,
+        top_columns_per_matrix=top_k_columns,
+        min_positive_columns=resolved_min_pos,
+    )
+    if localization.abstained:
+        return _emit_abstained(localization.abstention_reason or "localization_abstained")
+
+    baseline = capture_model_baseline(model)
+    effective_patch_budget = (
+        patch_budget
+        if patch_budget is not None
+        else PatchBudget(
+            max_alpha=6.0,
+            max_matrices=max(top_k_matrices, 4),
+            max_distinct_layers=max(top_k_matrices, 4),
+            max_touched_entries=max(1024 * 1024, top_k_matrices * top_k_columns * 16384),
+            max_bitwise_changed_entries=max(1024 * 1024, top_k_matrices * top_k_columns * 16384),
+            max_matrix_relative_frobenius_change=1.0,
+            max_model_relative_frobenius_change=1.0,
+        )
+    )
+    freeze_mode: Literal["top_k_columns", "declared_columns"] = (
+        "declared_columns" if min_positive_columns is not None else "top_k_columns"
+    )
+
+    from .manifest import materialize_trial_checkpoint
+
+    materialized: list[Dict[str, object]] = []
+    dev_template: list[Dict[str, object]] = []
+    trials_dir = out_root / "trials"
+    for idx, alpha in enumerate(ordered_alphas):
+        slug = _alpha_slug(alpha)
+        cfg = PatchConfig(
+            alpha=alpha,
+            top_k_matrices=top_k_matrices,
+            mode=freeze_mode,
+            top_k_columns=top_k_columns,
+            baseline=baseline,
+            budget=effective_patch_budget,
+        )
+        targeted_proposal = freeze_patch_proposal(localization, cfg)
+        arm_specs: list[tuple[str, Literal["targeted", "random_direction_control", "random_column_control"], PatchProposal, Dict[str, object]]] = [
+            (f"targeted_a{slug}", "targeted", targeted_proposal, {}),
+        ]
+        if include_norm_matched_controls:
+            dir_ctrl = build_norm_matched_random_direction_control(
+                model, targeted_proposal, seed=control_seed + 2 * idx,
+            )
+            col_ctrl = build_norm_matched_random_column_control(
+                model, targeted_proposal, seed=control_seed + 2 * idx + 1,
+            )
+            arm_specs.append((
+                f"ctrl_dir_a{slug}",
+                "random_direction_control",
+                dir_ctrl.control_proposal,
+                {
+                    "control_seed": control_seed + 2 * idx,
+                    "target_stored_frobenius_norm": dir_ctrl.target_stored_frobenius_norm,
+                    "control_stored_frobenius_norm": dir_ctrl.control_stored_frobenius_norm,
+                    "total_relative_error": dir_ctrl.total_relative_error,
+                },
+            ))
+            arm_specs.append((
+                f"ctrl_col_a{slug}",
+                "random_column_control",
+                col_ctrl.control_proposal,
+                {
+                    "control_seed": control_seed + 2 * idx + 1,
+                    "target_stored_frobenius_norm": col_ctrl.target_stored_frobenius_norm,
+                    "control_stored_frobenius_norm": col_ctrl.control_stored_frobenius_norm,
+                    "total_relative_error": col_ctrl.total_relative_error,
+                },
+            ))
+
+        for cand_id, arm_name, prop, extra_meta in arm_specs:
+            ckpt_dir = trials_dir / cand_id
+            trial_manifest = materialize_trial_checkpoint(
+                base_checkpoint_dir=base_checkpoint_dir,
+                proposal=prop,
+                output_dir=ckpt_dir,
+                candidate_id=cand_id,
+                arm=arm_name,
+                extra_metadata=extra_meta,
+            )
+            entry: Dict[str, object] = {
+                "candidate_id": cand_id,
+                "arm": arm_name,
+                "alpha": float(prop.alpha),
+                "proposal_sha256": prop.sha256,
+                "stored_delta_frobenius_norm": trial_manifest["stored_delta_frobenius_norm"],
+                "bitwise_changed_entries": trial_manifest["bitwise_changed_entries"],
+                "checkpoint_dir": str(ckpt_dir),
+                "trial_manifest_path": str(ckpt_dir / "trial_manifest.json"),
+                "trial_manifest_sha256": trial_manifest["manifest_sha256"],
+            }
+            if extra_meta:
+                entry["control_metrics"] = extra_meta
+            materialized.append(entry)
+            if arm_name == "targeted":
+                dev_template.append({
+                    "candidate_id": cand_id,
+                    "alpha": float(prop.alpha),
+                    "proposal_sha256": prop.sha256,
+                    "stored_delta_frobenius_norm": trial_manifest["stored_delta_frobenius_norm"],
+                    "generations_path": str(Path(dev_generations_dir) / f"{cand_id}.graded.jsonl"),
+                })
+
+    receipt: Dict[str, object] = {
+        "schema_version": 1,
+        "record_type": "trial_candidate_grid_receipt",
+        "repair_acceptance_validated": False,
+        "outcome": "materialized",
+        "diagnostic_run_sha256": diagnostic_run.sha256,
+        "baseline_sha256": baseline.sha256,
+        "diagnosis_reasons": list(diagnosis.reasons),
+        "localization_summary": localization.to_summary_dict(top_k=max(5, top_k_matrices)),
+        "development_candidates_template_path": str(out_root / "development_candidates.template.json"),
+        "candidates": materialized,
+    }
+    (out_root / "development_candidates.template.json").write_text(
+        json.dumps(dev_template, indent=2, sort_keys=True, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    (out_root / "trial_candidates_receipt.json").write_text(
+        json.dumps(receipt, indent=2, sort_keys=True, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    return receipt
+

@@ -5,33 +5,150 @@ import hashlib
 import json
 import os
 import stat
+import sys
+import warnings
 from dataclasses import asdict
 from pathlib import Path
 from typing import List
 
-from .detector import diagnose_generation_batch
-from .records import EvaluationRunIdentity, GenerationRecord, record_from_json, _unique_object, _reject_constant
+from .cloud import (
+    DOCTOR_MODES,
+    diagnose_environment,
+    format_doctor_report,
+    sync_run_checkpoints,
+)
+from .detector import TokenTailSpec, diagnose_generation_batch
+from .evaluation import grade_and_observe_batch
+from .records import (
+    BatchLimits,
+    EvaluationRunIdentity,
+    GenerationRecord,
+    SOURCE_CHAT_TEMPLATE_SHA256,
+    _reject_constant,
+    _unique_object,
+    load_generation_records_jsonl,
+    record_to_json,
+)
+from .discovery import (
+    CLEANUP_POLICIES,
+    assemble_development_candidates,
+    compare_causal_controls,
+    prune_trial_checkpoint,
+    summarize_wp07_discovery,
+    write_wp07_budget_contract,
+)
+from .pilot import (
+    export_mit_gsm8k_jsonl,
+    read_pinned_ngc_image,
+    summarize_wp02a_pilot,
+    write_wp02a_budget_contract,
+)
+from .prepare import prepare_clean_corpus, prepare_gsm8k_pilot, prepare_gsm8k_train_splits
+from .report import build_paired_comparison_report
+from .runner import (
+    QWEN35_EXPECTED_EOS_TOKEN_IDS,
+    QWEN35_EXPECTED_MTP_TENSOR_COUNT,
+    QWEN35_EXPECTED_TARGET_DTYPE,
+    admit_ngc_runtime,
+    run_resumable_generation,
+)
+from .selection import (
+    CandidateSelectionSpec,
+    ConfirmationPolicy,
+    DevelopmentSelectionPolicy,
+    FrozenSelectionArtifact,
+    evaluate_confirmation_gate,
+    select_development_candidate,
+)
+from .staging import stage_wp01_checkpoints
+
+_MAX_PROFILE_MANIFEST_BYTES = 64 * 1048576
 
 
 def _read_record_input(path: str, max_bytes: int) -> str:
-    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
-    with os.fdopen(os.open(path, flags), "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError("Recorded input must be a regular non-symlink file")
+        stream = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with stream:
         data = stream.read(max_bytes + 1)
     if len(data) > max_bytes:
         raise ValueError("Recorded input exceeds its byte budget")
     return data.decode("utf-8")
 
 
-def _read_generation_records(path: str) -> tuple[GenerationRecord, ...]:
-    lines = _read_record_input(path, 4194304).splitlines()
-    if not 0 < len(lines) <= 128 or any(not line.strip() or len(line.encode("utf-8")) > 1048576 for line in lines):
-        raise ValueError("Generation JSONL requires 1-128 nonempty bounded records")
-    records = tuple(record_from_json(line) for line in lines)
-    if any(type(record) is not GenerationRecord for record in records):
-        raise ValueError("Generation JSONL must contain only generation records")
-    return records
+def _read_generation_records(path: str, *, limits: BatchLimits | None = None) -> tuple[GenerationRecord, ...]:
+    return load_generation_records_jsonl(path, limits=limits)
+
+
+def _load_prompt_contexts(
+    path: str,
+    pin: str,
+    identity: EvaluationRunIdentity,
+    *,
+    limits: BatchLimits | None = None,
+) -> dict[str, tuple[tuple[int, ...], bool]]:
+    if len(pin) != 64 or any(character not in "0123456789abcdef" for character in pin):
+        raise ValueError("Expected prompt contexts require a lowercase SHA-256 pin")
+    max_bytes = 1048576 if limits is None else limits.max_prompt_context_bytes
+    prompt_text = _read_record_input(path, max_bytes)
+    if hashlib.sha256(prompt_text.encode("utf-8")).hexdigest() != pin:
+        raise ValueError("Expected prompt-context file SHA-256 mismatch")
+    mapping = json.loads(prompt_text, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+    if type(mapping) is not dict or len(mapping) != len(identity.dataset.items):
+        raise ValueError("Expected prompt contexts require a complete item mapping")
+    if any(type(entry) is not list or len(entry) != 2 or type(entry[0]) is not list for entry in mapping.values()):
+        raise ValueError("Expected prompt contexts require [token IDs, thinking context] entries")
+    contexts = identity.snapshot_prompt_contexts(
+        {item_id: (tuple(entry[0]), entry[1]) for item_id, entry in mapping.items()},
+        limits=limits,
+    )
+    if contexts is None:
+        raise ValueError("Expected prompt contexts could not be resolved")
+    return contexts
+
+
+def _parse_eos_ids(raw: str) -> tuple[int, ...]:
+    parts = [part.strip() for part in raw.split(",") if part.strip()]
+    if not parts:
+        raise ValueError("Expected at least one integer EOS token ID")
+    values = tuple(int(part) for part in parts)
+    if any(value < 0 for value in values) or len(set(values)) != len(values):
+        raise ValueError("Expected unique nonnegative integer EOS token IDs")
+    return values
+
+
+def _write_json_atomic(path: str, text: str) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+    with open(tmp_path, "wb") as handle:
+        handle.write(text.encode("utf-8"))
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp_path, target)
+
+
+def _load_run_manifest(
+    path: str,
+    expected_sha256: str,
+    *,
+    envelope: str,
+) -> tuple[EvaluationRunIdentity, BatchLimits | None]:
+    manifest_budget = _MAX_PROFILE_MANIFEST_BYTES if envelope == "profile" else 1048576
+    run_text = _read_record_input(path, manifest_budget)
+    identity = EvaluationRunIdentity.from_json(
+        run_text, expected_sha256=expected_sha256, max_bytes=manifest_budget,
+    )
+    limits = BatchLimits.for_run(identity) if envelope == "profile" else None
+    if limits is not None and len(run_text.encode("utf-8")) > limits.max_run_manifest_bytes:
+        raise ValueError("Recorded input exceeds its byte budget")
+    return identity, limits
 
 
 def load_prompts(path: str) -> List[str]:
@@ -66,12 +183,442 @@ def main() -> None:
         recorded.add_argument("--candidate-id", required=True)
         recorded.add_argument("--expected-prompt-contexts", help="Optional independently expected item-to-[token IDs, thinking context] JSON mapping")
         recorded.add_argument("--expected-prompt-contexts-sha256", help="Required exact UTF-8 byte SHA-256 when supplying expected prompt contexts")
+        recorded.add_argument(
+            "--envelope",
+            choices=("strict", "profile"),
+            default="strict",
+            help="Batch/token/file envelope: strict (fixture defaults) or profile (derived from frozen run for 32K-token cohorts)",
+        )
         if command == "diagnose-records":
             recorded.add_argument("--generations", required=True, help="Bounded generation-record JSONL file")
         else:
             recorded.add_argument("--baseline-generations", required=True)
             recorded.add_argument("--candidate-generations", required=True)
             recorded.add_argument("--baseline-candidate-id", required=True)
+            recorded.add_argument(
+                "--allow-gsm8k-projection-bridge",
+                action="store_true",
+                help="Allow grading SourceGsm8kProjection (source-mathqa-is-correct) items with pinned math-verify@0.9.0",
+            )
+
+    admit = subparsers.add_parser(
+        "admit-runtime",
+        help="Verify NGC vLLM Qwen3.5 checkpoint MTP tensors, BF16 dtypes, tokenizer framing, and live EOS behavior",
+    )
+    admit.add_argument("--checkpoint", required=True, help="Local base checkpoint directory or .safetensors file")
+    admit.add_argument("--edited-checkpoint", help="Optional WP01 replayed checkpoint path to verify parity")
+    admit.add_argument(
+        "--expected-eos-token-ids",
+        default=",".join(str(token) for token in QWEN35_EXPECTED_EOS_TOKEN_IDS),
+        help="Comma-separated expected EOS/stop token IDs (default: 248046,248044)",
+    )
+    admit.add_argument("--expected-mtp-count", type=int, default=QWEN35_EXPECTED_MTP_TENSOR_COUNT)
+    admit.add_argument("--expected-target-dtype", default=QWEN35_EXPECTED_TARGET_DTYPE)
+    admit.add_argument("--expected-chat-template-sha256", default=SOURCE_CHAT_TEMPLATE_SHA256)
+    admit.add_argument("--allow-unpinned-chat-template", action="store_true")
+    admit.add_argument("--probe-max-tokens", type=int, default=16)
+    admit.add_argument("--gpu-memory-utilization", type=float, help="Optional vLLM gpu_memory_utilization (0.1..0.98)")
+    admit.add_argument("--enforce-eager", action="store_true", help="Disable CUDA graph capture in vLLM for low-VRAM hosts")
+    admit.add_argument("--output-json", help="Optional atomic JSON output path for the RuntimeAdmissionReceipt")
+
+    gen = subparsers.add_parser(
+        "generate-records",
+        help="Resumable NGC vLLM generation runner writing fsync-checkpointed GenerationRecord JSONL",
+    )
+    gen.add_argument("--run-manifest", required=True)
+    gen.add_argument("--expected-run-sha256", required=True)
+    gen.add_argument("--expected-prompt-contexts", required=True)
+    gen.add_argument("--expected-prompt-contexts-sha256", required=True)
+    gen.add_argument("--candidate-id", required=True)
+    gen.add_argument("--model", required=True, help="Local checkpoint path to load in vLLM")
+    gen.add_argument("--backend-version", required=True, help="Pinned vLLM backend version matching the run profile")
+    gen.add_argument("--output-jsonl", required=True, help="Append-only resumable GenerationRecord JSONL path")
+    gen.add_argument("--telemetry-out", help="Optional atomic JSON telemetry sidecar path")
+    gen.add_argument("--chunk-size", type=int, default=8)
+    gen.add_argument("--gpu-memory-utilization", type=float, help="Optional vLLM gpu_memory_utilization (0.1..0.98)")
+    gen.add_argument("--enforce-eager", action="store_true", help="Disable CUDA graph capture in vLLM for low-VRAM hosts")
+    gen.add_argument(
+        "--device",
+        choices=("auto", "cpu", "cuda"),
+        default="auto",
+        help="Execution device when the frozen profile uses backend='transformers' (default: auto)",
+    )
+
+    prep = subparsers.add_parser(
+        "prepare-gsm8k",
+        help="Freeze deterministic MIT GSM8K pilot or disjoint train-split manifests and prompt contexts",
+    )
+    prep.add_argument("--mode", choices=("pilot", "train-splits"), required=True)
+    prep.add_argument("--input-jsonl", required=True, help="Local MIT openai/gsm8k JSONL file (main/test or main/train)")
+    prep.add_argument("--output-dir", required=True, help="Directory to write pinned run.json, prompts.json, and receipt")
+    prep.add_argument("--tokenizer", required=True, help="Local pinned tokenizer directory")
+    prep.add_argument("--seed", type=int, default=0)
+    prep.add_argument("--samples-per-item", type=int, default=2)
+    prep.add_argument("--item-count", type=int, help="Pilot item count (omit for all rows in main/test)")
+    prep.add_argument("--diagnostic-count", type=int, default=64)
+    prep.add_argument("--development-count", type=int, default=128)
+    prep.add_argument("--confirmation-count", type=int, default=128)
+    prep.add_argument("--backend", choices=("vllm", "transformers"), default="vllm")
+    prep.add_argument("--backend-version", default="0.20.1+7124b12a.nv26.5.50625635")
+    prep.add_argument("--dtype", default="bfloat16")
+    prep.add_argument("--max-new-tokens", type=int, default=32768)
+    prep.add_argument("--max-model-len", type=int, default=34816)
+    prep.add_argument(
+        "--track",
+        choices=("source_reproduction", "validated_repair"),
+        default="source_reproduction",
+        help="Evaluation track for pilot mode (default: source_reproduction; use validated_repair for exploratory/CPU profiles)",
+    )
+    prep.add_argument("--dependency-lock-sha256", default="0" * 64)
+    prep.add_argument("--git-commit", default="0" * 40)
+    prep.add_argument("--expected-chat-template-sha256", default=SOURCE_CHAT_TEMPLATE_SHA256)
+    prep.add_argument("--allow-unpinned-chat-template", action="store_true")
+    prep.add_argument(
+        "--expected-eos-token-ids",
+        default=",".join(str(token) for token in QWEN35_EXPECTED_EOS_TOKEN_IDS),
+    )
+    prep.add_argument("--quarantined-prompt-sha256", action="append", default=[])
+    prep.add_argument("--quarantined-normalized-prompt-sha256", action="append", default=[])
+
+    exp_gsm = subparsers.add_parser(
+        "export-gsm8k",
+        help="Export and SHA-256-verify canonical MIT GSM8K JSONL without mutating dependency locks",
+    )
+    exp_gsm.add_argument("--output-jsonl", required=True, help="Output canonical MIT GSM8K JSONL path")
+    exp_gsm.add_argument("--split", choices=("test", "train"), default="test")
+    exp_gsm.add_argument("--local-source", help="Optional pre-downloaded local .jsonl or .parquet path")
+    exp_gsm.add_argument(
+        "--source-mode",
+        choices=("auto", "hf_parquet", "github_jsonl"),
+        default="auto",
+        help="Remote source mode when --local-source is omitted",
+    )
+    exp_gsm.add_argument("--expected-row-count", type=int, help="Override expected row count (default 1319 test / 7473 train)")
+    exp_gsm.add_argument("--expected-source-sha256", help="Optional exact lowercase SHA-256 of the raw source payload")
+    exp_gsm.add_argument("--expected-output-sha256", help="Optional exact lowercase SHA-256 of the canonical output JSONL")
+    exp_gsm.add_argument("--receipt-out", help="Optional output path for the export provenance receipt JSON")
+
+    bud = subparsers.add_parser(
+        "write-pilot-budget",
+        help="Write a prospective WP02a pilot budget contract wired directly from pilot and export receipts",
+    )
+    bud.add_argument("--pilot-receipt", required=True, help="Prepared pilot_receipt.json from prepare-gsm8k --mode pilot")
+    bud.add_argument("--export-receipt", required=True, help="MIT GSM8K export receipt JSON from export-gsm8k")
+    bud.add_argument("--output-json", required=True, help="Output path for wp02a_budget_contract.json")
+    bud.add_argument("--ngc-image", help="Explicit digest-pinned nvcr.io/nvidia/vllm@sha256:... image reference")
+    bud.add_argument(
+        "--devcontainer-json",
+        default=".devcontainer/gpu-ngc-podman/devcontainer.json",
+        help="Devcontainer JSON to read the pinned NGC image from when --ngc-image is omitted",
+    )
+    bud.add_argument("--max-wall-minutes-per-arm", type=int, default=90)
+    bud.add_argument("--max-disk-gib", type=float, default=2.0)
+    bud.add_argument("--gpu-memory-utilization", type=float, default=0.80)
+    bud.add_argument("--no-enforce-eager", action="store_true")
+    bud.add_argument("--retention-dir", default=".runs/wp02a")
+    bud.add_argument("--experiment-id")
+
+    summ = subparsers.add_parser(
+        "summarize-pilot",
+        help="Verify all WP02a pilot receipts and emit consolidated behavioral + RTX A3000 feasibility summary",
+    )
+    summ.add_argument("--pilot-receipt", required=True)
+    summ.add_argument("--budget-contract", required=True)
+    summ.add_argument("--admission-receipt", required=True)
+    summ.add_argument("--base-telemetry", required=True)
+    summ.add_argument("--candidate-telemetry", required=True)
+    summ.add_argument("--comparison-report", required=True)
+    summ.add_argument("--output-json", required=True)
+    summ.add_argument("--output-md", help="Optional human-readable Markdown summary output path")
+    summ.add_argument("--base-graded-summary", help="Optional graded summary JSON for baseline arm")
+    summ.add_argument("--candidate-graded-summary", help="Optional graded summary JSON for candidate arm")
+    summ.add_argument("--full-benchmark-items", type=int, default=1319)
+
+    clean_prep = subparsers.add_parser(
+        "prepare-clean-corpus",
+        help="Freeze a deterministic MIT/custom clean_reference corpus for WP07 preservation checks",
+    )
+    clean_prep.add_argument("--output-dir", required=True, help="Directory to write pinned run.json, prompts.json, and receipt")
+    clean_prep.add_argument("--builtin-mit-corpus", action="store_true", help="Use the built-in 32-item MIT clean preservation corpus")
+    clean_prep.add_argument("--input-jsonl", help="Custom local MIT/CC0 clean corpus JSONL file")
+    clean_prep.add_argument("--source-name", help="Source identifier required when using --input-jsonl")
+    clean_prep.add_argument("--source-revision", help="Optional 40-char lowercase hex revision for --input-jsonl")
+    clean_prep.add_argument("--license-id", default="MIT")
+    clean_prep.add_argument("--tokenizer", required=True, help="Local pinned tokenizer directory")
+    clean_prep.add_argument("--item-count", type=int, help="Optional subset count (omit for all items)")
+    clean_prep.add_argument("--seed", type=int, default=0)
+    clean_prep.add_argument("--samples-per-item", type=int, default=1)
+    clean_prep.add_argument("--backend", choices=("vllm", "transformers"), default="vllm")
+    clean_prep.add_argument("--backend-version", default="0.20.1+7124b12a.nv26.5.50625635")
+    clean_prep.add_argument("--dtype", default="bfloat16")
+    clean_prep.add_argument("--max-new-tokens", type=int, default=32768)
+    clean_prep.add_argument("--max-model-len", type=int, default=34816)
+    clean_prep.add_argument("--dependency-lock-sha256", default="0" * 64)
+    clean_prep.add_argument("--git-commit", default="0" * 40)
+    clean_prep.add_argument("--expected-chat-template-sha256", default=SOURCE_CHAT_TEMPLATE_SHA256)
+    clean_prep.add_argument("--allow-unpinned-chat-template", action="store_true")
+    clean_prep.add_argument(
+        "--expected-eos-token-ids",
+        default=",".join(str(token) for token in QWEN35_EXPECTED_EOS_TOKEN_IDS),
+    )
+    clean_prep.add_argument("--quarantined-run-manifest", action="append", default=[])
+    clean_prep.add_argument("--quarantined-prompt-sha256", action="append", default=[])
+    clean_prep.add_argument("--quarantined-normalized-prompt-sha256", action="append", default=[])
+
+    grade = subparsers.add_parser(
+        "grade-records",
+        help="Attach health observations and pinned math-verify@0.9.0 grading to raw NGC GenerationRecord JSONL",
+    )
+    grade.add_argument("--run-manifest", required=True)
+    grade.add_argument("--expected-run-sha256", required=True)
+    grade.add_argument("--candidate-id", required=True)
+    grade.add_argument("--generations", required=True, help="Raw GenerationRecord JSONL from generate-records")
+    grade.add_argument("--output-jsonl", required=True, help="Atomic output path for graded + health-observed JSONL")
+    grade.add_argument("--expected-prompt-contexts")
+    grade.add_argument("--expected-prompt-contexts-sha256")
+    grade.add_argument("--envelope", choices=("strict", "profile"), default="profile")
+    grade.add_argument("--allow-gsm8k-projection-bridge", action="store_true")
+    grade.add_argument(
+        "--whitespace-token-ids",
+        help="Optional comma-separated whitespace token IDs to attach complete TokenTailSpec health observations",
+    )
+    grade.add_argument("--tail-min-run-tokens", type=int, default=16)
+    grade.add_argument("--no-repetition-scan", action="store_true")
+    grade.add_argument("--reobserve-health", action="store_true")
+    grade.add_argument("--summary-out", help="Optional atomic JSON output path for the grading summary receipt")
+
+    ppl = subparsers.add_parser(
+        "measure-perplexity",
+        help="Measure deterministic clean-reference perplexity on a frozen clean_reference bundle (stored dtype)",
+    )
+    ppl.add_argument("--run-manifest", required=True)
+    ppl.add_argument("--expected-run-sha256", required=True)
+    ppl.add_argument("--expected-prompt-contexts", required=True)
+    ppl.add_argument("--expected-prompt-contexts-sha256", required=True)
+    ppl.add_argument("--model", required=True, help="Local checkpoint directory (loaded with trust_remote_code=False, torch_dtype=auto)")
+    ppl.add_argument("--envelope", choices=("strict", "profile"), default="profile")
+    ppl.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    ppl.add_argument("--output-json", help="Optional atomic JSON output path for the CleanPerplexityReceipt")
+
+    loc_cand = subparsers.add_parser(
+        "localize-candidates",
+        help="Localize on diagnostic records and materialize unvalidated trial checkpoints + norm-matched controls for NGC",
+    )
+    loc_cand.add_argument("--diagnostic-run-manifest", required=True)
+    loc_cand.add_argument("--expected-diagnostic-run-sha256", required=True)
+    loc_cand.add_argument("--diagnostic-generations", required=True)
+    loc_cand.add_argument("--diagnostic-candidate-id", default="base")
+    loc_cand.add_argument("--expected-prompt-contexts", required=True)
+    loc_cand.add_argument("--expected-prompt-contexts-sha256", required=True)
+    loc_cand.add_argument("--model", required=True, help="Local base checkpoint directory (immutable)")
+    loc_cand.add_argument("--output-dir", required=True, help="Output directory for unvalidated trial checkpoints and receipt")
+    loc_cand.add_argument("--alphas", required=True, help="Comma-separated positive alpha grid, e.g. 1.0,2.0,3.0")
+    loc_cand.add_argument("--top-k-matrices", type=int, default=2)
+    loc_cand.add_argument("--top-k-columns", type=int, default=64)
+    loc_cand.add_argument("--min-positive-columns", type=int)
+    loc_cand.add_argument("--no-norm-matched-controls", action="store_true")
+    loc_cand.add_argument("--control-seed", type=int, default=0)
+    loc_cand.add_argument("--position-convention", choices=("observed_token", "predictive_next_token"), default="observed_token")
+    loc_cand.add_argument("--no-post-recovery-clean", action="store_true")
+    loc_cand.add_argument("--balance-by", choices=("item", "sample"), default="item")
+    loc_cand.add_argument("--envelope", choices=("strict", "profile"), default="profile")
+    loc_cand.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    loc_cand.add_argument("--dev-generations-dir", default=".runs/wp07/dev")
+
+    sel = subparsers.add_parser(
+        "select-development",
+        help="Deterministic WP07 development selection over pinned baseline and candidate JSONLs",
+    )
+    sel.add_argument("--run-manifest", required=True)
+    sel.add_argument("--expected-run-sha256", required=True)
+    sel.add_argument("--baseline-candidate-id", required=True)
+    sel.add_argument("--baseline-generations", required=True)
+    sel.add_argument(
+        "--candidates-json",
+        required=True,
+        help="JSON list of {candidate_id, alpha, generations_path, proposal_sha256?, stored_delta_frobenius_norm?, clean_perplexity?}",
+    )
+    sel.add_argument("--expected-prompt-contexts")
+    sel.add_argument("--expected-prompt-contexts-sha256")
+    sel.add_argument("--envelope", choices=("strict", "profile"), default="strict")
+    sel.add_argument("--baseline-clean-perplexity", type=float)
+    sel.add_argument("--min-net-accuracy-gain", type=float, default=0.0)
+    sel.add_argument("--max-correctness-regression-rate", type=float, default=0.05)
+    sel.add_argument("--max-usability-regressions", type=int, default=0)
+    sel.add_argument("--max-new-tail-degenerations", type=int, default=0)
+    sel.add_argument("--allow-unavailable-tail-health", action="store_true")
+    sel.add_argument("--require-clean-perplexity", action="store_true")
+    sel.add_argument("--max-clean-perplexity-ratio", type=float, default=1.25)
+    sel.add_argument("--output-json", help="Optional atomic output path for the FrozenSelectionArtifact JSON")
+
+    conf = subparsers.add_parser(
+        "confirm-repair",
+        help="Calibrated WP07 problem-clustered confirmation and clean-preservation gate (export remains disabled)",
+    )
+    conf.add_argument("--selection-artifact", required=True)
+    conf.add_argument("--expected-selection-sha256", required=True)
+    conf.add_argument("--development-run-manifest", required=True)
+    conf.add_argument("--expected-development-run-sha256", required=True)
+    conf.add_argument("--confirmation-run-manifest", required=True)
+    conf.add_argument("--expected-confirmation-run-sha256", required=True)
+    conf.add_argument("--confirmation-baseline-generations", required=True)
+    conf.add_argument("--confirmation-candidate-generations", required=True)
+    conf.add_argument("--confirmation-prompt-contexts")
+    conf.add_argument("--confirmation-prompt-contexts-sha256")
+    conf.add_argument("--clean-run-manifest")
+    conf.add_argument("--expected-clean-run-sha256")
+    conf.add_argument("--clean-baseline-generations")
+    conf.add_argument("--clean-candidate-generations")
+    conf.add_argument("--clean-prompt-contexts")
+    conf.add_argument("--clean-prompt-contexts-sha256")
+    conf.add_argument("--baseline-clean-perplexity", type=float)
+    conf.add_argument("--candidate-clean-perplexity", type=float)
+    conf.add_argument("--envelope", choices=("strict", "profile"), default="strict")
+    conf.add_argument("--min-problems", type=int, default=32)
+    conf.add_argument("--min-ci-lower-bound", type=float, default=0.0)
+    conf.add_argument("--permutation-replicates", type=int, default=4096)
+    conf.add_argument("--permutation-seed", type=int, default=0)
+    conf.add_argument("--max-permutation-p-value", type=float, default=0.025)
+    conf.add_argument("--max-confirmation-new-tail-degenerations", type=int, default=0)
+    conf.add_argument("--allow-unavailable-tail-health", action="store_true")
+    conf.add_argument("--no-require-clean-preservation", action="store_true")
+    conf.add_argument("--require-clean-perplexity", action="store_true")
+    conf.add_argument("--max-clean-perplexity-ratio", type=float, default=1.25)
+    conf.add_argument("--output-json", help="Optional atomic output path for the ConfirmationReport JSON")
+
+    disc_budget = subparsers.add_parser(
+        "write-discovery-budget",
+        help="Write a prospective WP05-WP07 discovery budget contract bound to frozen train splits and clean corpus",
+    )
+    disc_budget.add_argument("--train-splits-receipt", required=True)
+    disc_budget.add_argument("--clean-corpus-receipt", required=True)
+    disc_budget.add_argument("--export-receipt", required=True)
+    disc_budget.add_argument("--output-json", required=True)
+    disc_budget.add_argument("--alphas", default="0.5,1.0,2.0")
+    disc_budget.add_argument("--top-k-matrices", type=int, default=2)
+    disc_budget.add_argument("--top-k-columns", type=int, default=64)
+    disc_budget.add_argument("--no-norm-matched-controls", action="store_true")
+    disc_budget.add_argument("--control-seed", type=int, default=0)
+    disc_budget.add_argument("--ngc-image")
+    disc_budget.add_argument("--devcontainer-json")
+    disc_budget.add_argument("--experiment-id", default="wp07-gsm8k-discovery")
+    disc_budget.add_argument("--gpu-target", default="RTX A3000 (12 GB VRAM, WSL2)")
+    disc_budget.add_argument("--gpu-memory-utilization", type=float, default=0.80)
+    disc_budget.add_argument("--no-enforce-eager", action="store_true")
+    disc_budget.add_argument("--cleanup-policy", choices=CLEANUP_POLICIES, default="prune_controls_immediately")
+    disc_budget.add_argument("--max-wall-minutes-per-arm", type=int, default=90)
+    disc_budget.add_argument("--max-disk-gib", type=float, default=10.0)
+    disc_budget.add_argument("--retention-dir", default=".runs/wp07/discovery")
+
+    asm_dev = subparsers.add_parser(
+        "assemble-dev-candidates",
+        help="Assemble verified targeted-arm candidate specs for select-development from trial receipt and graded JSONLs",
+    )
+    asm_dev.add_argument("--trial-receipt", required=True)
+    asm_dev.add_argument("--dev-generations-dir", required=True)
+    asm_dev.add_argument("--output-json", required=True)
+    asm_dev.add_argument("--perplexity-dir")
+    asm_dev.add_argument("--require-clean-perplexity", action="store_true")
+    asm_dev.add_argument("--expected-clean-run-sha256")
+
+    cmp_ctrl = subparsers.add_parser(
+        "compare-causal-controls",
+        help="Compare targeted trial arms against norm-matched random-direction and random-column controls",
+    )
+    cmp_ctrl.add_argument("--dev-run-manifest", required=True)
+    cmp_ctrl.add_argument("--expected-dev-run-sha256", required=True)
+    cmp_ctrl.add_argument("--baseline-generations", required=True)
+    cmp_ctrl.add_argument("--baseline-candidate-id", default="base")
+    cmp_ctrl.add_argument("--trial-receipt", required=True)
+    cmp_ctrl.add_argument("--dev-generations-dir", required=True)
+    cmp_ctrl.add_argument("--output-json", required=True)
+    cmp_ctrl.add_argument("--output-md")
+    cmp_ctrl.add_argument("--expected-prompt-contexts")
+    cmp_ctrl.add_argument("--expected-prompt-contexts-sha256")
+    cmp_ctrl.add_argument("--perplexity-dir")
+    cmp_ctrl.add_argument("--baseline-perplexity")
+    cmp_ctrl.add_argument("--expected-clean-run-sha256")
+    cmp_ctrl.add_argument("--selection-artifact")
+    cmp_ctrl.add_argument("--norm-rel-tol", type=float, default=0.02)
+    cmp_ctrl.add_argument("--envelope", choices=("strict", "profile"), default="profile")
+
+    prune = subparsers.add_parser(
+        "prune-trial-checkpoint",
+        help="Fail-closed post-grading cleanup of unvalidated trial .safetensors shards (preserves manifests & base)",
+    )
+    prune.add_argument("--trial-dir", required=True)
+    prune.add_argument("--require-evidence", action="append", required=True, help="Verified evidence receipt file required before pruning (repeatable)")
+    prune.add_argument("--protect-candidate-id", action="append", default=[], help="Candidate ID to keep unpruned (repeatable)")
+
+    sum_disc = subparsers.add_parser(
+        "summarize-discovery",
+        help="Generate consolidated JSON + Markdown WP05-WP07 discovery, causal-control, and confirmation summary",
+    )
+    sum_disc.add_argument("--budget-contract", required=True)
+    sum_disc.add_argument("--trial-receipt", required=True)
+    sum_disc.add_argument("--output-json", required=True)
+    sum_disc.add_argument("--output-md")
+    sum_disc.add_argument("--admission-receipt")
+    sum_disc.add_argument("--causal-report")
+    sum_disc.add_argument("--selection-artifact")
+    sum_disc.add_argument("--confirmation-report")
+    sum_disc.add_argument("--telemetry", action="append", default=[])
+    sum_disc.add_argument("--pruned-receipt", action="append", default=[])
+
+    doc_env = subparsers.add_parser(
+        "doctor-env",
+        help="Container-free Colab/cloud CUDA/CPU environment doctor with BF16 vs. T4 capability triage",
+    )
+    doc_env.add_argument("--required-mode", choices=DOCTOR_MODES, default="any")
+    doc_env.add_argument("--output-dir", default=".runs")
+    doc_env.add_argument("--base-model", help="Optional local base checkpoint directory to inspect")
+    doc_env.add_argument("--drive-dir", help="Optional Google Drive mirror directory to verify accessibility")
+    doc_env.add_argument("--min-free-gib", type=float, default=8.0)
+    doc_env.add_argument("--min-free-vram-gib", type=float, default=7.5)
+    doc_env.add_argument("--output-json", help="Optional atomic JSON path to write the doctor receipt")
+    doc_env.add_argument("--json", action="store_true", help="Print JSON output instead of human-readable text")
+
+    sync_cp = subparsers.add_parser(
+        "sync-checkpoints",
+        help="Safely hydrate or mirror compact JSON/JSONL/Markdown/HTML run checkpoints (never uploads .safetensors shards)",
+    )
+    sync_cp.add_argument("--local-dir", required=True, help="Fast local SSD run directory")
+    sync_cp.add_argument("--mirror-dir", required=True, help="Persistent mirror directory (e.g., Google Drive)")
+    sync_cp.add_argument("--direction", choices=("hydrate", "mirror"), required=True)
+    sync_cp.add_argument("--receipt-out", help="Optional atomic JSON output path for CheckpointSyncReceipt")
+
+    st_wp01 = subparsers.add_parser(
+        "stage-wp01",
+        help="Download/verify pinned Qwen3.5-0.8B base checkpoint and reconstruct exact WP01 sparse BF16 replay directory",
+    )
+    st_wp01.add_argument("--base-dir", required=True, help="Destination directory for immutable pinned Qwen3.5-0.8B base")
+    st_wp01.add_argument("--replay-dir", help="Destination directory for bit-exact WP01 replayed checkpoint (required unless --base-only)")
+    st_wp01.add_argument("--artifacts-dir", help="Optional directory to cache verified WP01 edit.npz and manifest.json")
+    st_wp01.add_argument("--receipt-out", help="Optional atomic JSON output path for Wp01StageReceipt")
+    st_wp01.add_argument("--base-only", action="store_true", help="Stage and SHA-256 verify only the pinned base checkpoint")
+
+    ren_rep = subparsers.add_parser(
+        "render-report",
+        help="Render a self-contained offline HTML + Markdown paired comparison dashboard from graded records",
+    )
+    ren_rep.add_argument("--run-manifest", required=True)
+    ren_rep.add_argument("--expected-run-sha256", required=True)
+    ren_rep.add_argument("--baseline-generations", required=True)
+    ren_rep.add_argument("--baseline-candidate-id", required=True)
+    ren_rep.add_argument("--candidate-generations", required=True)
+    ren_rep.add_argument("--candidate-id", required=True)
+    ren_rep.add_argument("--output-html", required=True)
+    ren_rep.add_argument("--output-md", help="Optional companion Markdown report path")
+    ren_rep.add_argument("--output-json", help="Optional atomic PairedReportReceipt JSON path")
+    ren_rep.add_argument("--expected-prompt-contexts")
+    ren_rep.add_argument("--expected-prompt-contexts-sha256")
+    ren_rep.add_argument("--causal-report", help="Optional WP07 causal_controls_report.json to embed")
+    ren_rep.add_argument("--pilot-summary", help="Optional WP02a pilot_summary.json to embed")
+    ren_rep.add_argument("--baseline-perplexity", help="Optional baseline clean perplexity receipt JSON")
+    ren_rep.add_argument("--candidate-perplexity", help="Optional candidate clean perplexity receipt JSON")
+    ren_rep.add_argument("--title", help="Optional custom dashboard title")
+    ren_rep.add_argument("--envelope", choices=("strict", "profile"), default="profile")
+    ren_rep.add_argument("--max-trace-chars", type=int, default=8000)
 
     for cmd in ("diagnose", "run"):
         sub = subparsers.add_parser(cmd)
@@ -91,6 +638,731 @@ def main() -> None:
             sub.add_argument("--output-dir", required=True, help="Reserved for validated export (currently disabled)")
 
     args = parser.parse_args()
+    if args.command == "admit-runtime":
+        try:
+            eos_ids = _parse_eos_ids(args.expected_eos_token_ids)
+            chat_sha = None if args.allow_unpinned_chat_template else args.expected_chat_template_sha256
+            receipt = admit_ngc_runtime(
+                args.checkpoint,
+                edited_checkpoint_path=args.edited_checkpoint,
+                expected_eos_token_ids=eos_ids,
+                expected_mtp_count=args.expected_mtp_count,
+                expected_target_dtype=args.expected_target_dtype,
+                expected_chat_template_sha256=chat_sha,
+                probe_max_tokens=args.probe_max_tokens,
+                gpu_memory_utilization=args.gpu_memory_utilization,
+                enforce_eager=args.enforce_eager,
+            )
+            receipt_text = json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False)
+            if args.output_json:
+                _write_json_atomic(args.output_json, receipt_text + "\n")
+            print(receipt_text)
+            if not receipt.admitted:
+                sys.exit(1)
+        except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "generate-records":
+        try:
+            run_text = _read_record_input(args.run_manifest, _MAX_PROFILE_MANIFEST_BYTES)
+            identity = EvaluationRunIdentity.from_json(
+                run_text,
+                expected_sha256=args.expected_run_sha256,
+                max_bytes=_MAX_PROFILE_MANIFEST_BYTES,
+            )
+            limits = BatchLimits.for_run(identity)
+            if len(run_text.encode("utf-8")) > limits.max_run_manifest_bytes:
+                raise ValueError("Recorded input exceeds its byte budget")
+            prompt_contexts = _load_prompt_contexts(
+                args.expected_prompt_contexts,
+                args.expected_prompt_contexts_sha256,
+                identity,
+                limits=limits,
+            )
+            summary = run_resumable_generation(
+                identity,
+                candidate_id=args.candidate_id,
+                expected_prompt_contexts=prompt_contexts,
+                output_jsonl_path=args.output_jsonl,
+                backend_version=args.backend_version,
+                telemetry_path=args.telemetry_out,
+                chunk_size=args.chunk_size,
+                limits=limits,
+                model_path=args.model,
+                gpu_memory_utilization=args.gpu_memory_utilization,
+                enforce_eager=args.enforce_eager,
+                device=args.device,
+            )
+            print(json.dumps(summary.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "prepare-gsm8k":
+        try:
+            eos_ids = _parse_eos_ids(args.expected_eos_token_ids)
+            common_kwargs = dict(
+                tokenizer_path=args.tokenizer,
+                seed=args.seed,
+                samples_per_item=args.samples_per_item,
+                backend=args.backend,
+                backend_version=args.backend_version,
+                dtype=args.dtype,
+                max_new_tokens=args.max_new_tokens,
+                max_model_len=args.max_model_len,
+                dependency_lock_sha256=args.dependency_lock_sha256,
+                git_commit=args.git_commit,
+                chat_template_sha256=args.expected_chat_template_sha256,
+                allow_unpinned_chat_template=args.allow_unpinned_chat_template,
+                eos_token_ids=eos_ids,
+                quarantined_prompt_sha256=tuple(args.quarantined_prompt_sha256),
+                quarantined_normalized_prompt_sha256=tuple(args.quarantined_normalized_prompt_sha256),
+            )
+            if args.mode == "pilot":
+                receipt = prepare_gsm8k_pilot(
+                    args.input_jsonl,
+                    args.output_dir,
+                    item_count=args.item_count,
+                    track=args.track,
+                    **common_kwargs,
+                )
+            else:
+                receipt = prepare_gsm8k_train_splits(
+                    args.input_jsonl,
+                    args.output_dir,
+                    diagnostic_count=args.diagnostic_count,
+                    development_count=args.development_count,
+                    confirmation_count=args.confirmation_count,
+                    **common_kwargs,
+                )
+            print(json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "prepare-clean-corpus":
+        try:
+            eos_ids = _parse_eos_ids(args.expected_eos_token_ids)
+            receipt = prepare_clean_corpus(
+                args.output_dir,
+                use_builtin_mit_corpus=args.builtin_mit_corpus,
+                input_jsonl=args.input_jsonl,
+                source_name=args.source_name,
+                source_revision=args.source_revision,
+                license_id=args.license_id,
+                tokenizer_path=args.tokenizer,
+                item_count=args.item_count,
+                seed=args.seed,
+                samples_per_item=args.samples_per_item,
+                backend=args.backend,
+                backend_version=args.backend_version,
+                dtype=args.dtype,
+                max_new_tokens=args.max_new_tokens,
+                max_model_len=args.max_model_len,
+                dependency_lock_sha256=args.dependency_lock_sha256,
+                git_commit=args.git_commit,
+                chat_template_sha256=args.expected_chat_template_sha256,
+                allow_unpinned_chat_template=args.allow_unpinned_chat_template,
+                eos_token_ids=eos_ids,
+                quarantined_run_manifests=tuple(args.quarantined_run_manifest),
+                quarantined_prompt_sha256=tuple(args.quarantined_prompt_sha256),
+                quarantined_normalized_prompt_sha256=tuple(args.quarantined_normalized_prompt_sha256),
+            )
+            print(json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "grade-records":
+        try:
+            if not args.candidate_id.strip() or len(args.candidate_id.encode("utf-8")) > 256:
+                raise ValueError("Expected candidate must be nonempty and at most 256 UTF-8 bytes")
+            if (args.expected_prompt_contexts is None) != (args.expected_prompt_contexts_sha256 is None):
+                raise ValueError("Expected prompt contexts require both file and SHA-256 arguments")
+            identity, limits = _load_run_manifest(
+                args.run_manifest, args.expected_run_sha256, envelope=args.envelope
+            )
+            if identity.profile.task == "ifeval":
+                raise ValueError("grade-records supports pinned math grading only; no official IFEval registry is loaded")
+            prompt_contexts = None
+            if args.expected_prompt_contexts is not None:
+                prompt_contexts = _load_prompt_contexts(
+                    args.expected_prompt_contexts,
+                    args.expected_prompt_contexts_sha256,
+                    identity,
+                    limits=limits,
+                )
+            raw_records = _read_generation_records(args.generations, limits=limits)
+            tail_spec = None
+            if args.whitespace_token_ids is not None:
+                ws_ids = _parse_eos_ids(args.whitespace_token_ids)
+                tail_spec = TokenTailSpec(
+                    tokenizer_repo=identity.profile.tokenizer_repo,
+                    tokenizer_revision=identity.profile.tokenizer_revision,
+                    whitespace_token_ids=ws_ids,
+                    eos_token_ids=identity.profile.eos_token_ids,
+                    min_run_tokens=args.tail_min_run_tokens,
+                    max_tokens=max(args.tail_min_run_tokens, min(identity.profile.max_new_tokens, 32768)),
+                )
+            graded, summary = grade_and_observe_batch(
+                identity,
+                raw_records,
+                candidate_id=args.candidate_id,
+                expected_prompt_contexts=prompt_contexts,
+                tail_spec=tail_spec,
+                attach_default_repetition=not args.no_repetition_scan,
+                reobserve_health=args.reobserve_health,
+                limits=limits,
+                allow_gsm8k_projection_bridge=args.allow_gsm8k_projection_bridge,
+            )
+            jsonl_text = "\n".join(record_to_json(rec) for rec in graded) + "\n"
+            _write_json_atomic(args.output_jsonl, jsonl_text)
+            summary = dict(summary)
+            summary["output_jsonl"] = str(args.output_jsonl)
+            summary["output_jsonl_sha256"] = hashlib.sha256(jsonl_text.encode("utf-8")).hexdigest()
+            summary_text = json.dumps(summary, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            if args.summary_out:
+                _write_json_atomic(args.summary_out, summary_text + "\n")
+            print(summary_text)
+        except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "export-gsm8k":
+        try:
+            receipt = export_mit_gsm8k_jsonl(
+                args.output_jsonl,
+                split=args.split,
+                local_source=args.local_source,
+                source_mode=args.source_mode,
+                expected_row_count=args.expected_row_count,
+                expected_source_sha256=args.expected_source_sha256,
+                expected_output_sha256=args.expected_output_sha256,
+                receipt_path=args.receipt_out,
+            )
+            print(json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "write-pilot-budget":
+        try:
+            pilot_data = json.loads(
+                _read_record_input(args.pilot_receipt, _MAX_PROFILE_MANIFEST_BYTES),
+                object_pairs_hook=_unique_object,
+                parse_constant=_reject_constant,
+            )
+            export_data = json.loads(
+                _read_record_input(args.export_receipt, _MAX_PROFILE_MANIFEST_BYTES),
+                object_pairs_hook=_unique_object,
+                parse_constant=_reject_constant,
+            )
+            if not isinstance(pilot_data, dict) or pilot_data.get("record_type") != "prepared_gsm8k_pilot":
+                raise ValueError("--pilot-receipt must be a prepared_gsm8k_pilot receipt")
+            if not isinstance(export_data, dict) or export_data.get("record_type") != "mit_gsm8k_export_receipt":
+                raise ValueError("--export-receipt must be a mit_gsm8k_export_receipt")
+            artifact = pilot_data.get("artifact")
+            if not isinstance(artifact, dict):
+                raise ValueError("pilot receipt is missing artifact metadata")
+            item_count = int(artifact["item_count"])
+            sample_count = int(artifact["sample_count"])
+            if item_count < 1 or sample_count % item_count != 0:
+                raise ValueError("pilot receipt sample_count is not a clean multiple of item_count")
+            samples_per_item = sample_count // item_count
+            ngc_image = (
+                args.ngc_image
+                if args.ngc_image is not None
+                else read_pinned_ngc_image(args.devcontainer_json)
+            )
+            contract = write_wp02a_budget_contract(
+                args.output_json,
+                ngc_image=ngc_image,
+                dataset_jsonl_sha256=str(export_data["output_jsonl_sha256"]),
+                dataset_license=str(export_data.get("license_id", "")),
+                run_sha256=str(artifact["run_sha256"]),
+                prompts_sha256=str(artifact["prompts_sha256"]),
+                item_count=item_count,
+                samples_per_item=samples_per_item,
+                max_wall_minutes_per_arm=args.max_wall_minutes_per_arm,
+                max_disk_gib=args.max_disk_gib,
+                gpu_memory_utilization=args.gpu_memory_utilization,
+                enforce_eager=not args.no_enforce_eager,
+                retention_dir=args.retention_dir,
+                experiment_id=args.experiment_id,
+            )
+            print(json.dumps(contract.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "summarize-pilot":
+        try:
+            summary = summarize_wp02a_pilot(
+                pilot_receipt_path=args.pilot_receipt,
+                budget_contract_path=args.budget_contract,
+                admission_receipt_path=args.admission_receipt,
+                base_telemetry_path=args.base_telemetry,
+                candidate_telemetry_path=args.candidate_telemetry,
+                comparison_report_path=args.comparison_report,
+                output_json_path=args.output_json,
+                output_md_path=args.output_md,
+                base_graded_summary_path=args.base_graded_summary,
+                candidate_graded_summary_path=args.candidate_graded_summary,
+                full_benchmark_items=args.full_benchmark_items,
+            )
+            print(json.dumps(summary, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "measure-perplexity":
+        try:
+            model_target = Path(args.model)
+            if model_target.is_symlink():
+                raise ValueError(f"Model checkpoint path must not be a symlink: {model_target}")
+            identity, limits = _load_run_manifest(
+                args.run_manifest, args.expected_run_sha256, envelope=args.envelope
+            )
+            prompt_contexts = _load_prompt_contexts(
+                args.expected_prompt_contexts,
+                args.expected_prompt_contexts_sha256,
+                identity,
+                limits=limits,
+            )
+            import torch
+            from transformers import AutoModelForCausalLM
+            from .verify import measure_recorded_clean_perplexity
+
+            device = (
+                "cuda"
+                if (args.device == "cuda" or (args.device == "auto" and torch.cuda.is_available()))
+                else "cpu"
+            )
+            model = AutoModelForCausalLM.from_pretrained(
+                os.fspath(model_target),
+                local_files_only=True,
+                trust_remote_code=False,
+                torch_dtype="auto",
+            )
+            model.to(device)
+            model.eval()
+            receipt = measure_recorded_clean_perplexity(
+                model,
+                identity,
+                prompt_contexts,
+                limits=limits,
+                model_label=str(model_target),
+                prompts_sha256=args.expected_prompt_contexts_sha256,
+            )
+            receipt_text = receipt.to_json()
+            if args.output_json:
+                _write_json_atomic(args.output_json, receipt_text + "\n")
+            print(receipt_text)
+        except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "localize-candidates":
+        try:
+            model_target = Path(args.model)
+            if model_target.is_symlink() or not model_target.is_dir():
+                raise ValueError(f"Base model checkpoint must be a real non-symlink directory: {model_target}")
+            raw_alphas = [part.strip() for part in args.alphas.split(",") if part.strip()]
+            if not raw_alphas:
+                raise ValueError("Expected at least one positive float in --alphas")
+            alphas = tuple(float(part) for part in raw_alphas)
+            identity, limits = _load_run_manifest(
+                args.diagnostic_run_manifest, args.expected_diagnostic_run_sha256, envelope=args.envelope
+            )
+            prompt_contexts = _load_prompt_contexts(
+                args.expected_prompt_contexts,
+                args.expected_prompt_contexts_sha256,
+                identity,
+                limits=limits,
+            )
+            diag_records = _read_generation_records(args.diagnostic_generations, limits=limits)
+            import torch
+            from transformers import AutoModelForCausalLM
+            from .verify import build_trial_candidate_grid
+
+            device = (
+                "cuda"
+                if (args.device == "cuda" or (args.device == "auto" and torch.cuda.is_available()))
+                else "cpu"
+            )
+            model = AutoModelForCausalLM.from_pretrained(
+                os.fspath(model_target),
+                local_files_only=True,
+                trust_remote_code=False,
+                torch_dtype="auto",
+            )
+            model.to(device)
+            model.eval()
+            receipt = build_trial_candidate_grid(
+                model,
+                base_checkpoint_dir=model_target,
+                diagnostic_run=identity,
+                diagnostic_records=diag_records,
+                output_dir=args.output_dir,
+                candidate_id=args.diagnostic_candidate_id,
+                expected_prompt_contexts=prompt_contexts,
+                alphas=alphas,
+                top_k_matrices=args.top_k_matrices,
+                top_k_columns=args.top_k_columns,
+                min_positive_columns=args.min_positive_columns,
+                include_norm_matched_controls=not args.no_norm_matched_controls,
+                control_seed=args.control_seed,
+                position_convention=args.position_convention,
+                include_post_recovery_clean=not args.no_post_recovery_clean,
+                balance_by=args.balance_by,
+                limits=limits,
+                dev_generations_dir=args.dev_generations_dir,
+            )
+            print(json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "select-development":
+        try:
+            if (args.expected_prompt_contexts is None) != (args.expected_prompt_contexts_sha256 is None):
+                raise ValueError("Expected prompt contexts require both file and SHA-256 arguments")
+            identity, limits = _load_run_manifest(
+                args.run_manifest, args.expected_run_sha256, envelope=args.envelope
+            )
+            prompt_contexts = None
+            if args.expected_prompt_contexts is not None:
+                prompt_contexts = _load_prompt_contexts(
+                    args.expected_prompt_contexts,
+                    args.expected_prompt_contexts_sha256,
+                    identity,
+                    limits=limits,
+                )
+            baseline = _read_generation_records(args.baseline_generations, limits=limits)
+            raw_specs = json.loads(
+                _read_record_input(args.candidates_json, 1048576),
+                object_pairs_hook=_unique_object,
+                parse_constant=_reject_constant,
+            )
+            if type(raw_specs) is not list or not raw_specs:
+                raise ValueError("candidates-json must be a nonempty JSON array")
+            candidates = []
+            for entry in raw_specs:
+                if type(entry) is not dict or "generations_path" not in entry:
+                    raise ValueError("Each candidate entry requires candidate_id, alpha, and generations_path")
+                gen_path = entry["generations_path"]
+                if type(gen_path) is not str or not gen_path.strip():
+                    raise ValueError("Each candidate entry requires a nonempty generations_path")
+                spec = CandidateSelectionSpec(
+                    candidate_id=entry.get("candidate_id"),
+                    alpha=entry.get("alpha"),
+                    proposal_sha256=entry.get("proposal_sha256"),
+                    stored_delta_frobenius_norm=entry.get("stored_delta_frobenius_norm"),
+                    clean_perplexity=entry.get("clean_perplexity"),
+                )
+                candidates.append((spec, _read_generation_records(gen_path, limits=limits)))
+            policy = DevelopmentSelectionPolicy(
+                min_net_accuracy_gain=args.min_net_accuracy_gain,
+                max_correctness_regression_rate=args.max_correctness_regression_rate,
+                max_usability_regressions=args.max_usability_regressions,
+                max_new_tail_degenerations=args.max_new_tail_degenerations,
+                allow_unavailable_tail_health=args.allow_unavailable_tail_health,
+                require_clean_perplexity=args.require_clean_perplexity,
+                max_clean_perplexity_ratio=args.max_clean_perplexity_ratio,
+            )
+            artifact = select_development_candidate(
+                identity,
+                baseline,
+                baseline_candidate_id=args.baseline_candidate_id,
+                candidates=candidates,
+                policy=policy,
+                baseline_clean_perplexity=args.baseline_clean_perplexity,
+                expected_prompt_contexts=prompt_contexts,
+                limits=limits,
+            )
+            output_text = artifact.to_json()
+            if args.output_json:
+                _write_json_atomic(args.output_json, output_text + "\n")
+            print(output_text)
+        except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "confirm-repair":
+        try:
+            if (args.confirmation_prompt_contexts is None) != (args.confirmation_prompt_contexts_sha256 is None):
+                raise ValueError("Confirmation prompt contexts require both file and SHA-256 arguments")
+            if (args.clean_prompt_contexts is None) != (args.clean_prompt_contexts_sha256 is None):
+                raise ValueError("Clean prompt contexts require both file and SHA-256 arguments")
+            selection = FrozenSelectionArtifact.from_json(
+                _read_record_input(args.selection_artifact, 4 * 1048576),
+                expected_sha256=args.expected_selection_sha256,
+            )
+            dev_run, _ = _load_run_manifest(
+                args.development_run_manifest, args.expected_development_run_sha256, envelope=args.envelope
+            )
+            conf_run, conf_limits = _load_run_manifest(
+                args.confirmation_run_manifest, args.expected_confirmation_run_sha256, envelope=args.envelope
+            )
+            conf_contexts = None
+            if args.confirmation_prompt_contexts is not None:
+                conf_contexts = _load_prompt_contexts(
+                    args.confirmation_prompt_contexts,
+                    args.confirmation_prompt_contexts_sha256,
+                    conf_run,
+                    limits=conf_limits,
+                )
+            conf_base = _read_generation_records(args.confirmation_baseline_generations, limits=conf_limits)
+            conf_cand = _read_generation_records(args.confirmation_candidate_generations, limits=conf_limits)
+
+            clean_args = (
+                args.clean_run_manifest,
+                args.expected_clean_run_sha256,
+                args.clean_baseline_generations,
+                args.clean_candidate_generations,
+            )
+            clean_run = None
+            clean_limits = None
+            clean_base = None
+            clean_cand = None
+            clean_contexts = None
+            if any(val is not None for val in clean_args):
+                if any(val is None for val in clean_args):
+                    raise ValueError(
+                        "Clean preservation requires --clean-run-manifest, --expected-clean-run-sha256, "
+                        "--clean-baseline-generations, and --clean-candidate-generations together"
+                    )
+                clean_run, clean_limits = _load_run_manifest(
+                    args.clean_run_manifest, args.expected_clean_run_sha256, envelope=args.envelope
+                )
+                if args.clean_prompt_contexts is not None:
+                    clean_contexts = _load_prompt_contexts(
+                        args.clean_prompt_contexts,
+                        args.clean_prompt_contexts_sha256,
+                        clean_run,
+                        limits=clean_limits,
+                    )
+                clean_base = _read_generation_records(args.clean_baseline_generations, limits=clean_limits)
+                clean_cand = _read_generation_records(args.clean_candidate_generations, limits=clean_limits)
+
+            policy = ConfirmationPolicy(
+                min_problems=args.min_problems,
+                min_ci_lower_bound=args.min_ci_lower_bound,
+                permutation_replicates=args.permutation_replicates,
+                permutation_seed=args.permutation_seed,
+                max_permutation_p_value=args.max_permutation_p_value,
+                max_confirmation_new_tail_degenerations=args.max_confirmation_new_tail_degenerations,
+                allow_unavailable_tail_health=args.allow_unavailable_tail_health,
+                require_clean_preservation=not args.no_require_clean_preservation,
+                require_clean_perplexity=args.require_clean_perplexity,
+                max_clean_perplexity_ratio=args.max_clean_perplexity_ratio,
+            )
+            report = evaluate_confirmation_gate(
+                selection,
+                development_run=dev_run,
+                confirmation_run=conf_run,
+                confirmation_baseline_records=conf_base,
+                confirmation_candidate_records=conf_cand,
+                policy=policy,
+                clean_run=clean_run,
+                clean_baseline_records=clean_base,
+                clean_candidate_records=clean_cand,
+                baseline_clean_perplexity=args.baseline_clean_perplexity,
+                candidate_clean_perplexity=args.candidate_clean_perplexity,
+                confirmation_prompt_contexts=conf_contexts,
+                clean_prompt_contexts=clean_contexts,
+                limits=conf_limits,
+                clean_limits=clean_limits,
+            )
+            output_text = report.to_json()
+            if args.output_json:
+                _write_json_atomic(args.output_json, output_text + "\n")
+            print(output_text)
+        except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "write-discovery-budget":
+        try:
+            raw_alphas = [part.strip() for part in args.alphas.split(",") if part.strip()]
+            if not raw_alphas:
+                raise ValueError("Expected at least one float in --alphas")
+            alphas = tuple(float(part) for part in raw_alphas)
+            contract = write_wp07_budget_contract(
+                train_splits_receipt_path=args.train_splits_receipt,
+                clean_corpus_receipt_path=args.clean_corpus_receipt,
+                export_receipt_path=args.export_receipt,
+                output_path=args.output_json,
+                alphas=alphas,
+                top_k_matrices=args.top_k_matrices,
+                top_k_columns=args.top_k_columns,
+                include_norm_matched_controls=not args.no_norm_matched_controls,
+                control_seed=args.control_seed,
+                ngc_image=args.ngc_image,
+                devcontainer_json=args.devcontainer_json,
+                experiment_id=args.experiment_id,
+                gpu_target=args.gpu_target,
+                gpu_memory_utilization=args.gpu_memory_utilization,
+                enforce_eager=not args.no_enforce_eager,
+                cleanup_policy=args.cleanup_policy,
+                max_wall_minutes_per_arm=args.max_wall_minutes_per_arm,
+                max_disk_gib=args.max_disk_gib,
+                retention_dir=args.retention_dir,
+            )
+            payload = contract.to_dict()
+            payload["contract_sha256"] = contract.sha256
+            print(json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "assemble-dev-candidates":
+        try:
+            specs = assemble_development_candidates(
+                trial_receipt_path=args.trial_receipt,
+                dev_generations_dir=args.dev_generations_dir,
+                output_json_path=args.output_json,
+                perplexity_dir=args.perplexity_dir,
+                require_clean_perplexity=args.require_clean_perplexity,
+                expected_clean_run_sha256=args.expected_clean_run_sha256,
+            )
+            print(json.dumps(specs, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "compare-causal-controls":
+        try:
+            report = compare_causal_controls(
+                dev_run_manifest_path=args.dev_run_manifest,
+                expected_dev_run_sha256=args.expected_dev_run_sha256,
+                baseline_generations_path=args.baseline_generations,
+                baseline_candidate_id=args.baseline_candidate_id,
+                trial_receipt_path=args.trial_receipt,
+                dev_generations_dir=args.dev_generations_dir,
+                output_json_path=args.output_json,
+                output_md_path=args.output_md,
+                expected_prompt_contexts_path=args.expected_prompt_contexts,
+                expected_prompt_contexts_sha256=args.expected_prompt_contexts_sha256,
+                perplexity_dir=args.perplexity_dir,
+                baseline_perplexity_path=args.baseline_perplexity,
+                expected_clean_run_sha256=args.expected_clean_run_sha256,
+                selection_artifact_path=args.selection_artifact,
+                norm_rel_tol=args.norm_rel_tol,
+                envelope=args.envelope,
+            )
+            print(json.dumps(report, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "prune-trial-checkpoint":
+        try:
+            receipt = prune_trial_checkpoint(
+                args.trial_dir,
+                required_evidence_paths=args.require_evidence,
+                protected_candidate_ids=args.protect_candidate_id,
+            )
+            print(json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "summarize-discovery":
+        try:
+            summary = summarize_wp07_discovery(
+                budget_contract_path=args.budget_contract,
+                trial_receipt_path=args.trial_receipt,
+                output_json_path=args.output_json,
+                output_md_path=args.output_md,
+                admission_receipt_path=args.admission_receipt,
+                causal_report_path=args.causal_report,
+                selection_artifact_path=args.selection_artifact,
+                confirmation_report_path=args.confirmation_report,
+                telemetry_paths=args.telemetry,
+                pruned_receipt_paths=args.pruned_receipt,
+            )
+            print(json.dumps(summary, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "doctor-env":
+        try:
+            report = diagnose_environment(
+                required_mode=args.required_mode,
+                output_dir=args.output_dir,
+                base_model_dir=args.base_model,
+                drive_dir=args.drive_dir,
+                min_free_gib=args.min_free_gib,
+                min_free_vram_gib=args.min_free_vram_gib,
+                output_json_path=args.output_json,
+            )
+            if args.json:
+                print(json.dumps(report.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
+            else:
+                print(format_doctor_report(report))
+            if not report.mode_satisfied:
+                sys.exit(1)
+        except (OSError, UnicodeError, ValueError, RecursionError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "sync-checkpoints":
+        try:
+            receipt = sync_run_checkpoints(
+                args.local_dir,
+                args.mirror_dir,
+                direction=args.direction,
+                receipt_path=args.receipt_out,
+            )
+            print(json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "stage-wp01":
+        try:
+            receipt = stage_wp01_checkpoints(
+                base_dir=args.base_dir,
+                replay_dir=args.replay_dir,
+                artifacts_dir=args.artifacts_dir,
+                receipt_path=args.receipt_out,
+                stage_replay=not args.base_only,
+            )
+            print(receipt.to_json())
+        except (OSError, UnicodeError, ValueError, RuntimeError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "render-report":
+        try:
+            receipt = build_paired_comparison_report(
+                run_manifest_path=args.run_manifest,
+                expected_run_sha256=args.expected_run_sha256,
+                baseline_generations_path=args.baseline_generations,
+                baseline_candidate_id=args.baseline_candidate_id,
+                candidate_generations_path=args.candidate_generations,
+                candidate_id=args.candidate_id,
+                output_html_path=args.output_html,
+                output_md_path=args.output_md,
+                output_json_path=args.output_json,
+                expected_prompt_contexts_path=args.expected_prompt_contexts,
+                expected_prompt_contexts_sha256=args.expected_prompt_contexts_sha256,
+                causal_report_path=args.causal_report,
+                pilot_summary_path=args.pilot_summary,
+                baseline_perplexity_path=args.baseline_perplexity,
+                candidate_perplexity_path=args.candidate_perplexity,
+                title=args.title,
+                envelope=args.envelope,
+                max_trace_chars=args.max_trace_chars,
+            )
+            print(receipt.to_json())
+        except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
     if args.command in ("diagnose-records", "compare-records"):
         try:
             candidate_ids = (args.candidate_id, args.baseline_candidate_id) if args.command == "compare-records" else (args.candidate_id,)
@@ -98,7 +1370,14 @@ def main() -> None:
                 raise ValueError("Expected candidate must be nonempty and at most 256 UTF-8 bytes")
             if (args.expected_prompt_contexts is None) != (args.expected_prompt_contexts_sha256 is None):
                 raise ValueError("Expected prompt contexts require both file and SHA-256 arguments")
-            identity = EvaluationRunIdentity.from_json(_read_record_input(args.run_manifest, 1048576), expected_sha256=args.expected_run_sha256)
+            manifest_budget = _MAX_PROFILE_MANIFEST_BYTES if args.envelope == "profile" else 1048576
+            run_text = _read_record_input(args.run_manifest, manifest_budget)
+            identity = EvaluationRunIdentity.from_json(
+                run_text, expected_sha256=args.expected_run_sha256, max_bytes=manifest_budget,
+            )
+            limits = BatchLimits.for_run(identity) if args.envelope == "profile" else None
+            if limits is not None and len(run_text.encode("utf-8")) > limits.max_run_manifest_bytes:
+                raise ValueError("Recorded input exceeds its byte budget")
             if args.command == "compare-records":
                 if identity.profile.track != "source_reproduction" or any(item.role == "confirmation" for item in identity.dataset.items):
                     raise ValueError("Recorded comparison requires source reproduction without confirmation items")
@@ -106,29 +1385,35 @@ def main() -> None:
                     raise ValueError("compare-records supports pinned math grading only; no official IFEval registry is loaded")
             prompt_contexts = None
             if args.expected_prompt_contexts is not None:
-                pin = args.expected_prompt_contexts_sha256
-                if len(pin) != 64 or any(character not in "0123456789abcdef" for character in pin):
-                    raise ValueError("Expected prompt contexts require a lowercase SHA-256 pin")
-                prompt_text = _read_record_input(args.expected_prompt_contexts, 1048576)
-                if hashlib.sha256(prompt_text.encode("utf-8")).hexdigest() != pin:
-                    raise ValueError("Expected prompt-context file SHA-256 mismatch")
-                mapping = json.loads(prompt_text, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
-                if type(mapping) is not dict or len(mapping) != len(identity.dataset.items):
-                    raise ValueError("Expected prompt contexts require a complete item mapping")
-                if any(type(entry) is not list or len(entry) != 2 or type(entry[0]) is not list for entry in mapping.values()):
-                    raise ValueError("Expected prompt contexts require [token IDs, thinking context] entries")
-                prompt_contexts = identity.snapshot_prompt_contexts({item_id: (tuple(entry[0]), entry[1]) for item_id, entry in mapping.items()})
-            if args.command == "compare-records":
-                baseline = _read_generation_records(args.baseline_generations)
-                candidate = _read_generation_records(args.candidate_generations)
-                from .verify import compare_recorded_generations
-                payload = compare_recorded_generations(
-                    identity, baseline, candidate, baseline_candidate_id=args.baseline_candidate_id,
-                    candidate_id=args.candidate_id, expected_prompt_contexts=prompt_contexts,
+                prompt_contexts = _load_prompt_contexts(
+                    args.expected_prompt_contexts,
+                    args.expected_prompt_contexts_sha256,
+                    identity,
+                    limits=limits,
                 )
+            if args.command == "compare-records":
+                baseline = _read_generation_records(args.baseline_generations, limits=limits)
+                candidate = _read_generation_records(args.candidate_generations, limits=limits)
+                from .verify import compare_recorded_generations
+                cmp_kwargs: dict[str, object] = {
+                    "baseline_candidate_id": args.baseline_candidate_id,
+                    "candidate_id": args.candidate_id,
+                    "expected_prompt_contexts": prompt_contexts,
+                }
+                if limits is not None:
+                    cmp_kwargs["limits"] = limits
+                if args.allow_gsm8k_projection_bridge:
+                    cmp_kwargs["allow_gsm8k_projection_bridge"] = True
+                payload = compare_recorded_generations(identity, baseline, candidate, **cmp_kwargs)
             else:
-                records = _read_generation_records(args.generations)
-                report = diagnose_generation_batch(identity, records, candidate_id=args.candidate_id, expected_prompt_contexts=prompt_contexts)
+                records = _read_generation_records(args.generations, limits=limits)
+                diag_kwargs: dict[str, object] = {
+                    "candidate_id": args.candidate_id,
+                    "expected_prompt_contexts": prompt_contexts,
+                }
+                if limits is not None:
+                    diag_kwargs["limits"] = limits
+                report = diagnose_generation_batch(identity, records, **diag_kwargs)
                 payload = {"schema_version": 1, "record_type": "readonly_diagnosis", "run_sha256": identity.sha256,
                            "candidate_id": args.candidate_id, "scope": report.scope,
                            "localization_authorized": report.localization_authorized, "diagnosis": asdict(report)}
@@ -138,6 +1423,14 @@ def main() -> None:
         return
     if args.command == "run":
         parser.error("run is disabled: utility confirmation and validated export are not implemented; use diagnose for experimental diagnostics")
+
+    deprecation_message = (
+        "DeprecationWarning: 'llm-loop-fix diagnose' uses legacy FP32 greedy 192-token decoding "
+        "without chat templates or recorded-contract guarantees; prefer 'generate-records' + "
+        "'diagnose-records' for reproducible evidence."
+    )
+    warnings.warn(deprecation_message, DeprecationWarning, stacklevel=2)
+    sys.stderr.write(deprecation_message + "\n")
 
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -186,6 +1479,7 @@ def main() -> None:
     summary["num_prompts"] = len(prompts)
     summary["num_looping_baseline"] = sum(1 for a in analyses if a.is_looping)
     Path(args.report_out).write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
 
 if __name__ == "__main__":
     main()

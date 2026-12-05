@@ -6,7 +6,7 @@ import json
 from dataclasses import asdict, dataclass, replace
 from typing import List, Optional, Sequence, Set
 
-from .records import DatasetManifest, EvaluationProfile, EvaluationRunIdentity, GenerationHealth, GenerationRecord, RepetitionObservation, RepetitionSpan, SampleKey, TokenTailObservation, _observe_thinking, _token_ids_sha256, pair_generation_records, record_to_json
+from .records import BatchLimits, DatasetManifest, EvaluationProfile, EvaluationRunIdentity, GenerationHealth, GenerationRecord, RepetitionObservation, RepetitionSpan, SampleKey, TokenTailObservation, _observe_thinking, _token_ids_sha256, pair_generation_records, record_to_json
 
 
 @dataclass
@@ -186,41 +186,62 @@ class NoEditDiagnosis:
 def diagnose_generation_batch(
     run_identity: EvaluationRunIdentity, generations: Sequence[GenerationRecord], *, candidate_id: str,
     expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]] | None = None,
+    limits: BatchLimits | None = None,
 ) -> NoEditDiagnosis:
+    if limits is not None and type(limits) is not BatchLimits:
+        raise ValueError("Batch diagnosis limits must be a BatchLimits instance")
     if not isinstance(run_identity, EvaluationRunIdentity):
         raise ValueError("Batch diagnosis requires a frozen run declaration")
     if any(item.role not in ("diagnostic", "development") for item in run_identity.dataset.items):
         raise ValueError("Batch diagnosis must not select using protected dataset roles")
-    if type(generations) not in (tuple, list) or not 0 < len(generations) <= 128 or len(run_identity.expected_keys) > 128:
-        raise ValueError("Batch diagnosis requires at most 128 complete plain records")
+    max_samples = 128 if limits is None else limits.max_samples
+    if type(generations) not in (tuple, list) or not 0 < len(generations) <= max_samples or len(run_identity.expected_keys) > max_samples:
+        raise ValueError(f"Batch diagnosis requires at most {max_samples} complete plain records")
     records = run_identity.validate_generations(generations, candidate_id=candidate_id,
-                                               expected_prompt_contexts=expected_prompt_contexts)
-    return diagnose_generation_records(records, dataset=run_identity.dataset, profile=run_identity.profile, run_identity=run_identity)
+                                               expected_prompt_contexts=expected_prompt_contexts,
+                                               limits=limits)
+    return diagnose_generation_records(records, dataset=run_identity.dataset, profile=run_identity.profile,
+                                       run_identity=run_identity, limits=limits)
 
 
 def diagnose_generation_records(
     generations: Sequence[GenerationRecord], *, dataset: DatasetManifest, profile: EvaluationProfile,
-    run_identity: EvaluationRunIdentity | None = None
+    run_identity: EvaluationRunIdentity | None = None,
+    limits: BatchLimits | None = None,
 ) -> NoEditDiagnosis:
     """Abstain from recorded channels; this is not calibrated repair evidence."""
+    if limits is not None and type(limits) is not BatchLimits:
+        raise ValueError("Diagnosis limits must be a BatchLimits instance")
     if not isinstance(dataset, DatasetManifest) or not isinstance(profile, EvaluationProfile):
         raise ValueError("Diagnosis requires frozen dataset/profile declarations")
     if any(item.role not in ("diagnostic", "development") for item in dataset.items):
         raise ValueError("Diagnosis must not select using protected dataset roles")
     if run_identity is not None and (not isinstance(run_identity, EvaluationRunIdentity) or run_identity.dataset.sha256 != dataset.sha256 or run_identity.profile.sha256 != profile.sha256):
         raise ValueError("Diagnosis dataset/profile does not match the frozen evaluation run")
-    if not isinstance(generations, Sequence) or len(dataset.items) * profile.samples_per_item > 128 or len(generations) > 128:
+    max_samples = 128 if limits is None else limits.max_samples
+    max_gen_tokens = 32768 if limits is None else limits.max_total_tokens
+    max_text_bytes = 1048576 if limits is None else limits.max_total_text_bytes
+    if not isinstance(generations, Sequence) or len(dataset.items) * profile.samples_per_item > max_samples or len(generations) > max_samples:
         raise ValueError("Diagnosis requires a bounded record sequence")
     expected = tuple(SampleKey(item.item_id, index, profile.sampling_seed)
                      for item in dataset.items for index in range(profile.samples_per_item))
     pairs = pair_generation_records(generations, generations, expected_keys=expected)
     records = tuple(original for original, _ in pairs)
-    if sum(len(record.generated_token_ids) for record in records) > 32768 or sum(len(record.generated_text) for record in records) > 1048576:
-        raise ValueError("Diagnosis exceeds its token/text envelope")
-    reasons = set()
+    total_gen_tokens = 0
+    total_text_chars = 0
+    total_text_bytes = 0
     for record in records:
+        total_gen_tokens += len(record.generated_token_ids)
+        total_text_chars += len(record.generated_text)
+        total_text_bytes += len(record.generated_text.encode("utf-8"))
+        if total_gen_tokens > max_gen_tokens or total_text_chars > max_text_bytes or total_text_bytes > max_text_bytes:
+            raise ValueError("Diagnosis exceeds its token/text envelope")
+    items_by_id = {item.item_id: item for item in dataset.items}
+    reasons = set()
+    hasher = hashlib.sha256(b"[")
+    for idx, record in enumerate(records):
         if run_identity is not None:
-            run_identity.validate_generation(next(item for item in dataset.items if item.item_id == record.key.item_id), record)
+            run_identity.validate_generation(items_by_id[record.key.item_id], record)
         if record.profile_id != profile.sha256 or record.prompt_tokens > profile.max_model_len - profile.max_new_tokens:
             raise ValueError("Diagnosis generation/profile identity or token envelope mismatch")
         observed = observe_generation_health(record, thinking_required=profile.thinking, profile=profile)
@@ -252,7 +273,11 @@ def diagnose_generation_records(
                 reasons.add("recorded_task_quality_failure")
         if record.finish_reason in ("cancelled", "error"):
             reasons.add("backend_failure")
-    evidence = hashlib.sha256(json.dumps([json.loads(record_to_json(record)) for record in records], sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+        if idx > 0:
+            hasher.update(b",")
+        hasher.update(record_to_json(record).encode("ascii"))
+    hasher.update(b"]")
+    evidence = hasher.hexdigest()
     return NoEditDiagnosis(
         "insufficient_evidence" if reasons else "no_patch", dataset.sha256, profile.sha256, evidence,
         tuple(record.key for record in records), tuple(sorted(reasons)) or ("no_recorded_task_framing_or_literal_pattern_failure",),

@@ -1,0 +1,779 @@
+"""Turnkey WP02a MIT GSM8K exporter, prospective pilot budget contract, and feasibility summarizer.
+
+This module is strictly pure-Python and torch-free so it runs identically in the
+locked CPU environment, CI, and bare Python hosts without modifying dependency locks.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import ssl
+import stat
+import tempfile
+from typing import Any, Callable, Literal
+import urllib.request
+
+from .records import (
+    SOURCE_GSM8K_REVISION,
+    SOURCE_MODEL_REPO,
+    SOURCE_MODEL_REVISION,
+    _reject_constant,
+    _unique_object,
+)
+from .runner import _validate_vllm_runtime_options
+
+PINNED_GSM8K_HF_REPO = "openai/gsm8k"
+PINNED_GSM8K_HF_REVISION = SOURCE_GSM8K_REVISION
+PINNED_GSM8K_UPSTREAM_REPO = "openai/grade-school-math"
+PINNED_GSM8K_UPSTREAM_COMMIT = "3101c7d5072418e28b9008a6636bde82a006892c"
+GSM8K_SPLIT_EXPECTED_ROWS: dict[str, int] = {"test": 1319, "train": 7473}
+DEFAULT_FULL_GSM8K_TEST_ITEMS = 1319
+_MAX_EXPORT_BYTES = 32 * 1048576
+_MAX_JSON_RECEIPT_BYTES = 16 * 1048576
+_NGC_IMAGE_RE = re.compile(r"^nvcr\.io/nvidia/vllm@sha256:[0-9a-f]{64}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _validate_sha256(value: str, label: str) -> str:
+    if type(value) is not str or not _SHA256_RE.fullmatch(value):
+        raise ValueError(f"{label} must be a 64-character lowercase hex SHA-256")
+    return value
+
+
+def _validate_commit(value: str, label: str) -> str:
+    if type(value) is not str or not _COMMIT_RE.fullmatch(value):
+        raise ValueError(f"{label} must be a 40-character lowercase hex commit SHA")
+    return value
+
+
+def _validate_ngc_image(value: str) -> str:
+    if type(value) is not str or not _NGC_IMAGE_RE.fullmatch(value):
+        raise ValueError(
+            "ngc_image must be a digest-pinned nvcr.io/nvidia/vllm@sha256:<64-hex> reference"
+        )
+    return value
+
+
+def _canonical_json_bytes(payload: dict[str, Any]) -> bytes:
+    return (
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
+    ).encode("utf-8")
+
+
+def _digest_dict(payload: dict[str, Any]) -> str:
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _read_regular_bytes(path: Path, max_bytes: int) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(os.fspath(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Expected a regular non-symlink file: {path}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"File exceeds {max_bytes}-byte limit: {path}")
+        stream = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with stream:
+        data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"File exceeds {max_bytes}-byte limit: {path}")
+    return data
+
+
+def _read_json_object(path: str | Path, *, max_bytes: int = _MAX_JSON_RECEIPT_BYTES) -> dict[str, Any]:
+    raw = _read_regular_bytes(Path(path), max_bytes)
+    parsed = json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=_unique_object,
+        parse_constant=_reject_constant,
+    )
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Expected JSON object in {path}")
+    return parsed
+
+
+def _write_atomic_bytes(path: Path, payload: bytes) -> None:
+    if path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=os.fspath(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+
+def _parse_and_validate_gsm8k_rows(
+    rows: list[dict[str, Any]],
+    *,
+    expected_row_count: int | None,
+) -> list[dict[str, str]]:
+    if not rows:
+        raise ValueError("GSM8K dataset export contains zero rows")
+    if expected_row_count is not None and len(rows) != expected_row_count:
+        raise ValueError(
+            f"GSM8K row count mismatch: expected {expected_row_count}, observed {len(rows)}"
+        )
+    cleaned: list[dict[str, str]] = []
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise ValueError(f"GSM8K row {idx} must be an object")
+        question = row.get("question")
+        answer = row.get("answer")
+        if type(question) is not str or not question.strip():
+            raise ValueError(f"GSM8K row {idx} has empty or non-string question")
+        if type(answer) is not str or "####" not in answer:
+            raise ValueError(f"GSM8K row {idx} is missing required '####' final answer delimiter")
+        final_answer = answer.rsplit("####", 1)[1].strip()
+        if not final_answer:
+            raise ValueError(f"GSM8K row {idx} has an empty final answer after '####'")
+        cleaned.append({"question": question, "answer": answer})
+    return cleaned
+
+
+def _parse_jsonl_bytes(raw: bytes) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for line_no, line in enumerate(raw.decode("utf-8").splitlines(), 1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parsed = json.loads(
+            stripped,
+            object_pairs_hook=_unique_object,
+            parse_constant=_reject_constant,
+        )
+        if not isinstance(parsed, dict):
+            raise ValueError(f"GSM8K JSONL line {line_no} must be a JSON object")
+        rows.append(parsed)
+    return rows
+
+
+def _read_parquet_rows(parquet_path: Path) -> list[dict[str, Any]]:
+    try:
+        import pyarrow.parquet as pq
+    except ImportError as exc:
+        raise ImportError(
+            "Reading a .parquet file requires pyarrow (available inside the NGC container or host Python); "
+            "alternatively use --source-mode github_jsonl for zero-dependency stdlib export"
+        ) from exc
+    table = pq.read_table(os.fspath(parquet_path), columns=["question", "answer"])
+    return table.to_pylist()
+
+
+def _default_fetch_https_bytes(url: str, max_bytes: int) -> bytes:
+    if not url.startswith("https://"):
+        raise ValueError("Remote export URL must use https://")
+    ctx = ssl.create_default_context()
+    req = urllib.request.Request(url, headers={"User-Agent": "llm-loop-fix/wp02a-exporter"})
+    with urllib.request.urlopen(req, timeout=60, context=ctx) as resp:
+        data = resp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"Downloaded payload exceeds {max_bytes}-byte cap")
+    return data
+
+
+def read_pinned_ngc_image(devcontainer_json: str | Path) -> str:
+    """Read and validate the digest-pinned NVIDIA NGC vLLM image from a devcontainer profile."""
+    payload = _read_json_object(devcontainer_json)
+    image = payload.get("image")
+    if not isinstance(image, str):
+        raise ValueError(f"Missing string 'image' field in {devcontainer_json}")
+    return _validate_ngc_image(image)
+
+
+@dataclass(frozen=True)
+class Gsm8kExportReceipt:
+    """Provenance receipt for a verified local MIT GSM8K JSONL export."""
+
+    split: str
+    source_kind: str
+    source_ref: str
+    source_revision: str
+    license_id: str
+    row_count: int
+    source_sha256: str
+    output_jsonl: str
+    output_jsonl_sha256: str
+    from_cache: bool
+    schema_version: int = 1
+    record_type: str = "mit_gsm8k_export_receipt"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def export_mit_gsm8k_jsonl(
+    output_jsonl: str | Path,
+    *,
+    split: Literal["test", "train"] = "test",
+    local_source: str | Path | None = None,
+    source_mode: Literal["auto", "hf_parquet", "github_jsonl"] = "auto",
+    expected_row_count: int | None = None,
+    expected_source_sha256: str | None = None,
+    expected_output_sha256: str | None = None,
+    receipt_path: str | Path | None = None,
+    fetch_bytes_fn: Callable[[str, int], bytes] | None = None,
+) -> Gsm8kExportReceipt:
+    """Export and verify canonical MIT GSM8K JSONL with SHA-256 provenance and zero lock changes."""
+    if split not in GSM8K_SPLIT_EXPECTED_ROWS:
+        raise ValueError("split must be 'test' or 'train'")
+    if source_mode not in ("auto", "hf_parquet", "github_jsonl"):
+        raise ValueError("source_mode must be 'auto', 'hf_parquet', or 'github_jsonl'")
+    if expected_source_sha256 is not None:
+        _validate_sha256(expected_source_sha256, "expected_source_sha256")
+    if expected_output_sha256 is not None:
+        _validate_sha256(expected_output_sha256, "expected_output_sha256")
+
+    target_rows = GSM8K_SPLIT_EXPECTED_ROWS[split] if expected_row_count is None else expected_row_count
+    if type(target_rows) is not int or target_rows < 1:
+        raise ValueError("expected_row_count must be a positive integer")
+
+    out_path = Path(output_jsonl)
+    if out_path.is_symlink():
+        raise ValueError(f"Output JSONL path must not be a symlink: {out_path}")
+    rec_path = (
+        Path(receipt_path)
+        if receipt_path is not None
+        else out_path.with_suffix(".export_receipt.json")
+    )
+    if rec_path.is_symlink():
+        raise ValueError(f"Export receipt path must not be a symlink: {rec_path}")
+
+    # Offline idempotent reuse if both verified output JSONL and matching receipt already exist.
+    if out_path.is_file() and rec_path.is_file() and local_source is None:
+        existing_receipt = _read_json_object(rec_path)
+        existing_bytes = _read_regular_bytes(out_path, _MAX_EXPORT_BYTES)
+        existing_sha = hashlib.sha256(existing_bytes).hexdigest()
+        if (
+            existing_receipt.get("record_type") == "mit_gsm8k_export_receipt"
+            and existing_receipt.get("split") == split
+            and existing_receipt.get("license_id") == "MIT"
+            and existing_receipt.get("row_count") == target_rows
+            and existing_receipt.get("output_jsonl_sha256") == existing_sha
+            and (expected_output_sha256 is None or existing_sha == expected_output_sha256)
+        ):
+            return Gsm8kExportReceipt(
+                split=str(existing_receipt["split"]),
+                source_kind=str(existing_receipt["source_kind"]),
+                source_ref=str(existing_receipt["source_ref"]),
+                source_revision=str(existing_receipt["source_revision"]),
+                license_id="MIT",
+                row_count=int(existing_receipt["row_count"]),
+                source_sha256=str(existing_receipt["source_sha256"]),
+                output_jsonl=str(out_path),
+                output_jsonl_sha256=existing_sha,
+                from_cache=True,
+            )
+
+    raw_rows: list[dict[str, Any]]
+    if local_source is not None:
+        src_path = Path(local_source)
+        raw_bytes = _read_regular_bytes(src_path, _MAX_EXPORT_BYTES)
+        source_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if expected_source_sha256 is not None and source_sha != expected_source_sha256:
+            raise ValueError(
+                f"Local GSM8K source SHA-256 mismatch: expected {expected_source_sha256}, observed {source_sha}"
+            )
+        if src_path.suffix == ".parquet":
+            raw_rows = _read_parquet_rows(src_path)
+            source_kind = "local_parquet"
+        else:
+            raw_rows = _parse_jsonl_bytes(raw_bytes)
+            source_kind = "local_jsonl"
+        source_ref = str(src_path)
+        source_revision = PINNED_GSM8K_HF_REVISION
+    else:
+        use_hf = False
+        if source_mode == "hf_parquet":
+            use_hf = True
+        elif source_mode == "auto" and fetch_bytes_fn is None:
+            try:
+                import huggingface_hub  # noqa: F401
+                import pyarrow.parquet  # noqa: F401
+
+                use_hf = True
+            except ImportError:
+                use_hf = False
+
+        if use_hf:
+            from huggingface_hub import hf_hub_download
+
+            downloaded = Path(
+                hf_hub_download(
+                    repo_id=PINNED_GSM8K_HF_REPO,
+                    repo_type="dataset",
+                    revision=PINNED_GSM8K_HF_REVISION,
+                    filename=f"main/{split}-00000-of-00001.parquet",
+                )
+            )
+            raw_bytes = _read_regular_bytes(downloaded.resolve(), _MAX_EXPORT_BYTES)
+            source_sha = hashlib.sha256(raw_bytes).hexdigest()
+            if expected_source_sha256 is not None and source_sha != expected_source_sha256:
+                raise ValueError(
+                    f"Pinned HF GSM8K Parquet SHA-256 mismatch: expected {expected_source_sha256}, observed {source_sha}"
+                )
+            raw_rows = _read_parquet_rows(downloaded.resolve())
+            source_kind = "hf_parquet"
+            source_ref = f"{PINNED_GSM8K_HF_REPO}:main/{split}-00000-of-00001.parquet"
+            source_revision = PINNED_GSM8K_HF_REVISION
+        else:
+            url = (
+                f"https://raw.githubusercontent.com/{PINNED_GSM8K_UPSTREAM_REPO}/"
+                f"{PINNED_GSM8K_UPSTREAM_COMMIT}/grade_school_math/data/{split}.jsonl"
+            )
+            fetcher = _default_fetch_https_bytes if fetch_bytes_fn is None else fetch_bytes_fn
+            raw_bytes = fetcher(url, _MAX_EXPORT_BYTES)
+            source_sha = hashlib.sha256(raw_bytes).hexdigest()
+            if expected_source_sha256 is not None and source_sha != expected_source_sha256:
+                raise ValueError(
+                    f"Upstream MIT GSM8K JSONL SHA-256 mismatch: expected {expected_source_sha256}, observed {source_sha}"
+                )
+            raw_rows = _parse_jsonl_bytes(raw_bytes)
+            source_kind = "github_mit_jsonl"
+            source_ref = f"{PINNED_GSM8K_UPSTREAM_REPO}:grade_school_math/data/{split}.jsonl"
+            source_revision = PINNED_GSM8K_UPSTREAM_COMMIT
+
+    cleaned = _parse_and_validate_gsm8k_rows(raw_rows, expected_row_count=target_rows)
+    canonical_lines = [
+        json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        for row in cleaned
+    ]
+    out_bytes = ("\n".join(canonical_lines) + "\n").encode("utf-8")
+    out_sha = hashlib.sha256(out_bytes).hexdigest()
+    if expected_output_sha256 is not None and out_sha != expected_output_sha256:
+        raise ValueError(
+            f"Exported GSM8K JSONL SHA-256 mismatch: expected {expected_output_sha256}, observed {out_sha}"
+        )
+
+    _write_atomic_bytes(out_path, out_bytes)
+    receipt = Gsm8kExportReceipt(
+        split=split,
+        source_kind=source_kind,
+        source_ref=source_ref,
+        source_revision=source_revision,
+        license_id="MIT",
+        row_count=len(cleaned),
+        source_sha256=source_sha,
+        output_jsonl=str(out_path),
+        output_jsonl_sha256=out_sha,
+        from_cache=False,
+    )
+    _write_atomic_bytes(rec_path, _canonical_json_bytes(receipt.to_dict()))
+    return receipt
+
+
+@dataclass(frozen=True)
+class PilotBudgetContract:
+    """Prospective experiment budget contract required before live WP02a GPU execution."""
+
+    experiment_id: str
+    claim_scope: str
+    repair_acceptance_validated: bool
+    ngc_image: str
+    model_repo: str
+    model_revision: str
+    dataset_source: str
+    dataset_revision: str
+    dataset_license: str
+    dataset_jsonl_sha256: str
+    run_sha256: str
+    prompts_sha256: str
+    item_count: int
+    samples_per_item: int
+    max_samples_per_arm: int
+    max_total_samples: int
+    max_new_tokens_per_sample: int
+    max_total_generated_tokens: int
+    max_wall_minutes_per_arm: int
+    max_disk_gib: float
+    gpu_memory_utilization: float
+    enforce_eager: bool
+    max_attempts: int
+    retention_dir: str
+    cleanup_policy: str
+    stop_conditions: tuple[str, ...]
+    contract_sha256: str
+    schema_version: int = 1
+    record_type: str = "wp02a_prospective_budget_contract"
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["stop_conditions"] = list(self.stop_conditions)
+        return data
+
+
+def write_wp02a_budget_contract(
+    output_path: str | Path,
+    *,
+    ngc_image: str,
+    dataset_jsonl_sha256: str,
+    run_sha256: str,
+    prompts_sha256: str,
+    item_count: int = 16,
+    samples_per_item: int = 2,
+    max_new_tokens_per_sample: int = 32768,
+    max_wall_minutes_per_arm: int = 90,
+    max_disk_gib: float = 2.0,
+    gpu_memory_utilization: float = 0.80,
+    enforce_eager: bool = True,
+    max_attempts: int = 1,
+    experiment_id: str | None = None,
+    model_repo: str = SOURCE_MODEL_REPO,
+    model_revision: str = SOURCE_MODEL_REVISION,
+    dataset_source: str = PINNED_GSM8K_HF_REPO,
+    dataset_revision: str = PINNED_GSM8K_HF_REVISION,
+    dataset_license: str = "MIT",
+    retention_dir: str = ".runs/wp02a",
+) -> PilotBudgetContract:
+    """Validate and atomically write a prospective WP02a pilot budget contract."""
+    _validate_ngc_image(ngc_image)
+    _validate_commit(model_revision, "model_revision")
+    _validate_commit(dataset_revision, "dataset_revision")
+    _validate_sha256(dataset_jsonl_sha256, "dataset_jsonl_sha256")
+    _validate_sha256(run_sha256, "run_sha256")
+    _validate_sha256(prompts_sha256, "prompts_sha256")
+    if dataset_license != "MIT":
+        raise ValueError("WP02a pilot budget contract requires MIT-licensed dataset provenance")
+    if type(item_count) is not int or not 1 <= item_count <= 64:
+        raise ValueError("Pilot item_count must be an integer between 1 and 64")
+    if type(samples_per_item) is not int or not 1 <= samples_per_item <= 4:
+        raise ValueError("Pilot samples_per_item must be an integer between 1 and 4")
+    if type(max_new_tokens_per_sample) is not int or not 1 <= max_new_tokens_per_sample <= 32768:
+        raise ValueError("max_new_tokens_per_sample must be an integer between 1 and 32768")
+    if type(max_wall_minutes_per_arm) is not int or not 1 <= max_wall_minutes_per_arm <= 240:
+        raise ValueError("max_wall_minutes_per_arm must be an integer between 1 and 240")
+    if (
+        isinstance(max_disk_gib, bool)
+        or not isinstance(max_disk_gib, (int, float))
+        or not math.isfinite(max_disk_gib)
+        or not 0.1 <= float(max_disk_gib) <= 32.0
+    ):
+        raise ValueError("max_disk_gib must be a finite float between 0.1 and 32.0")
+    _validate_vllm_runtime_options(gpu_memory_utilization, enforce_eager)
+    if type(max_attempts) is not int or max_attempts != 1:
+        raise ValueError("Prospective WP02a pilot budget allows max_attempts=1 (resume does not expand scope)")
+
+    exp_id = experiment_id or f"wp02a-gsm8k-pilot-{item_count}x{samples_per_item}"
+    if type(exp_id) is not str or not exp_id.strip():
+        raise ValueError("experiment_id must be a nonempty string")
+
+    max_samples_per_arm = item_count * samples_per_item
+    max_total_samples = 2 * max_samples_per_arm
+    max_total_tokens = max_total_samples * max_new_tokens_per_sample
+    stop_conditions = (
+        "stop_on_oom",
+        "stop_on_admission_failure",
+        "stop_on_identity_or_hash_mismatch",
+        "stop_on_wall_or_token_cap_exhaustion",
+        "no_silent_retry_or_profile_relaxation",
+    )
+    body: dict[str, Any] = {
+        "schema_version": 1,
+        "record_type": "wp02a_prospective_budget_contract",
+        "experiment_id": exp_id,
+        "claim_scope": "source_reproduction_pilot_only",
+        "repair_acceptance_validated": False,
+        "ngc_image": ngc_image,
+        "model_repo": model_repo,
+        "model_revision": model_revision,
+        "dataset_source": dataset_source,
+        "dataset_revision": dataset_revision,
+        "dataset_license": dataset_license,
+        "dataset_jsonl_sha256": dataset_jsonl_sha256,
+        "run_sha256": run_sha256,
+        "prompts_sha256": prompts_sha256,
+        "item_count": item_count,
+        "samples_per_item": samples_per_item,
+        "max_samples_per_arm": max_samples_per_arm,
+        "max_total_samples": max_total_samples,
+        "max_new_tokens_per_sample": max_new_tokens_per_sample,
+        "max_total_generated_tokens": max_total_tokens,
+        "max_wall_minutes_per_arm": max_wall_minutes_per_arm,
+        "max_disk_gib": float(max_disk_gib),
+        "gpu_memory_utilization": float(gpu_memory_utilization),
+        "enforce_eager": enforce_eager,
+        "max_attempts": max_attempts,
+        "retention_dir": retention_dir,
+        "cleanup_policy": "Keep all raw outputs under git-ignored .runs/wp02a/; commit only compact verified summaries with rights.",
+        "stop_conditions": list(stop_conditions),
+    }
+    digest = _digest_dict(body)
+    contract = PilotBudgetContract(
+        experiment_id=exp_id,
+        claim_scope="source_reproduction_pilot_only",
+        repair_acceptance_validated=False,
+        ngc_image=ngc_image,
+        model_repo=model_repo,
+        model_revision=model_revision,
+        dataset_source=dataset_source,
+        dataset_revision=dataset_revision,
+        dataset_license=dataset_license,
+        dataset_jsonl_sha256=dataset_jsonl_sha256,
+        run_sha256=run_sha256,
+        prompts_sha256=prompts_sha256,
+        item_count=item_count,
+        samples_per_item=samples_per_item,
+        max_samples_per_arm=max_samples_per_arm,
+        max_total_samples=max_total_samples,
+        max_new_tokens_per_sample=max_new_tokens_per_sample,
+        max_total_generated_tokens=max_total_tokens,
+        max_wall_minutes_per_arm=max_wall_minutes_per_arm,
+        max_disk_gib=float(max_disk_gib),
+        gpu_memory_utilization=float(gpu_memory_utilization),
+        enforce_eager=enforce_eager,
+        max_attempts=max_attempts,
+        retention_dir=retention_dir,
+        cleanup_policy=body["cleanup_policy"],
+        stop_conditions=stop_conditions,
+        contract_sha256=digest,
+    )
+    _write_atomic_bytes(Path(output_path), _canonical_json_bytes(contract.to_dict()))
+    return contract
+
+
+def _validate_arm_telemetry(
+    telemetry: dict[str, Any],
+    *,
+    expected_run_sha256: str,
+    expected_candidate_id: str,
+    expected_item_count: int,
+    max_samples_per_arm: int,
+    label: str,
+) -> dict[str, Any]:
+    if telemetry.get("record_type") != "resumable_generation_telemetry":
+        raise ValueError(f"{label} telemetry has unexpected record_type")
+    if telemetry.get("status") != "completed":
+        raise ValueError(f"{label} telemetry is not completed (status={telemetry.get('status')!r})")
+    if telemetry.get("run_sha256") != expected_run_sha256:
+        raise ValueError(f"{label} telemetry run_sha256 mismatch")
+    if telemetry.get("candidate_id") != expected_candidate_id:
+        raise ValueError(f"{label} telemetry candidate_id mismatch")
+    total_items = telemetry.get("total_items")
+    completed_items = telemetry.get("completed_items")
+    total_records = telemetry.get("total_records")
+    if total_items != expected_item_count or completed_items != expected_item_count:
+        raise ValueError(
+            f"{label} telemetry item completion mismatch: expected {expected_item_count}, "
+            f"got completed={completed_items}/{total_items}"
+        )
+    if type(total_records) is not int or total_records < 1 or total_records > max_samples_per_arm:
+        raise ValueError(
+            f"{label} telemetry total_records={total_records} violates max_samples_per_arm={max_samples_per_arm}"
+        )
+    elapsed = float(telemetry.get("elapsed_seconds", 0.0))
+    peak_bytes = telemetry.get("peak_vram_bytes")
+    peak_mib = round(peak_bytes / (1024.0 * 1024.0), 2) if isinstance(peak_bytes, int) else None
+    cap_hits = int(telemetry.get("cap_hits", 0))
+    return {
+        "candidate_id": expected_candidate_id,
+        "completed_items": completed_items,
+        "total_records": total_records,
+        "cap_hits": cap_hits,
+        "cap_hit_rate": round(cap_hits / total_records, 6),
+        "total_prompt_tokens": int(telemetry.get("total_prompt_tokens", 0)),
+        "total_generated_tokens": int(telemetry.get("total_generated_tokens", 0)),
+        "elapsed_seconds": round(elapsed, 4),
+        "tokens_per_second": telemetry.get("tokens_per_second"),
+        "peak_vram_bytes": peak_bytes,
+        "peak_vram_mib": peak_mib,
+        "device_name": (telemetry.get("runtime_env") or {}).get("device_name"),
+    }
+
+
+def summarize_wp02a_pilot(
+    *,
+    pilot_receipt_path: str | Path,
+    budget_contract_path: str | Path,
+    admission_receipt_path: str | Path,
+    base_telemetry_path: str | Path,
+    candidate_telemetry_path: str | Path,
+    comparison_report_path: str | Path,
+    output_json_path: str | Path,
+    output_md_path: str | Path | None = None,
+    base_graded_summary_path: str | Path | None = None,
+    candidate_graded_summary_path: str | Path | None = None,
+    full_benchmark_items: int = DEFAULT_FULL_GSM8K_TEST_ITEMS,
+) -> dict[str, Any]:
+    """Validate all WP02a pilot receipts and build a consolidated behavioral + hardware summary."""
+    if type(full_benchmark_items) is not int or full_benchmark_items < 1:
+        raise ValueError("full_benchmark_items must be a positive integer")
+
+    pilot = _read_json_object(pilot_receipt_path)
+    budget = _read_json_object(budget_contract_path)
+    admission = _read_json_object(admission_receipt_path)
+    base_telem = _read_json_object(base_telemetry_path)
+    cand_telem = _read_json_object(candidate_telemetry_path)
+    comparison = _read_json_object(comparison_report_path)
+
+    if pilot.get("record_type") != "prepared_gsm8k_pilot":
+        raise ValueError("pilot_receipt_path must be a prepared_gsm8k_pilot receipt")
+    if budget.get("record_type") != "wp02a_prospective_budget_contract":
+        raise ValueError("budget_contract_path must be a wp02a_prospective_budget_contract")
+    budget_without_sha = {k: v for k, v in budget.items() if k != "contract_sha256"}
+    if budget.get("contract_sha256") != _digest_dict(budget_without_sha):
+        raise ValueError("Prospective budget contract SHA-256 verification failed")
+
+    if admission.get("record_type") != "ngc_runtime_admission" or admission.get("admitted") is not True:
+        raise ValueError(
+            f"NGC runtime admission receipt must pass before pilot summary (admitted={admission.get('admitted')!r})"
+        )
+
+    artifact = pilot.get("artifact")
+    if not isinstance(artifact, dict):
+        raise ValueError("pilot receipt is missing artifact metadata")
+    run_sha = _validate_sha256(str(artifact.get("run_sha256", "")), "pilot.run_sha256")
+    prompts_sha = _validate_sha256(str(artifact.get("prompts_sha256", "")), "pilot.prompts_sha256")
+    item_count = int(artifact["item_count"])
+    if budget.get("run_sha256") != run_sha or budget.get("prompts_sha256") != prompts_sha:
+        raise ValueError("Budget contract run_sha256/prompts_sha256 does not match pilot receipt")
+    if budget.get("item_count") != item_count:
+        raise ValueError("Budget contract item_count does not match pilot receipt")
+
+    if comparison.get("record_type") != "recorded_comparison":
+        raise ValueError("comparison_report_path must be a recorded_comparison report")
+    if comparison.get("run_sha256") != run_sha:
+        raise ValueError("Comparison report run_sha256 does not match pilot receipt")
+    if comparison.get("repair_acceptance_validated") is not False:
+        raise ValueError("Source reproduction pilot comparison must keep repair_acceptance_validated=False")
+
+    base_cid = str(comparison["baseline_candidate_id"])
+    cand_cid = str(comparison["candidate_id"])
+    max_per_arm = int(budget["max_samples_per_arm"])
+
+    base_hw = _validate_arm_telemetry(
+        base_telem,
+        expected_run_sha256=run_sha,
+        expected_candidate_id=base_cid,
+        expected_item_count=item_count,
+        max_samples_per_arm=max_per_arm,
+        label="baseline",
+    )
+    cand_hw = _validate_arm_telemetry(
+        cand_telem,
+        expected_run_sha256=run_sha,
+        expected_candidate_id=cand_cid,
+        expected_item_count=item_count,
+        max_samples_per_arm=max_per_arm,
+        label="candidate",
+    )
+
+    scale = full_benchmark_items / float(item_count)
+    base_full_hours = round((base_hw["elapsed_seconds"] * scale) / 3600.0, 3)
+    cand_full_hours = round((cand_hw["elapsed_seconds"] * scale) / 3600.0, 3)
+
+    mean_acc = comparison.get("mean_accuracy") or {}
+    base_acc = mean_acc.get("baseline")
+    cand_acc = mean_acc.get("candidate")
+    acc_delta = (
+        round(float(cand_acc) - float(base_acc), 6)
+        if isinstance(base_acc, (int, float)) and isinstance(cand_acc, (int, float))
+        else None
+    )
+    quality = comparison.get("quality") or {}
+    transitions = quality.get("transitions") or {}
+
+    graded_health: dict[str, Any] = {}
+    for arm_key, expected_cid, graded_path in (
+        ("baseline", base_cid, base_graded_summary_path),
+        ("candidate", cand_cid, candidate_graded_summary_path),
+    ):
+        if graded_path is None:
+            continue
+        gs = _read_json_object(graded_path)
+        if gs.get("record_type") != "graded_generation_summary":
+            raise ValueError(f"{arm_key} graded summary has unexpected record_type")
+        if gs.get("run_sha256") != run_sha or gs.get("candidate_id") != expected_cid:
+            raise ValueError(f"{arm_key} graded summary identity mismatch")
+        graded_health[arm_key] = gs.get("counts")
+
+    summary: dict[str, Any] = {
+        "schema_version": 1,
+        "record_type": "wp02a_pilot_summary",
+        "claim_scope": "source_reproduction_pilot_only",
+        "repair_acceptance_validated": False,
+        "experiment_id": budget["experiment_id"],
+        "run_sha256": run_sha,
+        "prompts_sha256": prompts_sha,
+        "budget_contract_sha256": budget["contract_sha256"],
+        "pilot_item_count": item_count,
+        "samples_per_item": int(budget["samples_per_item"]),
+        "gsm8k_projection_bridge_used": bool(comparison.get("gsm8k_projection_bridge_used", False)),
+        "behavioral": {
+            "baseline_candidate_id": base_cid,
+            "candidate_candidate_id": cand_cid,
+            "baseline_accuracy": base_acc,
+            "candidate_accuracy": cand_acc,
+            "accuracy_delta": acc_delta,
+            "both_correct": int(transitions.get("both_correct", 0)),
+            "rescued": int(transitions.get("rescued", 0)),
+            "regressed": int(transitions.get("regressed", 0)),
+            "both_wrong": int(transitions.get("both_wrong", 0)),
+            "not_comparable": int(transitions.get("not_comparable", 0)),
+        },
+        "hardware": {
+            "baseline": base_hw,
+            "candidate": cand_hw,
+            "full_benchmark_items": full_benchmark_items,
+            "extrapolated_full_hours_baseline": base_full_hours,
+            "extrapolated_full_hours_candidate": cand_full_hours,
+            "extrapolated_full_hours_total": round(base_full_hours + cand_full_hours, 3),
+        },
+    }
+    if graded_health:
+        summary["graded_health"] = graded_health
+    summary["summary_sha256"] = _digest_dict(summary)
+
+    _write_atomic_bytes(Path(output_json_path), _canonical_json_bytes(summary))
+    if output_md_path is not None:
+        md_lines = [
+            f"# WP02a Pilot Summary ({budget['experiment_id']})",
+            "",
+            "- **Scope:** `source_reproduction_pilot_only` (`repair_acceptance_validated: false`)",
+            f"- **Run SHA-256:** `{run_sha}`",
+            f"- **Budget Contract SHA-256:** `{budget['contract_sha256']}`",
+            f"- **Cohort:** {item_count} GSM8K test items x {budget['samples_per_item']} samples/item ({max_per_arm} samples/arm)",
+            "",
+            "## Behavioral Comparison",
+            "",
+            "| Metric | Baseline (`" + base_cid + "`) | Candidate (`" + cand_cid + "`) | Delta / Paired |",
+            "| --- | --- | --- | --- |",
+            f"| Accuracy | {base_acc} | {cand_acc} | {acc_delta} |",
+            f"| Cap hits | {base_hw['cap_hits']} ({base_hw['cap_hit_rate']:.1%}) | {cand_hw['cap_hits']} ({cand_hw['cap_hit_rate']:.1%}) | {cand_hw['cap_hits'] - base_hw['cap_hits']:+d} |",
+            f"| Rescued / Regressed | - | - | +{transitions.get('rescued', 0)} / -{transitions.get('regressed', 0)} |",
+            "",
+            "## RTX A3000 Hardware Telemetry & Full-1,319 Extrapolation",
+            "",
+            "| Arm | Wall Time (s) | Tokens Generated | Tokens/s | Peak VRAM (MiB) | Extrapolated 1,319-Item Hours |",
+            "| --- | --- | --- | --- | --- | --- |",
+            f"| `{base_cid}` | {base_hw['elapsed_seconds']} | {base_hw['total_generated_tokens']} | {base_hw['tokens_per_second']} | {base_hw['peak_vram_mib']} | {base_full_hours} h |",
+            f"| `{cand_cid}` | {cand_hw['elapsed_seconds']} | {cand_hw['total_generated_tokens']} | {cand_hw['tokens_per_second']} | {cand_hw['peak_vram_mib']} | {cand_full_hours} h |",
+            "",
+            f"- **Estimated Total Full-GSM8K Wall Time (Both Arms):** {round(base_full_hours + cand_full_hours, 3)} hours",
+        ]
+        _write_atomic_bytes(Path(output_md_path), ("\n".join(md_lines) + "\n").encode("utf-8"))
+    return summary

@@ -2,20 +2,20 @@
 
 Research prototype for training-free, gradient-free diagnosis and repair of small-model generation failures, inspired by [Sparks of Weight-Space Programming](https://rikiyat.github.io/blog/weight-space-programming/).
 
-**Status:** exact published-artifact replay has been reproduced locally with verified BF16 hashes and unchanged remaining tensors. Behavioral reproduction and automatic discovery remain unverified; the automatic repair pipeline is still a skeleton, not a validated repair toolkit. Existing experimental CLI results must not be treated as validated repairs.
+**Status:** exact published-artifact replay has been reproduced locally with verified BF16 hashes and unchanged remaining tensors, and substantial offline contract infrastructure exists across the pipeline. Behavioral reproduction, automatic discovery, and validated repair remain unverified locally; `run` and `export_validated_checkpoint` remain disabled. See the [2026-12-04 deep review](docs/REVIEW.md#10-deep-project-and-architecture-review-2026-12-04) for current capabilities, scale-limit bottlenecks, and the decoupled next-step roadmap.
 
 ## Project Documents
 
 | Document | Purpose |
 | --- | --- |
-| [docs/REVIEW.md](docs/REVIEW.md) | Dated publication/log analysis, 18 findings, evidence, and reproduction limits |
+| [docs/REVIEW.md](docs/REVIEW.md) | Dated publication/log analysis (F01–F18), code reviews, and the [2026-12-04 deep project review](docs/REVIEW.md#10-deep-project-and-architecture-review-2026-12-04) (R01–R08) |
 | [docs/DESIGN.md](docs/DESIGN.md) | Revised scope, data/evaluation contracts, numerical invariants, and acceptance policy |
-| [docs/PLAN.md](docs/PLAN.md) | Step-by-step work packages, dependencies, focused checks, outputs, and stop conditions |
+| [docs/PLAN.md](docs/PLAN.md) | Work packages, dependency map, and [live execution queue](docs/PLAN.md#4-immediate-implementation-queue) (dated Sections 5+ archived verbatim in [docs/PLAN_HISTORY.md](docs/PLAN_HISTORY.md)) |
 
 ## Approach
 
 1. Reconstruct the exact published Qwen3.5-0.8B edit and verify its baseline/edited tensor hashes.
-2. Reproduce its behavior with pinned inference, data, sampling, and grading profiles, starting with a bounded hardware pilot.
+2. Reproduce its behavior with pinned inference, data, sampling, and grading profiles, starting with a bounded hardware pilot (decoupled into MIT GSM8K first via the two-environment NGC vLLM + locked CPU grading workflow).
 3. Test whether matched activation contexts and controlled, reversible weight edits can discover a useful repair automatically.
 4. Require usable-answer benefit, independent confirmation, clean-behavior preservation, and rollback-safe verified export. No edit is a valid result.
 
@@ -28,19 +28,19 @@ For an existing compatible Python environment:
 ```bash
 python -m pip install -e '.[dev,evaluation]'
 python -m pytest -q
-ruff check src tests .devcontainer/smoke.py
+ruff check src tests .devcontainer/smoke.py .devcontainer/gpu-ngc/smoke.py .github/hooks/outcome_checkpoint.py
 llm-loop-fix --help
 ```
 
 The dev extra includes pytest and Ruff; evaluation supplies the pinned math-grading stack required by the evaluation tests and recorded comparison. Mandatory lint rules are `E4`, `E7`, `E9`, and `F`, targeting Python 3.10 syntax; annotation/style modernization is not part of this gate. Runtime bounds follow the PyTorch 2.10 line, Transformers 5.17+, NumPy 2.2.6+, and Safetensors 0.8+, while preserving Python `>=3.10`. Those ranges are not an assertion that every allowed combination has been tested.
 
-For hash-locked Linux x86-64 CPU installs, use the matching Python 3.12 or Python 3.10 instructions in [.devcontainer/README.md](.devcontainer/README.md). The 3.12 profile uses Transformers 5.22.1; the 3.10 compatibility profile uses 5.20.2 because 5.22.1 requires Python 3.11+. Do not reuse the 3.12 lock on Python 3.10.
+For hash-locked Linux x86-64 CPU installs and the opt-in digest-pinned NVIDIA NGC vLLM GPU container (`26.05-py3`), use the matching instructions in [.devcontainer/README.md](.devcontainer/README.md). The 3.12 CPU profile uses Transformers 5.22.1; the 3.10 compatibility profile uses 5.20.2 because 5.22.1 requires Python 3.11+. Do not reuse the 3.12 lock on Python 3.10. Intended empirical execution separates GPU generation/probing (in the NGC vLLM container, writing versioned `GenerationRecord` JSONL under `.runs/`) from offline math grading and analysis (in the locked CPU environment) so the two Torch/vLLM and `math-verify` stacks do not conflict.
 
-[CI](.github/workflows/ci.yml) defines pytest, Ruff, shellcheck, and offline tiny-model wiring for both CPU profiles. Local checks, both hosted CPU CI jobs, and fresh CPU/CUDA dependency-image builds with offline CPU checks pass. Fresh CUDA-image construction is not hosted GPU-runtime validation. Exact inputs, checks, and limits are recorded in [docs/PLAN.md](docs/PLAN.md). Tests and CLI help do not establish real-model repair. Pretrained downloads and large inference jobs are not required for the ordinary unit baseline.
+[CI](.github/workflows/ci.yml) defines pytest, Ruff (covering `src`, `tests`, container smoke scripts, and repository hooks), shellcheck (`.devcontainer/prepare-build.sh` and `.devcontainer/gpu-ngc/check.sh`), offline tiny-model wiring for both CPU profiles, and a `packaging` job that builds the wheel/sdist and verifies isolated wheel installation and CLI entry points. Fresh CUDA-image construction is not hosted GPU-runtime validation. Exact inputs, checks, and limits are recorded in [docs/PLAN.md](docs/PLAN.md). Tests and CLI help do not establish real-model repair. Pretrained downloads and large inference jobs are not required for the ordinary unit baseline.
 
-The five items in [examples/sample_prompts.jsonl](examples/sample_prompts.jsonl) are illustrative prompts, not a benchmark or a labeled development/confirmation dataset. `diagnose` remains experimental. `run` is disabled before model loading or output creation because utility confirmation and validated export are not implemented. Internal health-only sweeps return candidate evidence and restore trial weights; selecting a candidate does not accept or export it.
+The five items in [examples/sample_prompts.jsonl](examples/sample_prompts.jsonl) are illustrative prompts, not a benchmark or a labeled development/confirmation dataset. `diagnose` remains a legacy experimental path (FP32 greedy decoding without chat templates or recorded-contract guarantees) and now emits a `DeprecationWarning` recommending `generate-records` + `diagnose-records`. `run` is disabled before model loading or output creation because utility confirmation and validated export are not implemented. Internal health-only sweeps return candidate evidence and restore trial weights; selecting a candidate does not accept or export it.
 
-The [manifest module](src/llm_loop_fix/manifest.py) exposes recorded-byte checkpoint and exact-slice transactions for controlled fixtures. `export_recorded_checkpoint` explicitly declares unvalidated repair acceptance; `export_validated_checkpoint` refuses until independent confirmation exists. Byte preservation does not establish native model reload, utility, rights clearance or accepted repair. See the [dated code review](docs/REVIEW.md#9-post-wip-code-review-2026-11-13).
+The [manifest module](src/llm_loop_fix/manifest.py) exposes recorded-byte checkpoint and exact-slice transactions for controlled fixtures. `export_recorded_checkpoint` explicitly declares unvalidated repair acceptance; `export_validated_checkpoint` refuses until independent confirmation exists. Byte preservation does not establish native model reload, utility, rights clearance or accepted repair. See the [2026-11-13 code review](docs/REVIEW.md#9-post-wip-code-review-2026-11-13) and [2026-12-04 deep review](docs/REVIEW.md#10-deep-project-and-architecture-review-2026-12-04).
 
 ## Recorded Diagnosis
 
@@ -54,9 +54,9 @@ llm-loop-fix diagnose-records \
 	--candidate-id base
 ```
 
-Use the canonical run API and versioned generation records in [src/llm_loop_fix/records.py](src/llm_loop_fix/records.py). Inputs must be regular non-symlink UTF-8 files: at most one MiB for the run and four MiB for complete generation JSONL. The command prints a readonly JSON report; it does not grade, localize, edit, load a model or create an output artifact. Protected roles and incomplete/stale evidence refuse before reporting.
+Use the canonical run API, immutable `BatchLimits`, and streaming JSONL loaders in [src/llm_loop_fix/records.py](src/llm_loop_fix/records.py). By default (`--envelope strict`), inputs enforce tight fixture-sized bounds (regular non-symlink UTF-8 files: at most 1 MiB for the run, 4 MiB / 128 lines for generation JSONL, and 32,768 total generated tokens in `diagnose_generation_batch`). Pass `--envelope profile` to derive bounded scale limits directly from the frozen `EvaluationRunIdentity` (`BatchLimits.for_run`) for real 32K-token cohorts while still refusing symlinks, malformed records, and unbounded inputs. The command prints a readonly JSON report; it does not grade, localize, edit, load a model or create an output artifact. Protected roles and incomplete/stale evidence refuse before reporting.
 
-To check independently expected prompt/context snapshots, also supply `--expected-prompt-contexts PROMPTS.json --expected-prompt-contexts-sha256 PROMPTS_SHA256`. The optional one-MiB regular non-symlink UTF-8 file is a complete JSON mapping such as `{"item-a":[[1,4],true]}`: every run item needs its token IDs and explicit boolean thinking-prefix context. The paired hash pins the exact file bytes, including whitespace; duplicate fields, incomplete mappings and prompt/context drift refuse without a report. This does not authenticate tokenizer execution or change the readonly report schema.
+To check independently expected prompt/context snapshots, also supply `--expected-prompt-contexts PROMPTS.json --expected-prompt-contexts-sha256 PROMPTS_SHA256`. The optional regular non-symlink UTF-8 file is a complete JSON mapping such as `{"item-a":[[1,4],true]}`: every run item needs its token IDs and explicit boolean thinking-prefix context. The paired hash pins the exact file bytes, including whitespace; duplicate fields, incomplete mappings and prompt/context drift refuse without a report. This does not authenticate tokenizer execution or change the readonly report schema.
 
 The required external hash binds the caller's expected declaration, not authenticated engine/template/model execution. `no_patch` is conservative recorded-evidence abstention, not proof of healthy reasoning; `insufficient_evidence` does not authorize localization or repair. Empirical calibration and accepted utility remain unverified.
 
@@ -70,7 +70,9 @@ llm-loop-fix compare-records \
 	--run-manifest RUN.json \
 	--expected-run-sha256 RUN_SHA256 \
 	--baseline-generations BASE.jsonl --baseline-candidate-id base \
-	--candidate-generations EDIT.jsonl --candidate-id edit
+	--candidate-generations EDIT.jsonl --candidate-id edit \
+	--envelope profile \
+	--allow-gsm8k-projection-bridge
 ```
 
 The command regrades both arms with the pinned math stack and prints one JSON
@@ -81,13 +83,127 @@ input order does not determine pairing. Existing stored correctness is not
 trusted. Missing dependencies/references and grader/backend failures remain
 explicit unavailable/error counts; an incomplete arm has `null` mean accuracy.
 
-This bounded path accepts at most 16 planned samples and uses the same regular
-non-symlink input limits and optional expected-prompt-context flags as recorded
-diagnosis. Install `.[evaluation]` for standalone math grading. Confirmation
-items and `validated_repair` runs are refused; the CLI does not load an official
-IFEval registry. It creates no output files, selects no repair, and does not
-authenticate native execution, admit datasets, validate reproduction, or enable
-export. Cap-hit reduction alone is not a correctness improvement.
+With the default `--envelope strict`, this bounded path accepts at most 16
+planned samples and 262,144 aggregate tokens; pass `--envelope profile` for
+real 32K-token cohorts derived from the frozen run manifest, and pass
+`--allow-gsm8k-projection-bridge` to explicitly opt into grading
+`SourceGsm8kProjection` (`source-mathqa-is-correct`) items with pinned
+`math-verify@0.9.0`. Install `.[evaluation]` for standalone math grading.
+Confirmation items and `validated_repair` runs are refused; the CLI does not
+load an official IFEval registry. It creates no output files, selects no repair,
+and does not authenticate native execution, admit datasets, validate
+reproduction, or enable export. Cap-hit reduction alone is not a correctness
+improvement.
+
+## NGC Runtime Admission and Resumable Generation
+
+For the GPU leg of the two-environment workflow (inside the digest-pinned NVIDIA
+NGC vLLM container), [src/llm_loop_fix/runner.py](src/llm_loop_fix/runner.py)
+provides two fail-closed CLI commands:
+
+```bash
+# 0. Freeze deterministic MIT GSM8K pilot (or disjoint train splits) manifests & prompts:
+llm-loop-fix prepare-gsm8k \
+	--mode pilot --input-jsonl /path/to/gsm8k_test.jsonl \
+	--output-dir .runs/wp02a/pilot --tokenizer /path/to/qwen35-base \
+	--item-count 32 --seed 0
+
+# 1. Verify 15 MTP tensors, BF16 target dtypes, tokenizer framing, and live EOS IDs:
+llm-loop-fix admit-runtime \
+	--checkpoint /path/to/qwen35-base \
+	--edited-checkpoint /path/to/qwen35-wp01-replay
+
+# 2. Run resumable, fsync-checkpointed generation writing GenerationRecord JSONL:
+llm-loop-fix generate-records \
+	--run-manifest RUN.json --expected-run-sha256 RUN_SHA256 \
+	--expected-prompt-contexts PROMPTS.json \
+	--expected-prompt-contexts-sha256 PROMPTS_SHA256 \
+	--candidate-id base --model /path/to/qwen35-base \
+	--backend-version 0.20.1+7124b12a.nv26.5.50625635 \
+	--output-jsonl .runs/wp02a/base.jsonl \
+	--telemetry-out .runs/wp02a/base.telemetry.json
+```
+
+`prepare-gsm8k` supports both `--mode pilot` (applying `SourceGsm8kProjection`,
+quarantine checks, and deterministic `SHA-256(seed || item_id)` selection) and
+`--mode train-splits` (partitioning local MIT `main/train` rows into strictly
+disjoint `diagnostic`, `development`, and `confirmation` manifests invariant to
+input row order). `prepare-clean-corpus` freezes a disjoint `clean_reference`
+preservation corpus (either the built-in 32-item MIT corpus or a custom MIT/CC0
+JSONL, quarantined against supplied run manifests). `admit-runtime` exits non-zero if checkpoint keysets, MTP counts, BF16 target
+dtypes, chat-template SHA-256, `<think>\n` opening, or live EOS stopping drift.
+Both `admit-runtime` and `generate-records` accept optional
+`--gpu-memory-utilization` and `--enforce-eager` flags for tight 12 GB VRAM /
+WSL2 hosts. `generate-records` validates existing checkpoint JSONL lines before
+resuming, refuses partial items or identity/prompt drift, and flushes/fsyncs
+completed chunks so interrupted runs resume cleanly. `localize-candidates`
+materializes unvalidated trial candidate checkpoints and post-cast Frobenius
+norm-matched controls from recorded `diagnostic` outputs while preserving all
+untouched/MTP safetensors byte-for-byte. On the locked CPU leg, `grade-records`
+attaches health observations (`RepetitionSpec` + optional `TokenTailSpec`) and
+pinned `math-verify@0.9.0` grading to raw NGC JSONLs before `compare-records`,
+`select-development`, and `confirm-repair`; `measure-perplexity` measures
+stored-dtype clean-reference perplexity for preservation gating
+(`export_validated_checkpoint` and `run` remain disabled).
+
+For a turnkey 16×2 RTX A3000 pilot with automatic receipt chaining (zero manual
+SHA-256 copy-paste) and a prospective budget contract, run the read-only WSL2
+preflight doctor ([scripts/wsl_gpu_doctor.sh](scripts/wsl_gpu_doctor.sh)) and
+[scripts/run_wp02a_pilot.sh](scripts/run_wp02a_pilot.sh):
+
+```bash
+# 0. Verify Podman/Docker, cached NGC image, GPU VRAM, disk headroom, and CPU math-verify:
+bash scripts/wsl_gpu_doctor.sh --engine podman --base-model /path/to/Qwen3.5-0.8B
+
+# 1. Run the bounded 16x2 WP02a base vs. WP01 replay pilot:
+BASE_MODEL_DIR=/path/to/Qwen3.5-0.8B \
+REPLAY_MODEL_DIR=/path/to/qwen35-wp01-replay \
+ENGINE=podman \
+bash scripts/run_wp02a_pilot.sh all   # or step-by-step: export, prepare, admit, generate, grade, status
+
+# 2. Run the turnkey WP05-WP07 automatic discovery, norm-matched controls, and confirmation pipeline:
+BASE_MODEL_DIR=/path/to/Qwen3.5-0.8B \
+ENGINE=podman \
+bash scripts/run_wp07_discovery.sh all   # or: doctor, prepare, admit, localize, evaluate-dev, select, confirm, prune, status
+```
+
+`run_wp07_discovery.sh` enforces disjoint MIT GSM8K train splits (`diagnostic`,
+`development`, `confirmation`) plus the quarantined 32-item MIT clean
+preservation corpus, serializes GPU evaluation on a single 12 GB RTX A3000
+(`--gpu-memory-utilization 0.80 --enforce-eager`), runs an automated
+targeted-vs-norm-matched-controls specificity report (`compare-causal-controls`),
+and safely prunes bulky unvalidated `.safetensors` trial shards once their
+evidence receipts are verified on disk (`prune-trial-checkpoint`, always
+preserving `trial_manifest.json` and the read-only base checkpoint).
+
+For container-free Google Colab / cloud GPU execution (native BF16 on L4/A100/A3000
+or exploratory T4 `sm_75` checks) and pure-CPU end-to-end wiring checks via the
+`transformers` backend (strictly isolated from `source_reproduction` parity), open
+[notebooks/colab_l4_a100_runner.ipynb](notebooks/colab_l4_a100_runner.ipynb) in
+Google Colab or run `doctor-env`, `stage-wp01`, `render-report`,
+`sync-checkpoints`, and [scripts/run_native_gpu.sh](scripts/run_native_gpu.sh):
+
+```bash
+# 0. Inspect GPU compute capability, BF16 hardware support, vLLM/transformers, disk, and Drive mount:
+llm-loop-fix doctor-env --required-mode strict-bf16 --drive-dir /content/drive/MyDrive/llm-loop-fix-runs
+
+# 1. Download & SHA-256 verify pinned Qwen/Qwen3.5-0.8B and reconstruct the bit-exact WP01 replay directory:
+llm-loop-fix stage-wp01 \
+	--base-dir /content/models/qwen35_0.8b_base \
+	--replay-dir /content/models/qwen35_0.8b_wp01_replay \
+	--receipt-out .runs/native/wp01_stage_receipt.json
+
+# 2. Run container-free pilot or discovery with automatic metadata-only Google Drive resume/mirror
+#    (renders self-contained offline HTML + Markdown paired comparison dashboards; never uploads .safetensors):
+BASE_MODEL_DIR=/content/models/qwen35_0.8b_base \
+EDITED_MODEL_DIR=/content/models/qwen35_0.8b_wp01_replay \
+DRIVE_DIR=/content/drive/MyDrive/llm-loop-fix-runs \
+MODE=strict-bf16 \
+bash scripts/run_native_gpu.sh pilot       # stages: doctor | hydrate | stage | pilot | discovery | mirror | status
+```
+
+Live GPU admission, pilot, and discovery execution remain pending; validated
+export and CLI `run` remain disabled.
 
 ## Implementation Owners
 
@@ -95,11 +211,21 @@ The separate [replay utility](src/llm_loop_fix/replay.py) reconstructs the pinne
 
 | Skeleton | Intended ownership, subject to implementation gates |
 | --- | --- |
+| [records.py](src/llm_loop_fix/records.py) | Frozen run manifests, `BatchLimits`, and streaming JSONL record contracts |
+| [prepare.py](src/llm_loop_fix/prepare.py) | Deterministic MIT GSM8K pilot, disjoint train-split, and clean-reference corpus builder |
+| [pilot.py](src/llm_loop_fix/pilot.py) | Lock-safe MIT GSM8K exporter, prospective WP02a budget contract, and feasibility summarizer |
+| [discovery.py](src/llm_loop_fix/discovery.py) | Prospective WP05–WP07 discovery budget, candidate assembly, causal-control comparator, fail-closed trial pruner, and run summarizer |
+| [cloud.py](src/llm_loop_fix/cloud.py) | Container-free Colab/native CUDA/CPU environment doctor (`doctor-env`) and metadata-only Google Drive checkpoint mirror/hydrate (`sync-checkpoints`, including `.html` dashboards) |
+| [staging.py](src/llm_loop_fix/staging.py) | Hash-pinned `Qwen/Qwen3.5-0.8B` acquisition and idempotent bit-exact WP01 sparse BF16 replay staging (`stage-wp01`) |
+| [report.py](src/llm_loop_fix/report.py) | Self-contained offline HTML + Markdown paired comparison dashboard with inline SVG charts (`render-report`) |
+| [runner.py](src/llm_loop_fix/runner.py) | NGC runtime admission checks and resumable `vllm` / `transformers` generation runner |
 | [detector.py](src/llm_loop_fix/detector.py) | Independent generation-health observations and calibrated spans |
+| [evaluation.py](src/llm_loop_fix/evaluation.py) | Pinned math grading and `grade-records` health+grading bridge |
 | [probe.py](src/llm_loop_fix/probe.py) | Explicit model adapters and bounded matched-context statistics |
-| [localize.py](src/llm_loop_fix/localize.py) | Candidate directions, signed attribution, controls, and abstention |
+| [localize.py](src/llm_loop_fix/localize.py) | Candidate directions, signed attribution, post-cast norm-matched controls, and abstention |
 | [patch.py](src/llm_loop_fix/patch.py) | Validated numerical edits, actual-dtype auditing, and exact rollback |
-| [verify.py](src/llm_loop_fix/verify.py) | Complete paired utility evaluation, frozen selection, and preservation |
+| [selection.py](src/llm_loop_fix/selection.py) | Pure-Python WP07 development selection, calibrated problem-clustered confirmation, and preservation gating |
+| [verify.py](src/llm_loop_fix/verify.py) | Complete paired utility evaluation, norm-certified control auditing, clean perplexity receipts, and transactional trials |
 | [manifest.py](src/llm_loop_fix/manifest.py) | Strict provenance bound to the actual accepted artifact |
 | [cli.py](src/llm_loop_fix/cli.py) | Structured profiles/records, explicit outcomes, and atomic orchestration |
 | [test_pipeline.py](tests/test_pipeline.py) | Synthetic numerical/lifecycle checks, distinct from empirical repair evidence |

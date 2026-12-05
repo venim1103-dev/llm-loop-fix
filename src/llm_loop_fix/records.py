@@ -3,13 +3,15 @@
 import hashlib
 import json
 import math
+import os
 import re
+import stat
 import unicodedata
 from dataclasses import asdict, dataclass, field
 from difflib import SequenceMatcher
 from itertools import combinations, product
 from pathlib import Path
-from typing import Iterable, Literal, Protocol, Sequence
+from typing import Iterable, Iterator, Literal, Protocol, Sequence
 
 
 DatasetRole = Literal[
@@ -25,6 +27,13 @@ SOURCE_GSM8K_REVISION = "740312add88f781978c0658806c59bc2815b9866"
 SOURCE_MATHQA_REVISION = "4d09ba6d6a7e891dd8063974dfe81b3d78e3494f"
 _GSM8K_PROJECTION_TOTAL_BYTES = 8 * 1048576
 _GSM8K_PROJECTION_JSON_BYTES = 2 * 1048576
+_MAX_BATCH_SAMPLES = 16384
+_MAX_BATCH_TOKENS = 512 * 1024 * 1024
+_MAX_BATCH_TEXT_BYTES = 2 * 1024 * 1024 * 1024
+_MAX_JSONL_BYTES = 4 * 1024 * 1024 * 1024
+_MAX_JSONL_LINE_BYTES = 64 * 1048576
+_MAX_RUN_MANIFEST_BYTES = 64 * 1048576
+_MAX_PROMPT_CONTEXT_BYTES = 64 * 1048576
 _VLLM_FINISH_REASONS: dict[str, Literal["stop", "length", "cancelled", "error"]] = {
     "stop": "stop", "length": "length", "abort": "cancelled", "error": "error"
 }
@@ -499,11 +508,12 @@ class GenerationRecord:
                     raise ValueError("Token-tail availability/EOS does not match actual backend finish")
 
 
-def record_vllm_generations(
+def _record_native_generations(
     item: EvaluationItem,
     output: VllmRequestOutput,
     profile: "EvaluationProfile",
     *,
+    expected_backend: str,
     experiment_id: str,
     candidate_id: str,
     expected_request_id: str,
@@ -512,9 +522,10 @@ def record_vllm_generations(
     backend_version: str,
     run_identity: "EvaluationRunIdentity | None" = None,
 ) -> tuple[GenerationRecord, ...]:
-    """Snapshot complete native outputs; declarations do not validate an engine."""
-    if profile.backend != "vllm" or profile.backend_version != backend_version:
+    if profile.backend != expected_backend or profile.backend_version != backend_version:
         raise ValueError("native backend/version does not match the profile")
+    if expected_backend == "transformers" and profile.track == "source_reproduction":
+        raise ValueError("transformers backend cannot be used for strict source_reproduction profiles")
     if run_identity is not None:
         if not isinstance(run_identity, EvaluationRunIdentity) or run_identity.profile != profile or experiment_id != run_identity.sha256:
             raise ValueError("Native output does not match the frozen evaluation run/profile")
@@ -572,6 +583,64 @@ def record_vllm_generations(
             backend_finish_reason=completion.finish_reason, backend_stop_reason=stop,
         )
     return tuple(indexed[index] for index in range(profile.samples_per_item))
+
+
+def record_vllm_generations(
+    item: EvaluationItem,
+    output: VllmRequestOutput,
+    profile: "EvaluationProfile",
+    *,
+    experiment_id: str,
+    candidate_id: str,
+    expected_request_id: str,
+    expected_prompt_token_ids: tuple[int, ...],
+    thinking_open_from_prompt: bool,
+    backend_version: str,
+    run_identity: "EvaluationRunIdentity | None" = None,
+) -> tuple[GenerationRecord, ...]:
+    """Snapshot complete native vLLM outputs; declarations do not validate an engine."""
+    return _record_native_generations(
+        item,
+        output,
+        profile,
+        expected_backend="vllm",
+        experiment_id=experiment_id,
+        candidate_id=candidate_id,
+        expected_request_id=expected_request_id,
+        expected_prompt_token_ids=expected_prompt_token_ids,
+        thinking_open_from_prompt=thinking_open_from_prompt,
+        backend_version=backend_version,
+        run_identity=run_identity,
+    )
+
+
+def record_transformers_generations(
+    item: EvaluationItem,
+    output: VllmRequestOutput,
+    profile: "EvaluationProfile",
+    *,
+    experiment_id: str,
+    candidate_id: str,
+    expected_request_id: str,
+    expected_prompt_token_ids: tuple[int, ...],
+    thinking_open_from_prompt: bool,
+    backend_version: str,
+    run_identity: "EvaluationRunIdentity | None" = None,
+) -> tuple[GenerationRecord, ...]:
+    """Snapshot complete HuggingFace transformers outputs for CPU wiring or exploratory CUDA profiles."""
+    return _record_native_generations(
+        item,
+        output,
+        profile,
+        expected_backend="transformers",
+        experiment_id=experiment_id,
+        candidate_id=candidate_id,
+        expected_request_id=expected_request_id,
+        expected_prompt_token_ids=expected_prompt_token_ids,
+        thinking_open_from_prompt=thinking_open_from_prompt,
+        backend_version=backend_version,
+        run_identity=run_identity,
+    )
 
 
 def _health_contract(health: GenerationHealth | None) -> tuple[str, bool, str | None, str | None] | None:
@@ -734,6 +803,24 @@ class EvaluationProfile:
             "presence_penalty": self.presence_penalty, "max_tokens": self.max_new_tokens,
             "seed": self.sampling_seed, "stop": list(self.stop_sequences),
             "stop_token_ids": list(self.eos_token_ids), "ignore_eos": False,
+        }
+
+    def transformers_sampling_kwargs(self, *, backend_version: str) -> dict[str, object]:
+        if type(backend_version) is not str or self.backend != "transformers" or self.backend_version != backend_version:
+            raise ValueError("transformers backend/version does not match the profile")
+        if self.track == "source_reproduction":
+            raise ValueError("transformers backend cannot be used for strict source_reproduction profiles")
+        if self.seed_policy != "engine_and_sampling_seed":
+            raise ValueError("unsupported native sampling seed policy")
+        return {
+            "num_return_sequences": self.samples_per_item,
+            "do_sample": self.temperature > 0.0,
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "top_k": self.top_k,
+            "max_new_tokens": self.max_new_tokens,
+            "eos_token_id": list(self.eos_token_ids),
+            "seed": self.sampling_seed,
         }
 
     @property
@@ -1018,7 +1105,10 @@ class EvaluationRunIdentity:
 
     def snapshot_prompt_contexts(
         self, expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]] | None,
+        *, limits: "BatchLimits | None" = None,
     ) -> dict[str, tuple[tuple[int, ...], bool]] | None:
+        if limits is not None and type(limits) is not BatchLimits:
+            raise ValueError("Batch limits must be a BatchLimits instance")
         if expected_prompt_contexts is None:
             return None
         if (type(expected_prompt_contexts) is not dict or len(expected_prompt_contexts) > len(self.dataset.items)
@@ -1027,6 +1117,7 @@ class EvaluationRunIdentity:
             raise ValueError("Independent prompt/context expectations require complete plain item mappings")
         prompt_contexts = {}
         limit = min(65536, self.profile.max_model_len - self.profile.max_new_tokens)
+        max_tokens = 262144 if limits is None else limits.max_total_tokens
         total_tokens = 0
         for item_id, context in expected_prompt_contexts.items():
             if type(context) is not tuple or len(context) != 2:
@@ -1035,7 +1126,7 @@ class EvaluationRunIdentity:
             if type(token_ids) is not tuple or not 0 < len(token_ids) <= limit or type(thinking_open) is not bool:
                 raise ValueError("Independent prompt/context expectations require bounded token tuples and boolean context")
             total_tokens += len(token_ids) * self.profile.samples_per_item
-            if total_tokens > 262144:
+            if total_tokens > max_tokens:
                 raise ValueError("Independent prompt/context expectations exceed the batch token envelope")
             if any(type(token) is not int or token < 0 for token in token_ids):
                 raise ValueError("Independent prompt/context expectations require nonnegative integer IDs")
@@ -1045,14 +1136,27 @@ class EvaluationRunIdentity:
     def validate_generations(
         self, generations: Sequence[GenerationRecord], *, candidate_id: str,
         expected_prompt_contexts: dict[str, tuple[tuple[int, ...], bool]] | None = None,
+        limits: "BatchLimits | None" = None,
     ) -> tuple[GenerationRecord, ...]:
+        if limits is not None and type(limits) is not BatchLimits:
+            raise ValueError("Batch limits must be a BatchLimits instance")
         _required_text(candidate_id, "candidate_id")
-        if type(generations) not in (tuple, list) or not 0 < len(generations) <= 4096 or any(not isinstance(record, GenerationRecord) for record in generations):
+        max_samples = 4096 if limits is None else limits.max_samples
+        max_tokens = 262144 if limits is None else limits.max_total_tokens
+        max_text_bytes = 1048576 if limits is None else limits.max_total_text_bytes
+        if type(generations) not in (tuple, list) or not 0 < len(generations) <= max_samples or any(not isinstance(record, GenerationRecord) for record in generations):
             raise ValueError("Run batch requires a bounded plain record tuple/list")
-        prompt_contexts = self.snapshot_prompt_contexts(expected_prompt_contexts)
+        prompt_contexts = self.snapshot_prompt_contexts(expected_prompt_contexts, limits=limits)
         records = tuple(generations)
-        if sum(record.prompt_tokens + len(record.generated_token_ids) for record in records) > 262144 or sum(len(record.generated_text) for record in records) > 1048576 or sum(len(record.generated_text.encode("utf-8")) for record in records) > 1048576:
-            raise ValueError("Run batch exceeds its aggregate token/text envelope")
+        total_tokens = 0
+        total_chars = 0
+        total_utf8_bytes = 0
+        for record in records:
+            total_tokens += record.prompt_tokens + len(record.generated_token_ids)
+            total_chars += len(record.generated_text)
+            total_utf8_bytes += len(record.generated_text.encode("utf-8"))
+            if total_tokens > max_tokens or total_chars > max_text_bytes or total_utf8_bytes > max_text_bytes:
+                raise ValueError("Run batch exceeds its aggregate token/text envelope")
         pairs = pair_generation_records(records, records, expected_keys=self.expected_keys)
         items = {item.item_id: item for item in self.dataset.items}
         contexts = {}
@@ -1081,7 +1185,9 @@ class EvaluationRunIdentity:
                     raise ValueError("Run batch token-tail terminal EOS does not match the frozen profile")
         return tuple(record for record, _ in pairs)
 
-    def to_json(self) -> str:
+    def to_json(self, *, max_bytes: int = 1048576) -> str:
+        if type(max_bytes) is not int or not 0 < max_bytes <= _MAX_RUN_MANIFEST_BYTES:
+            raise ValueError("Run JSON byte budget must be a positive integer within the manifest limit")
         payload = {"schema_version": self.schema_version, "record_type": "evaluation_run_identity",
                    "scope": self.scope, "dataset_sha256": self.dataset.sha256,
                    "profile_sha256": self.profile.sha256, "sha256": self.sha256,
@@ -1089,14 +1195,16 @@ class EvaluationRunIdentity:
                    "items": [json.loads(record_to_json(item)) for item in sorted(self.dataset.items, key=lambda item: item.item_id)],
                    "profile": json.loads(record_to_json(self.profile))}
         text = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
-        if len(text.encode("utf-8")) > 1048576:
-            raise ValueError("Run JSON exceeds the one-MiB UTF-8 budget")
+        if len(text.encode("utf-8")) > max_bytes:
+            raise ValueError("Run JSON exceeds the UTF-8 budget")
         return text
 
     @classmethod
-    def from_json(cls, text: str, *, expected_sha256: str | None = None) -> "EvaluationRunIdentity":
-        if not isinstance(text, str) or len(text) > 1048576 or len(text.encode("utf-8")) > 1048576:
-            raise ValueError("Run JSON exceeds the one-MiB UTF-8 budget")
+    def from_json(cls, text: str, *, expected_sha256: str | None = None, max_bytes: int = 1048576) -> "EvaluationRunIdentity":
+        if type(max_bytes) is not int or not 0 < max_bytes <= _MAX_RUN_MANIFEST_BYTES:
+            raise ValueError("Run JSON byte budget must be a positive integer within the manifest limit")
+        if not isinstance(text, str) or len(text) > max_bytes or len(text.encode("utf-8")) > max_bytes:
+            raise ValueError("Run JSON exceeds the UTF-8 budget")
         if expected_sha256 is not None and (not isinstance(expected_sha256, str) or len(expected_sha256) != 64 or any(character not in "0123456789abcdef" for character in expected_sha256)):
             raise ValueError("Expected run identity must be a canonical SHA-256")
         try:
@@ -1122,6 +1230,117 @@ class EvaluationRunIdentity:
         if payload["dataset_sha256"] != identity.dataset.sha256 or payload["profile_sha256"] != identity.profile.sha256 or payload["sha256"] != identity.sha256 or (expected_sha256 is not None and expected_sha256 != identity.sha256):
             raise ValueError("Run JSON identity mismatch")
         return identity
+
+
+@dataclass(frozen=True)
+class BatchLimits:
+    """Explicit bounded envelope for batch validation, grading, diagnosis, and streaming JSONL."""
+
+    max_samples: int = 16
+    max_total_tokens: int = 262144
+    max_total_text_bytes: int = 1048576
+    max_jsonl_bytes: int = 4194304
+    max_line_bytes: int = 1048576
+    max_run_manifest_bytes: int = 1048576
+    max_prompt_context_bytes: int = 1048576
+
+    def __post_init__(self) -> None:
+        bounds = (
+            ("max_samples", self.max_samples, _MAX_BATCH_SAMPLES),
+            ("max_total_tokens", self.max_total_tokens, _MAX_BATCH_TOKENS),
+            ("max_total_text_bytes", self.max_total_text_bytes, _MAX_BATCH_TEXT_BYTES),
+            ("max_jsonl_bytes", self.max_jsonl_bytes, _MAX_JSONL_BYTES),
+            ("max_line_bytes", self.max_line_bytes, _MAX_JSONL_LINE_BYTES),
+            ("max_run_manifest_bytes", self.max_run_manifest_bytes, _MAX_RUN_MANIFEST_BYTES),
+            ("max_prompt_context_bytes", self.max_prompt_context_bytes, _MAX_PROMPT_CONTEXT_BYTES),
+        )
+        for name, value, ceiling in bounds:
+            if type(value) is not int or not 0 < value <= ceiling:
+                raise ValueError(f"BatchLimits.{name} must be a positive integer at most {ceiling}")
+        if self.max_line_bytes > self.max_jsonl_bytes:
+            raise ValueError("BatchLimits.max_line_bytes cannot exceed max_jsonl_bytes")
+
+    @classmethod
+    def strict_default(cls) -> "BatchLimits":
+        return cls()
+
+    @classmethod
+    def for_run(cls, run_identity: EvaluationRunIdentity) -> "BatchLimits":
+        if type(run_identity) is not EvaluationRunIdentity:
+            raise ValueError("Profile-derived BatchLimits requires a frozen EvaluationRunIdentity")
+        sample_count = len(run_identity.expected_keys)
+        if not 0 < sample_count <= _MAX_BATCH_SAMPLES:
+            raise ValueError("Run sample count exceeds supported BatchLimits ceiling")
+        item_count = len(run_identity.dataset.items)
+        max_total_tokens = min(_MAX_BATCH_TOKENS, max(262144, sample_count * run_identity.profile.max_model_len))
+        max_total_text_bytes = min(_MAX_BATCH_TEXT_BYTES, max(1048576, sample_count * run_identity.profile.max_new_tokens * 8))
+        max_line_bytes = min(_MAX_JSONL_LINE_BYTES, max(1048576, run_identity.profile.max_model_len * 16))
+        max_jsonl_bytes = min(_MAX_JSONL_BYTES, max(4194304, sample_count * max_line_bytes))
+        max_run_manifest_bytes = min(_MAX_RUN_MANIFEST_BYTES, max(1048576, item_count * 32768))
+        max_prompt_context_bytes = min(_MAX_PROMPT_CONTEXT_BYTES, max(1048576, item_count * 65536))
+        return cls(
+            max_samples=max(16, sample_count),
+            max_total_tokens=max_total_tokens,
+            max_total_text_bytes=max_total_text_bytes,
+            max_jsonl_bytes=max_jsonl_bytes,
+            max_line_bytes=max_line_bytes,
+            max_run_manifest_bytes=max_run_manifest_bytes,
+            max_prompt_context_bytes=max_prompt_context_bytes,
+        )
+
+
+def iter_generation_records_jsonl(
+    path: str | Path, *, limits: BatchLimits | None = None,
+) -> Iterator[GenerationRecord]:
+    """Stream validated generation records from a regular non-symlink UTF-8 JSONL file."""
+    if limits is not None and type(limits) is not BatchLimits:
+        raise ValueError("Streaming JSONL reader requires a BatchLimits instance")
+    max_samples = 128 if limits is None else limits.max_samples
+    max_jsonl_bytes = 4194304 if limits is None else limits.max_jsonl_bytes
+    max_line_bytes = 1048576 if limits is None else limits.max_line_bytes
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(os.fspath(path), flags)
+    try:
+        file_stat = os.fstat(fd)
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise ValueError("Recorded input must be a regular non-symlink file")
+        if file_stat.st_size > max_jsonl_bytes:
+            raise ValueError("Recorded input exceeds its byte budget")
+        stream = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    count = 0
+    total_bytes = 0
+    with stream:
+        while True:
+            raw_line = stream.readline(max_line_bytes + 1)
+            if not raw_line:
+                break
+            total_bytes += len(raw_line)
+            if total_bytes > max_jsonl_bytes:
+                raise ValueError("Recorded input exceeds its byte budget")
+            stripped = raw_line.rstrip(b"\r\n")
+            if len(stripped) > max_line_bytes or (len(raw_line) > max_line_bytes and not raw_line.endswith((b"\n", b"\r"))):
+                raise ValueError("Generation JSONL line exceeds its byte budget")
+            if not stripped.strip():
+                raise ValueError("Generation JSONL requires nonempty bounded records")
+            count += 1
+            if count > max_samples:
+                raise ValueError(f"Generation JSONL exceeds the {max_samples}-record budget")
+            record = record_from_json(stripped.decode("utf-8"))
+            if type(record) is not GenerationRecord:
+                raise ValueError("Generation JSONL must contain only generation records")
+            yield record
+    if count == 0:
+        raise ValueError("Generation JSONL requires at least one nonempty bounded record")
+
+
+def load_generation_records_jsonl(
+    path: str | Path, *, limits: BatchLimits | None = None,
+) -> tuple[GenerationRecord, ...]:
+    """Load validated generation records via the bounded streaming JSONL reader."""
+    return tuple(iter_generation_records_jsonl(path, limits=limits))
 
 
 @dataclass(frozen=True)

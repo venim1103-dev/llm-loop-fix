@@ -50,10 +50,156 @@ jobs:
           python -m pip install --no-deps -e '.[dev]'
           python -m pip check
       - name: Ruff
-        run: ruff check src tests .devcontainer/smoke.py
+        run: >-
+          python .github/scripts/run_with_annotations.py
+          --title "Ruff (Python ${{ matrix.python }})" --
+          ruff check src tests .devcontainer/smoke.py .devcontainer/gpu-ngc/smoke.py
+          .github/hooks/outcome_checkpoint.py .github/scripts/run_with_annotations.py
       - name: Pytest
-        run: python -m pytest -q
+        run: >-
+          python .github/scripts/run_with_annotations.py
+          --title "Pytest (Python ${{ matrix.python }})" --
+          python -m pytest -q
       - name: Shellcheck
-        run: shellcheck .devcontainer/prepare-build.sh
+        run: >-
+          python .github/scripts/run_with_annotations.py
+          --title "Shellcheck (Python ${{ matrix.python }})" --
+          shellcheck .devcontainer/prepare-build.sh .devcontainer/gpu-ngc/check.sh scripts/run_wp02a_pilot.sh scripts/wsl_gpu_doctor.sh scripts/run_wp07_discovery.sh scripts/run_native_gpu.sh
       - name: Offline Tiny-Model Smoke
-        run: python .devcontainer/smoke.py
+        run: >-
+          python .github/scripts/run_with_annotations.py
+          --title "Offline Smoke (Python ${{ matrix.python }})" --
+          python .devcontainer/smoke.py
+
+  packaging:
+    name: Wheel & Sdist Build Check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      LLM_LOOP_FIX_DEVICE: cpu
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - name: Check Out Source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - name: Set Up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            .devcontainer/requirements.lock
+            pyproject.toml
+      - name: Build Wheel and Sdist
+        run: |
+          python -m pip install pip==25.2 build setuptools wheel
+          python -m build --no-isolation --sdist --wheel --outdir dist
+          python -c '
+          import tarfile, zipfile
+          from pathlib import Path
+          wheels = list(Path("dist").glob("*.whl"))
+          sdists = list(Path("dist").glob("*.tar.gz"))
+          assert len(wheels) == 1 and len(sdists) == 1, (wheels, sdists)
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+              assert "llm_loop_fix/__init__.py" in names
+              assert "llm_loop_fix/runner.py" in names
+              assert "llm_loop_fix/prepare.py" in names
+              assert "llm_loop_fix/pilot.py" in names
+              assert "llm_loop_fix/discovery.py" in names
+              assert "llm_loop_fix/selection.py" in names
+              assert "llm_loop_fix/cloud.py" in names
+              assert "llm_loop_fix/staging.py" in names
+              assert "llm_loop_fix/report.py" in names
+              assert "llm_loop_fix/cli.py" in names
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              members = tf.getnames()
+              assert any(m.endswith("pyproject.toml") for m in members)
+              assert any(m.endswith("src/llm_loop_fix/runner.py") for m in members)
+              assert any(m.endswith("src/llm_loop_fix/prepare.py") for m in members)
+              assert any(m.endswith("src/llm_loop_fix/pilot.py") for m in members)
+              assert any(m.endswith("src/llm_loop_fix/discovery.py") for m in members)
+              assert any(m.endswith("src/llm_loop_fix/selection.py") for m in members)
+              assert any(m.endswith("src/llm_loop_fix/cloud.py") for m in members)
+              assert any(m.endswith("src/llm_loop_fix/staging.py") for m in members)
+              assert any(m.endswith("src/llm_loop_fix/report.py") for m in members)
+          print("Verified artifacts:", wheels[0].name, sdists[0].name)
+          '
+      - name: Verify Isolated Wheel Install and CLI
+        run: |
+          python -m venv /tmp/wheel-smoke
+          /tmp/wheel-smoke/bin/python -m pip install pip==25.2
+          /tmp/wheel-smoke/bin/python -m pip install --require-hashes --only-binary=:all: \
+            --extra-index-url https://download.pytorch.org/whl/cpu \
+            -r .devcontainer/requirements.lock
+          /tmp/wheel-smoke/bin/python -m pip install --no-deps dist/*.whl
+          /tmp/wheel-smoke/bin/python -m pip check
+          (
+            cd /tmp
+            /tmp/wheel-smoke/bin/llm-loop-fix --help
+            /tmp/wheel-smoke/bin/llm-loop-fix generate-records --help
+            /tmp/wheel-smoke/bin/llm-loop-fix admit-runtime --help
+            /tmp/wheel-smoke/bin/llm-loop-fix export-gsm8k --help
+            /tmp/wheel-smoke/bin/llm-loop-fix write-pilot-budget --help
+            /tmp/wheel-smoke/bin/llm-loop-fix summarize-pilot --help
+            /tmp/wheel-smoke/bin/llm-loop-fix prepare-gsm8k --help
+            /tmp/wheel-smoke/bin/llm-loop-fix prepare-clean-corpus --help
+            /tmp/wheel-smoke/bin/llm-loop-fix grade-records --help
+            /tmp/wheel-smoke/bin/llm-loop-fix measure-perplexity --help
+            /tmp/wheel-smoke/bin/llm-loop-fix localize-candidates --help
+            /tmp/wheel-smoke/bin/llm-loop-fix select-development --help
+            /tmp/wheel-smoke/bin/llm-loop-fix confirm-repair --help
+            /tmp/wheel-smoke/bin/llm-loop-fix write-discovery-budget --help
+            /tmp/wheel-smoke/bin/llm-loop-fix assemble-dev-candidates --help
+            /tmp/wheel-smoke/bin/llm-loop-fix compare-causal-controls --help
+            /tmp/wheel-smoke/bin/llm-loop-fix prune-trial-checkpoint --help
+            /tmp/wheel-smoke/bin/llm-loop-fix summarize-discovery --help
+            /tmp/wheel-smoke/bin/llm-loop-fix doctor-env --help
+            /tmp/wheel-smoke/bin/llm-loop-fix sync-checkpoints --help
+            /tmp/wheel-smoke/bin/llm-loop-fix stage-wp01 --help
+            /tmp/wheel-smoke/bin/llm-loop-fix render-report --help
+            /tmp/wheel-smoke/bin/python -c '
+          import llm_loop_fix
+          from llm_loop_fix import (
+              BUILTIN_MIT_CLEAN_ITEMS,
+              CLEANUP_POLICIES,
+              DOCTOR_MODES,
+              READINESS_TIERS,
+              TRIAL_CHECKPOINT_SCHEMA,
+              WP01_BASE_SAFETENSORS_FILENAME,
+              BatchLimits,
+              admit_ngc_runtime,
+              assemble_development_candidates,
+              build_paired_comparison_report,
+              build_trial_candidate_grid,
+              compare_causal_controls,
+              diagnose_environment,
+              evaluate_confirmation_gate,
+              export_mit_gsm8k_jsonl,
+              grade_and_observe_batch,
+              materialize_trial_checkpoint,
+              prepare_clean_corpus,
+              prepare_gsm8k_pilot,
+              prune_trial_checkpoint,
+              record_transformers_generations,
+              run_resumable_generation,
+              select_development_candidate,
+              stage_wp01_checkpoints,
+              summarize_wp02a_pilot,
+              summarize_wp07_discovery,
+              sync_run_checkpoints,
+              write_wp02a_budget_contract,
+              write_wp07_budget_contract,
+          )
+          assert llm_loop_fix.__file__.startswith("/tmp/wheel-smoke/")
+          assert BatchLimits.strict_default().max_samples == 16
+          assert len(BUILTIN_MIT_CLEAN_ITEMS) == 32
+          assert len(CLEANUP_POLICIES) == 3
+          assert len(READINESS_TIERS) == 3
+          assert len(DOCTOR_MODES) == 4
+          assert TRIAL_CHECKPOINT_SCHEMA == "llm-loop-fix/unvalidated-trial-checkpoint/1"
+          assert WP01_BASE_SAFETENSORS_FILENAME == "model.safetensors-00001-of-00001.safetensors"
+          print("Wheel smoke passed:", llm_loop_fix.__file__)
+          '
+          )
