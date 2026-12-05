@@ -243,45 +243,34 @@ force-push. A blocked push does not invalidate local work or authorize expansion
 ## Current State (2026-12-05)
 
 - Following the [2026-12-04 deep project review][deep-review] (findings
-  R01–R08), six offline engineering increments are implemented in the active
-  private fork (public `venim1103/llm-loop-fix` remains at the 2026-11-19
-  pre-increment baseline `719a341`):
-  - **Increments 1–3:** P0-1/P0-2 scale limits + NGC `admit-runtime` /
-    `generate-records` + CI packaging; P0-3/P1-2 `prepare-gsm8k` + probe/verify
-    unification + hardened legacy manifests; P1-3 post-cast norm-matched
-    controls + WP07 `selection.py` / `select-development` / `confirm-repair`.
-  - **Increment 4:** two-environment CLI bridge (`grade-records` in
-    `evaluation.py`/`cli.py`), built-in 32-item MIT clean preservation corpus
-    (`prepare-clean-corpus` in `prepare.py`), stored-dtype clean perplexity
-    receipt helper (`measure-perplexity` in `verify.py`), and GitHub Actions
-    `::error::` failure annotation wrapper
-    (`.github/scripts/run_with_annotations.py`).
-  - **Increment 5:** fixed `math_qwen_boxed_v1` prompt-wrapping parity in
-    `prepare.py` (`build_math_prompt`) and `BatchEncoding` unwrapping in
-    `prepare.py`/`runner.py`; added optional `--gpu-memory-utilization` and
-    `--enforce-eager` flags to `admit-runtime` / `generate-records` for 12 GB
-    RTX A3000 WSL2 safety; and added the unvalidated WP06→NGC trial checkpoint
-    materializer (`materialize_trial_checkpoint` in `manifest.py`,
-    `build_trial_candidate_grid` in `verify.py`, `localize-candidates` in
-    `cli.py`) preserving untouched/MTP safetensors while keeping
-    `export_validated_checkpoint` and CLI `run` disabled.
-  - **Increment 6:** added the turnkey WP02a 16×2 RTX A3000 pilot kit
-    (`pilot.py`: lock-safe MIT GSM8K exporter `export-gsm8k`, prospective
-    budget contract `write-pilot-budget`, consolidated behavioral + RTX A3000
-    feasibility summarizer `summarize-pilot`; atomic `--output-json` on
-    `admit-runtime`; and receipt-chained two-environment runner
-    `scripts/run_wp02a_pilot.sh` with Podman/Docker NGC isolation and CI
-    `shellcheck`).
-  - **Increment 7:** added the turnkey WP05–WP07 automatic discovery,
-    norm-matched causal control, and confirmation kit (`discovery.py` +
-    `write-discovery-budget`, `assemble-dev-candidates`,
-    `compare-causal-controls`, `prune-trial-checkpoint`, `summarize-discovery`;
-    read-only WSL2 RTX A3000 preflight doctor `scripts/wsl_gpu_doctor.sh`;
-    staged runner `scripts/run_wp07_discovery.sh` with disk-safe post-grading
-    trial `.safetensors` pruning; CI ShellCheck/packaging checks; and verbatim
-    archival of historical `docs/PLAN.md` Sections 5+ to `docs/PLAN_HISTORY.md`).
-  Increments 4–7 await full GitHub Actions CI verification on push
-  (sandbox only has bare stdlib Python without `torch`/`pytest`/`math-verify`).
+  R01–R08), eight offline engineering increments are implemented on the active
+  working repository `venim1103-dev/llm-loop-fix` (public
+  `venim1103/llm-loop-fix` remains at the 2026-11-19 pre-increment baseline
+  `719a341`):
+  - **Increments 1–7:** passed full GitHub Actions CI (`Development Baseline`:
+    Python 3.10 + 3.12 CPU `pytest`, `ruff`, `shellcheck`, offline smoke, and
+    Wheel & Sdist packaging) at commit `3109021` on
+    `venim1103-dev/llm-loop-fix`. Includes scale limits, NGC `admit-runtime` /
+    `generate-records`, `prepare-gsm8k` / `prepare-clean-corpus`, `grade-records`
+    / `measure-perplexity`, norm-matched controls, WP07 `selection.py` /
+    `discovery.py`, unvalidated trial materializer (`localize-candidates`),
+    WSL2 doctor (`scripts/wsl_gpu_doctor.sh`), turnkey WP02a pilot & WP05–WP07
+    discovery runners (`scripts/run_wp02a_pilot.sh`,
+    `scripts/run_wp07_discovery.sh`), and verbatim `docs/PLAN_HISTORY.md`
+    archival.
+  - **Increment 8:** added the non-reproduction pure-CPU / PyTorch
+    `transformers` generation backend (`record_transformers_generations` and
+    `transformers_sampling_kwargs` in `records.py`, lazy CPU/CUDA dispatch in
+    `runner.py`, optional `--backend`/`--dtype`/`--max-new-tokens`/
+    `--max-model-len` flags in `prepare.py` with strict `vllm` defaults
+    preserved), container-free Colab/native CUDA/CPU environment doctor
+    (`doctor-env`) and symlink-safe metadata-only Google Drive checkpoint
+    sync (`sync-checkpoints`, never uploading `.safetensors` shards) in
+    `cloud.py`, container-free runner `scripts/run_native_gpu.sh`
+    (`strict-bf16` for L4/A100/A3000, `t4-exploratory` for `sm_75`,
+    `cpu-wiring`), and tiny-model pure-CPU E2E wiring + unit tests in
+    `tests/test_cloud_and_cpu_e2e.py`. Increment 8 awaits push to
+    `venim1103-dev/llm-loop-fix` for full GitHub Actions CI validation.
   The [advisory pilot][harness-pilot] remains fixture-tested only;
   instruction-level controls still apply.
 - WP00 and WP01 declared gates pass, including exact published-artifact replay.
@@ -289,12 +278,13 @@ force-push. A blocked push does not invalidate local work or authorize expansion
   matched real-model behavioral reproduction, automatic discovery/causal utility,
   independent confirmation, and accepted-repair export do not pass. Validated
   export (`export_validated_checkpoint`) and CLI `run` remain disabled.
-- **Critical path (decoupled WP02a -> WP05–WP07):** push Increments 4–7 for
-  green CI, run `scripts/wsl_gpu_doctor.sh`, execute the 16×2 RTX A3000 WP02a
-  pilot via `scripts/run_wp02a_pilot.sh`, and then run the staged WP05–WP07
-  discovery & confirmation workflow via `scripts/run_wp07_discovery.sh` against
-  local `Qwen/Qwen3.5-0.8B` inside the digest-pinned NGC vLLM `26.05-py3`
-  container (`--gpu-memory-utilization 0.80 --enforce-eager`).
+- **Critical path (decoupled WP02a -> WP05–WP07):** push Increment 8 to
+  `venim1103-dev/llm-loop-fix` for green CI, then execute the bounded WP02a
+  pilot and WP05–WP07 discovery workflow either on local RTX A3000 via
+  `scripts/wsl_gpu_doctor.sh` + `scripts/run_wp02a_pilot.sh` +
+  `scripts/run_wp07_discovery.sh` or container-free on Colab L4/A100 via
+  `llm-loop-fix doctor-env` + `scripts/run_native_gpu.sh` (with `DRIVE_DIR`
+  checkpoint mirroring).
 - **Decoupled external blockers:** MATH-500 (**WP02b**, missing explicit card
   license / upstream competition rights) and IFEval (**WP02c**, NLTK `punkt_tab`
   and `langdetect` rights / checker kwargs) no longer block the WP02a GSM8K

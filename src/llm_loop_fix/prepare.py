@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import stat
 import tempfile
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Literal, Sequence
 import unicodedata
 
 from .evaluation import build_math_prompt
@@ -310,7 +310,12 @@ def prepare_gsm8k_pilot(
     item_count: int | None = 32,
     seed: int = 0,
     samples_per_item: int = 2,
+    backend: str = "vllm",
     backend_version: str = "0.20.1+7124b12a.nv26.5.50625635",
+    dtype: str = "bfloat16",
+    max_new_tokens: int = 32768,
+    max_model_len: int = 34816,
+    track: Literal["source_reproduction", "validated_repair"] = "source_reproduction",
     dependency_lock_sha256: str = "0" * 64,
     git_commit: str = "0" * 40,
     model_repo: str = SOURCE_MODEL_REPO,
@@ -367,15 +372,18 @@ def prepare_gsm8k_pilot(
         selected_items = tuple(sorted(ranked[:item_count], key=lambda it: it.item_id))
 
     profile = EvaluationProfile(
-        track="source_reproduction",
+        track=track,
         task="gsm8k",
         model_repo=model_repo,
         model_revision=model_revision,
         tokenizer_repo=model_repo,
         tokenizer_revision=model_revision,
         chat_template_sha256=chat_template_sha256,
-        backend="vllm",
+        backend=backend,
         backend_version=backend_version,
+        dtype=dtype,
+        max_new_tokens=max_new_tokens,
+        max_model_len=max_model_len,
         grader="math-verify",
         grader_version="0.9.0",
         dependency_lock_sha256=dependency_lock_sha256,
@@ -450,7 +458,11 @@ def prepare_gsm8k_train_splits(
     render_prompt_fn: Callable[[str], tuple[tuple[int, ...], bool]] | None = None,
     seed: int = 0,
     samples_per_item: int = 2,
+    backend: str = "vllm",
     backend_version: str = "0.20.1+7124b12a.nv26.5.50625635",
+    dtype: str = "bfloat16",
+    max_new_tokens: int = 32768,
+    max_model_len: int = 34816,
     dependency_lock_sha256: str = "0" * 64,
     git_commit: str = "0" * 40,
     model_repo: str = SOURCE_MODEL_REPO,
@@ -545,8 +557,11 @@ def prepare_gsm8k_train_splits(
         tokenizer_repo=model_repo,
         tokenizer_revision=model_revision,
         chat_template_sha256=chat_template_sha256,
-        backend="vllm",
+        backend=backend,
         backend_version=backend_version,
+        dtype=dtype,
+        max_new_tokens=max_new_tokens,
+        max_model_len=max_model_len,
         grader="math-verify",
         grader_version="0.9.0",
         dependency_lock_sha256=dependency_lock_sha256,
@@ -706,7 +721,11 @@ def prepare_clean_corpus(
     item_count: int | None = None,
     seed: int = 0,
     samples_per_item: int = 1,
+    backend: str = "vllm",
     backend_version: str = "0.20.1+7124b12a.nv26.5.50625635",
+    dtype: str = "bfloat16",
+    max_new_tokens: int = 32768,
+    max_model_len: int = 34816,
     dependency_lock_sha256: str = "0" * 64,
     git_commit: str = "0" * 40,
     model_repo: str = SOURCE_MODEL_REPO,
@@ -813,8 +832,11 @@ def prepare_clean_corpus(
         tokenizer_repo=model_repo,
         tokenizer_revision=model_revision,
         chat_template_sha256=chat_template_sha256,
-        backend="vllm",
+        backend=backend,
         backend_version=backend_version,
+        dtype=dtype,
+        max_new_tokens=max_new_tokens,
+        max_model_len=max_model_len,
         grader="math-verify",
         grader_version="0.9.0",
         dependency_lock_sha256=dependency_lock_sha256,

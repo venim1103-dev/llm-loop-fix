@@ -365,18 +365,34 @@ offline engineering increments are complete:
    [test_wp07_discovery.py](../tests/test_wp07_discovery.py), CI ShellCheck +
    packaging coverage, and verbatim archival of historical Sections 5+ into
    [docs/PLAN_HISTORY.md](PLAN_HISTORY.md).
+8. **Colab / cloud GPU kit & pure-CPU `transformers` wiring backend:** added
+   non-reproduction `transformers` generation support (`record_transformers_generations`
+   + `EvaluationProfile.transformers_sampling_kwargs` in [records.py](../src/llm_loop_fix/records.py),
+   lazy CPU/CUDA PyTorch/Transformers runner dispatch in [runner.py](../src/llm_loop_fix/runner.py),
+   and configurable `--backend`/`--dtype`/`--max-new-tokens`/`--max-model-len` flags
+   in [prepare.py](../src/llm_loop_fix/prepare.py) while keeping strict `vllm` /
+   `source_reproduction` defaults untouched), container-free Colab/native CUDA/CPU
+   environment doctor (`doctor-env`) and symlink-safe metadata-only Google Drive
+   checkpoint mirror/hydrate helper (`sync-checkpoints`, never uploading
+   `.safetensors` shards) in [cloud.py](../src/llm_loop_fix/cloud.py), container-free
+   runner [scripts/run_native_gpu.sh](../scripts/run_native_gpu.sh) supporting
+   `strict-bf16` (L4/A100/A3000), `t4-exploratory` (`sm_75`), and `cpu-wiring`
+   modes, and full tiny-model CPU E2E wiring + unit tests in
+   [test_cloud_and_cpu_e2e.py](../tests/test_cloud_and_cpu_e2e.py).
 
 No dependency locks or experiment allowances changed.
 
-**Verification boundary (2026-12-05):** Public `venim1103/llm-loop-fix` remains
-at commit `719a341` (2026-11-19 pre-increment baseline). Increments 1–7 live on
-the user's active private fork; pure-Python checks (`test_wp07_discovery.py`,
-`test_wp02a_pilot.py`, `test_end_to_end_cli_bridge.py`, `test_prepare.py`,
-`test_wp07_selection.py`, `py_compile`, AST checks, `bash -n`) passed locally
-in the bare-Python sandbox, while full GitHub Actions CI validation across
-Python 3.10/3.12 (`pytest` including PyTorch/safetensors/`math-verify`, `ruff`,
-`shellcheck`, offline smoke, and Wheel & Sdist packaging) awaits push of
-Increments 4–7.
+**Verification boundary (2026-12-05):** Active development & CI run on
+`venim1103-dev/llm-loop-fix` (public `venim1103/llm-loop-fix` remains at the
+2026-11-19 pre-increment baseline `719a341`). Increments 1–7 passed full GitHub
+Actions CI (`Development Baseline` Python 3.10 + 3.12 + packaging) at commit
+`3109021` on `venim1103-dev/llm-loop-fix`. Increment 8 pure-Python checks
+(`test_cloud_and_cpu_e2e.py`, `test_wp07_discovery.py`, `test_wp02a_pilot.py`,
+`test_end_to_end_cli_bridge.py`, `test_prepare.py`, `test_wp07_selection.py`,
+`py_compile`, AST lint, `bash -n`) pass locally in the bare-Python sandbox,
+while full CI validation of Increment 8 (including the PyTorch tiny-model CPU
+E2E test, `ruff`, `shellcheck`, and packaging) awaits push to
+`venim1103-dev/llm-loop-fix`.
 
 **Two-environment workflow (R06):** prepare frozen manifests via
 `prepare-gsm8k` and `prepare-clean-corpus`, verify the NGC container via

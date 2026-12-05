@@ -30,6 +30,7 @@ from .records import (
     _unique_object,
     iter_generation_records_jsonl,
     record_to_json,
+    record_transformers_generations,
     record_vllm_generations,
 )
 
@@ -155,12 +156,33 @@ def _default_runtime_env() -> dict[str, Any]:
         import torch
 
         env["cuda_build"] = torch.version.cuda
-        env["cuda_available"] = bool(torch.cuda.is_available())
-        env["device_name"] = torch.cuda.get_device_name(0) if torch.cuda.is_available() else None
+        cuda_ok = bool(torch.cuda.is_available())
+        env["cuda_available"] = cuda_ok
+        env["device_name"] = torch.cuda.get_device_name(0) if cuda_ok else None
+        if cuda_ok:
+            major, minor = torch.cuda.get_device_capability(0)
+            env["cuda_capability"] = [int(major), int(minor)]
+            env["bf16_hardware_supported"] = bool((int(major), int(minor)) >= (8, 0))
+            try:
+                free_b, total_b = torch.cuda.mem_get_info(0)
+                env["vram_free_bytes"] = int(free_b)
+                env["vram_total_bytes"] = int(total_b)
+            except Exception:
+                env["vram_free_bytes"] = None
+                env["vram_total_bytes"] = None
+        else:
+            env["cuda_capability"] = None
+            env["bf16_hardware_supported"] = False
+            env["vram_free_bytes"] = None
+            env["vram_total_bytes"] = None
     except Exception:
         env["cuda_build"] = None
         env["cuda_available"] = False
         env["device_name"] = None
+        env["cuda_capability"] = None
+        env["bf16_hardware_supported"] = False
+        env["vram_free_bytes"] = None
+        env["vram_total_bytes"] = None
     return env
 
 
@@ -469,6 +491,134 @@ def _build_default_vllm_batch_fn(
     return generate_chunk
 
 
+@dataclass(frozen=True)
+class _BoundTransformersCompletion:
+    index: int
+    token_ids: tuple[int, ...]
+    text: str
+    finish_reason: str
+    stop_reason: int | str | None
+
+
+def _build_default_transformers_batch_fn(
+    model_path: Path,
+    run_identity: EvaluationRunIdentity,
+    *,
+    device: str = "auto",
+) -> Callable[[tuple[tuple[EvaluationItem, str, tuple[int, ...]], ...], dict[str, Any]], Sequence[VllmRequestOutput]]:
+    import inspect
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    if device not in ("auto", "cpu", "cuda"):
+        raise ValueError("device must be one of 'auto', 'cpu', or 'cuda'")
+    if device == "cuda" and not torch.cuda.is_available():
+        raise ValueError("Requested device='cuda' but CUDA is unavailable")
+    resolved_device = "cuda" if (device == "cuda" or (device == "auto" and torch.cuda.is_available())) else "cpu"
+
+    profile = run_identity.profile
+    dtype_map = {
+        "BF16": torch.bfloat16,
+        "F16": torch.float16,
+        "F32": torch.float32,
+    }
+    norm_dtype = _normalize_dtype_label(profile.dtype)
+    if norm_dtype not in dtype_map:
+        raise ValueError(f"Unsupported transformers profile dtype: {profile.dtype!r}")
+    torch_dtype = dtype_map[norm_dtype]
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        os.fspath(model_path),
+        local_files_only=True,
+        trust_remote_code=False,
+    )
+    load_kwargs: dict[str, Any] = {
+        "local_files_only": True,
+        "trust_remote_code": False,
+    }
+    sig_params = inspect.signature(AutoModelForCausalLM.from_pretrained).parameters
+    if "dtype" in sig_params:
+        load_kwargs["dtype"] = torch_dtype
+    else:
+        load_kwargs["torch_dtype"] = torch_dtype
+    try:
+        model = AutoModelForCausalLM.from_pretrained(os.fspath(model_path), **load_kwargs)
+    except ValueError:
+        from transformers import AutoModelForImageTextToText
+
+        model = AutoModelForImageTextToText.from_pretrained(os.fspath(model_path), **load_kwargs)
+    model.to(resolved_device)
+    model.eval()
+
+    pad_token_id = tokenizer.pad_token_id
+    if pad_token_id is None:
+        pad_token_id = profile.eos_token_ids[0]
+    eos_set = set(profile.eos_token_ids)
+
+    def generate_chunk(
+        requests: tuple[tuple[EvaluationItem, str, tuple[int, ...]], ...],
+        sampling_kwargs: dict[str, Any],
+    ) -> tuple[_BoundVllmOutput, ...]:
+        n_samples = int(sampling_kwargs["num_return_sequences"])
+        do_sample = bool(sampling_kwargs["do_sample"])
+        max_new = int(sampling_kwargs["max_new_tokens"])
+        base_seed = int(sampling_kwargs["seed"])
+        bound: list[_BoundVllmOutput] = []
+
+        for _, request_id, prompt_ids in requests:
+            input_ids = torch.tensor([list(prompt_ids)], dtype=torch.long, device=resolved_device)
+            attention_mask = torch.ones_like(input_ids)
+            completions: list[_BoundTransformersCompletion] = []
+            for sample_idx in range(n_samples):
+                sample_seed = (base_seed + sample_idx) & 0x7FFFFFFF
+                torch.manual_seed(sample_seed)
+                if resolved_device == "cuda":
+                    torch.cuda.manual_seed_all(sample_seed)
+                gen_kwargs: dict[str, Any] = {
+                    "input_ids": input_ids,
+                    "attention_mask": attention_mask,
+                    "max_new_tokens": max_new,
+                    "do_sample": do_sample,
+                    "eos_token_id": list(profile.eos_token_ids),
+                    "pad_token_id": int(pad_token_id),
+                }
+                if do_sample:
+                    gen_kwargs["temperature"] = float(sampling_kwargs["temperature"])
+                    gen_kwargs["top_p"] = float(sampling_kwargs["top_p"])
+                    gen_kwargs["top_k"] = int(sampling_kwargs["top_k"])
+                with torch.no_grad():
+                    out_tensor = model.generate(**gen_kwargs)
+                gen_slice = out_tensor[0, len(prompt_ids):].tolist()
+                gen_tokens = tuple(int(tok) for tok in gen_slice)
+                if gen_tokens and gen_tokens[-1] in eos_set:
+                    finish_reason = "stop"
+                    stop_reason: int | str | None = gen_tokens[-1]
+                else:
+                    finish_reason = "length"
+                    stop_reason = None
+                decoded = tokenizer.decode(list(gen_tokens), skip_special_tokens=False)
+                completions.append(
+                    _BoundTransformersCompletion(
+                        index=sample_idx,
+                        token_ids=gen_tokens,
+                        text=decoded,
+                        finish_reason=finish_reason,
+                        stop_reason=stop_reason,
+                    )
+                )
+            bound.append(
+                _BoundVllmOutput(
+                    request_id=request_id,
+                    prompt_token_ids=tuple(prompt_ids),
+                    outputs=tuple(completions),
+                    finished=True,
+                )
+            )
+        return tuple(bound)
+
+    return generate_chunk
+
+
 def _write_atomic_json(path: Path, payload: dict[str, Any]) -> None:
     if path.is_symlink():
         raise ValueError(f"Telemetry path must not be a symlink: {path}")
@@ -549,6 +699,7 @@ def run_resumable_generation(
     model_path: str | Path | None = None,
     gpu_memory_utilization: float | None = None,
     enforce_eager: bool = False,
+    device: str = "auto",
     generate_batch_fn: Callable[
         [tuple[tuple[EvaluationItem, str, tuple[int, ...]], ...], dict[str, Any]],
         Sequence[VllmRequestOutput],
@@ -563,6 +714,8 @@ def run_resumable_generation(
         raise ValueError("candidate_id must be nonempty and at most 256 UTF-8 bytes")
     if type(chunk_size) is not int or not 1 <= chunk_size <= 256:
         raise ValueError("chunk_size must be an integer between 1 and 256")
+    if device not in ("auto", "cpu", "cuda"):
+        raise ValueError("device must be one of 'auto', 'cpu', or 'cuda'")
     _validate_vllm_runtime_options(gpu_memory_utilization, enforce_eager)
     effective_limits = BatchLimits.for_run(run_identity) if limits is None else limits
     if type(effective_limits) is not BatchLimits:
@@ -570,7 +723,15 @@ def run_resumable_generation(
     if len(run_identity.expected_keys) > effective_limits.max_samples:
         raise ValueError("Run sample count exceeds configured BatchLimits.max_samples")
 
-    sampling_kwargs = run_identity.profile.vllm_sampling_kwargs(backend_version=backend_version)
+    backend = run_identity.profile.backend
+    if backend == "vllm":
+        sampling_kwargs = run_identity.profile.vllm_sampling_kwargs(backend_version=backend_version)
+        record_fn = record_vllm_generations
+    elif backend == "transformers":
+        sampling_kwargs = run_identity.profile.transformers_sampling_kwargs(backend_version=backend_version)
+        record_fn = record_transformers_generations
+    else:
+        raise ValueError(f"Unsupported generation backend in frozen profile: {backend!r}")
     contexts = run_identity.snapshot_prompt_contexts(expected_prompt_contexts, limits=effective_limits)
     if contexts is None:
         raise ValueError("Resumable generation requires explicit expected_prompt_contexts")
@@ -626,13 +787,20 @@ def run_resumable_generation(
     if pending_items:
         if generate_batch_fn is None:
             if model_path is None:
-                raise ValueError("model_path is required when using the default vLLM backend")
-            batch_fn = _build_default_vllm_batch_fn(
-                Path(model_path),
-                run_identity,
-                gpu_memory_utilization=gpu_memory_utilization,
-                enforce_eager=enforce_eager,
-            )
+                raise ValueError(f"model_path is required when using the default {backend} backend")
+            if backend == "vllm":
+                batch_fn = _build_default_vllm_batch_fn(
+                    Path(model_path),
+                    run_identity,
+                    gpu_memory_utilization=gpu_memory_utilization,
+                    enforce_eager=enforce_eager,
+                )
+            else:
+                batch_fn = _build_default_transformers_batch_fn(
+                    Path(model_path),
+                    run_identity,
+                    device=device,
+                )
         else:
             batch_fn = generate_batch_fn
 
@@ -652,7 +820,7 @@ def run_resumable_generation(
             chunk_records: list[GenerationRecord] = []
             for (item, request_id, prompt_ids), output in zip(requests, outputs):
                 thinking_open = contexts[item.item_id][1]
-                records = record_vllm_generations(
+                records = record_fn(
                     item,
                     output,
                     run_identity.profile,

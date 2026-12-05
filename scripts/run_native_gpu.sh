@@ -1,0 +1,607 @@
+#!/usr/bin/env bash
+# Container-free runner for Google Colab (L4/A100/T4), cloud CUDA VMs, and pure-CPU wiring tests.
+# Supports Google Drive checkpoint hydrate/mirror (compact receipts/JSONLs only; never uploads .safetensors).
+set -euo pipefail
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd -P)
+
+PYTHON_BIN=${PYTHON_BIN:-python3}
+MODE=${MODE:-strict-bf16}
+RUN_DIR=${RUN_DIR:-$REPO_ROOT/.runs/native}
+DRIVE_DIR=${DRIVE_DIR:-}
+BASE_MODEL_DIR=${BASE_MODEL_DIR:-}
+EDITED_MODEL_DIR=${EDITED_MODEL_DIR:-}
+LOCAL_GSM8K_SOURCE=${LOCAL_GSM8K_SOURCE:-}
+GSM8K_SOURCE_MODE=${GSM8K_SOURCE_MODE:-auto}
+
+ITEM_COUNT=${ITEM_COUNT:-16}
+DIAG_COUNT=${DIAG_COUNT:-16}
+DEV_COUNT=${DEV_COUNT:-16}
+CONF_COUNT=${CONF_COUNT:-16}
+SAMPLES_PER_ITEM=${SAMPLES_PER_ITEM:-2}
+SEED=${SEED:-0}
+
+ALPHAS=${ALPHAS:-0.5,1.0,2.0}
+TOP_K_MATRICES=${TOP_K_MATRICES:-2}
+TOP_K_COLUMNS=${TOP_K_COLUMNS:-64}
+INCLUDE_CONTROLS=${INCLUDE_CONTROLS:-1}
+CONTROL_SEED=${CONTROL_SEED:-0}
+CLEANUP_POLICY=${CLEANUP_POLICY:-prune_controls_immediately}
+GPU_MEM_UTIL=${GPU_MEM_UTIL:-0.80}
+ENFORCE_EAGER=${ENFORCE_EAGER:-1}
+CHUNK_SIZE=${CHUNK_SIZE:-4}
+MEASURE_PPL=${MEASURE_PPL:-1}
+ALLOW_UNPINNED_CHAT_TEMPLATE=${ALLOW_UNPINNED_CHAT_TEMPLATE:-0}
+
+usage() {
+    local code=${1:-2}
+    cat <<'EOF' >&2
+Usage: scripts/run_native_gpu.sh <doctor|hydrate|pilot|discovery|mirror|status>
+
+Container-free runner for Google Colab (L4/A100/T4), cloud GPUs, or pure-CPU wiring tests.
+
+Environment variables:
+  MODE                      strict-bf16 (default, L4/A100/A3000), t4-exploratory, or cpu-wiring
+  PYTHON_BIN                Active Python interpreter (default: python3)
+  RUN_DIR                   Fast local SSD output directory (default: .runs/native)
+  DRIVE_DIR                 Optional Google Drive mirror directory for auto-hydrate/auto-mirror
+  BASE_MODEL_DIR            Local base checkpoint directory (required for pilot/discovery)
+  EDITED_MODEL_DIR          Local WP01 replayed checkpoint (required for pilot)
+  LOCAL_GSM8K_SOURCE        Optional pre-downloaded MIT GSM8K JSONL/Parquet file
+  ITEM_COUNT                Pilot item count (default: 16)
+  DIAG_COUNT / DEV_COUNT / CONF_COUNT  Discovery train-split sizes (default: 16/16/16)
+  SAMPLES_PER_ITEM          Samples per problem (default: 2)
+  CLEANUP_POLICY            prune_controls_immediately (default) | prune_after_select | keep_all
+  GPU_MEM_UTIL              vLLM gpu_memory_utilization (default: 0.80)
+  ENFORCE_EAGER             1 (default) to avoid CUDA graph OOM on 12-16 GB GPUs
+  MEASURE_PPL               1 (default) to measure clean perplexity, 0 to skip
+EOF
+    exit "$code"
+}
+
+case "$MODE" in
+    strict-bf16|t4-exploratory|cpu-wiring) ;;
+    *)
+        printf 'ERROR: MODE must be strict-bf16, t4-exploratory, or cpu-wiring (got %s)\n' "$MODE" >&2
+        exit 2
+        ;;
+esac
+
+run_cli() {
+    PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" \
+        "$PYTHON_BIN" -m llm_loop_fix.cli "$@"
+}
+
+read_json_field() {
+    local file_path=$1
+    local dotted_key=$2
+    "$PYTHON_BIN" - "$file_path" "$dotted_key" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    obj = json.load(fh)
+for part in sys.argv[2].split("."):
+    obj = obj[part]
+if isinstance(obj, bool):
+    print("true" if obj else "false")
+elif obj is None:
+    print("")
+else:
+    print(obj)
+PY
+}
+
+detect_backend_version() {
+    local backend_name=$1
+    "$PYTHON_BIN" - "$backend_name" <<'PY'
+import importlib.metadata
+import sys
+
+pkg = sys.argv[1]
+try:
+    print(importlib.metadata.version(pkg))
+except importlib.metadata.PackageNotFoundError:
+    print("0.0.0-local")
+PY
+}
+
+resolve_mode_settings() {
+    case "$MODE" in
+        strict-bf16)
+            EFFECTIVE_BACKEND=${BACKEND:-vllm}
+            EFFECTIVE_DTYPE=${DTYPE:-bfloat16}
+            EFFECTIVE_DEVICE=${DEVICE:-cuda}
+            EFFECTIVE_MAX_NEW=${MAX_NEW_TOKENS:-32768}
+            EFFECTIVE_MAX_LEN=${MAX_MODEL_LEN:-34816}
+            EFFECTIVE_PILOT_TRACK=source_reproduction
+            ;;
+        t4-exploratory)
+            EFFECTIVE_BACKEND=${BACKEND:-vllm}
+            EFFECTIVE_DTYPE=${DTYPE:-float16}
+            EFFECTIVE_DEVICE=${DEVICE:-cuda}
+            EFFECTIVE_MAX_NEW=${MAX_NEW_TOKENS:-4096}
+            EFFECTIVE_MAX_LEN=${MAX_MODEL_LEN:-6144}
+            EFFECTIVE_PILOT_TRACK=validated_repair
+            ;;
+        cpu-wiring)
+            EFFECTIVE_BACKEND=transformers
+            EFFECTIVE_DTYPE=${DTYPE:-float32}
+            EFFECTIVE_DEVICE=cpu
+            EFFECTIVE_MAX_NEW=${MAX_NEW_TOKENS:-64}
+            EFFECTIVE_MAX_LEN=${MAX_MODEL_LEN:-512}
+            EFFECTIVE_PILOT_TRACK=validated_repair
+            ;;
+    esac
+    EFFECTIVE_BACKEND_VERSION=${BACKEND_VERSION:-$(detect_backend_version "$EFFECTIVE_BACKEND")}
+}
+
+require_dir() {
+    local label=$1
+    local dir_path=$2
+    if [[ -z "$dir_path" || ! -d "$dir_path" ]]; then
+        printf 'ERROR: %s directory is missing or unset: %s\n' "$label" "${dir_path:-<empty>}" >&2
+        exit 1
+    fi
+}
+
+stage_doctor() {
+    local args=(
+        doctor-env
+        --required-mode "$MODE"
+        --output-dir "$RUN_DIR"
+        --output-json "$RUN_DIR/environment_doctor_receipt.json"
+    )
+    if [[ -n "$BASE_MODEL_DIR" ]]; then
+        args+=(--base-model "$BASE_MODEL_DIR")
+    fi
+    if [[ -n "$DRIVE_DIR" ]]; then
+        args+=(--drive-dir "$DRIVE_DIR")
+    fi
+    mkdir -p "$RUN_DIR"
+    run_cli "${args[@]}"
+}
+
+stage_hydrate() {
+    if [[ -z "$DRIVE_DIR" ]]; then
+        return 0
+    fi
+    mkdir -p "$RUN_DIR"
+    printf '[Native] Hydrating compact checkpoints from Drive mirror: %s -> %s\n' "$DRIVE_DIR" "$RUN_DIR"
+    run_cli sync-checkpoints \
+        --local-dir "$RUN_DIR" \
+        --mirror-dir "$DRIVE_DIR" \
+        --direction hydrate \
+        --receipt-out "$RUN_DIR/last_hydrate_receipt.json" >/dev/null
+}
+
+stage_mirror() {
+    if [[ -z "$DRIVE_DIR" ]]; then
+        return 0
+    fi
+    printf '[Native] Mirroring compact checkpoints to Drive (excluding .safetensors): %s -> %s\n' "$RUN_DIR" "$DRIVE_DIR"
+    run_cli sync-checkpoints \
+        --local-dir "$RUN_DIR" \
+        --mirror-dir "$DRIVE_DIR" \
+        --direction mirror \
+        --receipt-out "$RUN_DIR/last_mirror_receipt.json" >/dev/null
+}
+
+generate_and_grade() {
+    local manifest=$1
+    local run_sha=$2
+    local prompts=$3
+    local prompts_sha=$4
+    local model_dir=$5
+    local candidate_id=$6
+    local out_dir=$7
+
+    mkdir -p "$out_dir"
+    local raw_jsonl="$out_dir/${candidate_id}.jsonl"
+    local telem_json="$out_dir/${candidate_id}.telemetry.json"
+    local graded_jsonl="$out_dir/${candidate_id}.graded.jsonl"
+    local summary_json="$out_dir/${candidate_id}.graded.summary.json"
+
+    if [[ ! -s "$raw_jsonl" || ! -s "$telem_json" ]]; then
+        local gen_args=(
+            generate-records
+            --run-manifest "$manifest"
+            --expected-run-sha256 "$run_sha"
+            --expected-prompt-contexts "$prompts"
+            --expected-prompt-contexts-sha256 "$prompts_sha"
+            --candidate-id "$candidate_id"
+            --model "$model_dir"
+            --backend-version "$EFFECTIVE_BACKEND_VERSION"
+            --chunk-size "$CHUNK_SIZE"
+            --device "$EFFECTIVE_DEVICE"
+            --output-jsonl "$raw_jsonl"
+            --telemetry-out "$telem_json"
+        )
+        if [[ "$EFFECTIVE_BACKEND" == "vllm" ]]; then
+            gen_args+=(--gpu-memory-utilization "$GPU_MEM_UTIL")
+            if [[ "$ENFORCE_EAGER" == "1" ]]; then
+                gen_args+=(--enforce-eager)
+            fi
+        fi
+        printf '[Native] generate-records backend=%s device=%s candidate=%s\n' \
+            "$EFFECTIVE_BACKEND" "$EFFECTIVE_DEVICE" "$candidate_id"
+        HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${gen_args[@]}" >/dev/null
+        stage_mirror
+    else
+        printf '[Native] Reusing existing raw JSONL: %s\n' "$raw_jsonl"
+    fi
+
+    if [[ ! -s "$graded_jsonl" || ! -s "$summary_json" ]]; then
+        printf '[Native] grade-records candidate=%s\n' "$candidate_id"
+        run_cli grade-records \
+            --run-manifest "$manifest" \
+            --expected-run-sha256 "$run_sha" \
+            --expected-prompt-contexts "$prompts" \
+            --expected-prompt-contexts-sha256 "$prompts_sha" \
+            --candidate-id "$candidate_id" \
+            --generations "$raw_jsonl" \
+            --output-jsonl "$graded_jsonl" \
+            --summary-out "$summary_json" \
+            --envelope profile \
+            --allow-gsm8k-projection-bridge >/dev/null
+        stage_mirror
+    else
+        printf '[Native] Reusing existing graded JSONL: %s\n' "$graded_jsonl"
+    fi
+}
+
+stage_pilot() {
+    require_dir "BASE_MODEL_DIR" "$BASE_MODEL_DIR"
+    require_dir "EDITED_MODEL_DIR" "$EDITED_MODEL_DIR"
+    resolve_mode_settings
+    stage_hydrate
+    stage_doctor
+
+    local data_dir="$RUN_DIR/data"
+    local pilot_dir="$RUN_DIR/pilot"
+    local gsm_jsonl="$data_dir/gsm8k_test.jsonl"
+    local export_rec="$data_dir/gsm8k_test.export_receipt.json"
+    mkdir -p "$data_dir" "$pilot_dir"
+
+    local exp_args=(export-gsm8k --output-jsonl "$gsm_jsonl" --split test --source-mode "$GSM8K_SOURCE_MODE" --receipt-out "$export_rec")
+    if [[ -n "$LOCAL_GSM8K_SOURCE" ]]; then
+        exp_args+=(--local-source "$LOCAL_GSM8K_SOURCE")
+    fi
+    run_cli "${exp_args[@]}" >/dev/null
+
+    local git_commit
+    git_commit=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || printf '%040d' 0)
+    local prep_args=(
+        prepare-gsm8k
+        --mode pilot
+        --input-jsonl "$gsm_jsonl"
+        --output-dir "$pilot_dir"
+        --tokenizer "$BASE_MODEL_DIR"
+        --item-count "$ITEM_COUNT"
+        --samples-per-item "$SAMPLES_PER_ITEM"
+        --seed "$SEED"
+        --backend "$EFFECTIVE_BACKEND"
+        --backend-version "$EFFECTIVE_BACKEND_VERSION"
+        --dtype "$EFFECTIVE_DTYPE"
+        --max-new-tokens "$EFFECTIVE_MAX_NEW"
+        --max-model-len "$EFFECTIVE_MAX_LEN"
+        --track "$EFFECTIVE_PILOT_TRACK"
+        --git-commit "$git_commit"
+    )
+    if [[ "$ALLOW_UNPINNED_CHAT_TEMPLATE" == "1" ]]; then
+        prep_args+=(--allow-unpinned-chat-template)
+    fi
+    HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${prep_args[@]}" >/dev/null
+
+    local pilot_rec="$pilot_dir/pilot_receipt.json"
+    local run_sha prompts_sha
+    run_sha=$(read_json_field "$pilot_rec" "artifact.run_sha256")
+    prompts_sha=$(read_json_field "$pilot_rec" "artifact.prompts_sha256")
+    stage_mirror
+
+    generate_and_grade "$pilot_dir/run.json" "$run_sha" "$pilot_dir/prompts.json" "$prompts_sha" "$BASE_MODEL_DIR" "base" "$pilot_dir"
+    generate_and_grade "$pilot_dir/run.json" "$run_sha" "$pilot_dir/prompts.json" "$prompts_sha" "$EDITED_MODEL_DIR" "wp01_replay" "$pilot_dir"
+
+    if [[ "$EFFECTIVE_PILOT_TRACK" == "source_reproduction" ]]; then
+        run_cli compare-records \
+            --run-manifest "$pilot_dir/run.json" \
+            --expected-run-sha256 "$run_sha" \
+            --expected-prompt-contexts "$pilot_dir/prompts.json" \
+            --expected-prompt-contexts-sha256 "$prompts_sha" \
+            --baseline-generations "$pilot_dir/base.graded.jsonl" \
+            --baseline-candidate-id base \
+            --candidate-generations "$pilot_dir/wp01_replay.graded.jsonl" \
+            --candidate-id wp01_replay \
+            --envelope profile \
+            --allow-gsm8k-projection-bridge >"$pilot_dir/comparison_report.json"
+    fi
+    stage_mirror
+    printf '[Native] Pilot complete under %s (mode=%s, backend=%s, dtype=%s)\n' \
+        "$pilot_dir" "$MODE" "$EFFECTIVE_BACKEND" "$EFFECTIVE_DTYPE"
+}
+
+stage_discovery() {
+    require_dir "BASE_MODEL_DIR" "$BASE_MODEL_DIR"
+    resolve_mode_settings
+    stage_hydrate
+    stage_doctor
+
+    local data_dir="$RUN_DIR/data"
+    local splits_dir="$RUN_DIR/splits"
+    local clean_dir="$RUN_DIR/clean_reference"
+    local trial_dir="$RUN_DIR/trial_grid"
+    local diag_dir="$RUN_DIR/diag"
+    local dev_dir="$RUN_DIR/dev"
+    local ppl_dir="$RUN_DIR/perplexity"
+    local gsm_jsonl="$data_dir/gsm8k_train.jsonl"
+    local export_rec="$data_dir/gsm8k_train.export_receipt.json"
+    mkdir -p "$data_dir" "$splits_dir" "$clean_dir" "$ppl_dir"
+
+    local exp_args=(export-gsm8k --output-jsonl "$gsm_jsonl" --split train --source-mode "$GSM8K_SOURCE_MODE" --receipt-out "$export_rec")
+    if [[ -n "$LOCAL_GSM8K_SOURCE" ]]; then
+        exp_args+=(--local-source "$LOCAL_GSM8K_SOURCE")
+    fi
+    run_cli "${exp_args[@]}" >/dev/null
+
+    local git_commit
+    git_commit=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || printf '%040d' 0)
+    local prep_args=(
+        prepare-gsm8k
+        --mode train-splits
+        --input-jsonl "$gsm_jsonl"
+        --output-dir "$splits_dir"
+        --tokenizer "$BASE_MODEL_DIR"
+        --diagnostic-count "$DIAG_COUNT"
+        --development-count "$DEV_COUNT"
+        --confirmation-count "$CONF_COUNT"
+        --samples-per-item "$SAMPLES_PER_ITEM"
+        --seed "$SEED"
+        --backend "$EFFECTIVE_BACKEND"
+        --backend-version "$EFFECTIVE_BACKEND_VERSION"
+        --dtype "$EFFECTIVE_DTYPE"
+        --max-new-tokens "$EFFECTIVE_MAX_NEW"
+        --max-model-len "$EFFECTIVE_MAX_LEN"
+        --git-commit "$git_commit"
+    )
+    local clean_args=(
+        prepare-clean-corpus
+        --builtin-mit-corpus
+        --output-dir "$clean_dir"
+        --tokenizer "$BASE_MODEL_DIR"
+        --quarantined-run-manifest "$splits_dir/diagnostic/run.json"
+        --quarantined-run-manifest "$splits_dir/development/run.json"
+        --quarantined-run-manifest "$splits_dir/confirmation/run.json"
+        --backend "$EFFECTIVE_BACKEND"
+        --backend-version "$EFFECTIVE_BACKEND_VERSION"
+        --dtype "$EFFECTIVE_DTYPE"
+        --max-new-tokens "$EFFECTIVE_MAX_NEW"
+        --max-model-len "$EFFECTIVE_MAX_LEN"
+        --git-commit "$git_commit"
+    )
+    if [[ "$ALLOW_UNPINNED_CHAT_TEMPLATE" == "1" ]]; then
+        prep_args+=(--allow-unpinned-chat-template)
+        clean_args+=(--allow-unpinned-chat-template)
+    fi
+    HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${prep_args[@]}" >/dev/null
+    HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${clean_args[@]}" >/dev/null
+
+    local splits_rec="$splits_dir/splits_receipt.json"
+    local clean_rec="$clean_dir/clean_corpus_receipt.json"
+    local budget_json="$RUN_DIR/wp07_budget_contract.json"
+    local bud_args=(
+        write-discovery-budget
+        --train-splits-receipt "$splits_rec"
+        --clean-corpus-receipt "$clean_rec"
+        --export-receipt "$export_rec"
+        --output-json "$budget_json"
+        --alphas "$ALPHAS"
+        --top-k-matrices "$TOP_K_MATRICES"
+        --top-k-columns "$TOP_K_COLUMNS"
+        --control-seed "$CONTROL_SEED"
+        --cleanup-policy "$CLEANUP_POLICY"
+        --gpu-target "$MODE"
+        --retention-dir "$RUN_DIR"
+    )
+    if [[ "$INCLUDE_CONTROLS" != "1" ]]; then
+        bud_args+=(--no-norm-matched-controls)
+    fi
+    run_cli "${bud_args[@]}" >/dev/null
+    stage_mirror
+
+    local diag_sha diag_prompts_sha dev_sha dev_prompts_sha clean_sha clean_prompts_sha
+    diag_sha=$(read_json_field "$splits_rec" "artifacts.diagnostic.run_sha256")
+    diag_prompts_sha=$(read_json_field "$splits_rec" "artifacts.diagnostic.prompts_sha256")
+    dev_sha=$(read_json_field "$splits_rec" "artifacts.development.run_sha256")
+    dev_prompts_sha=$(read_json_field "$splits_rec" "artifacts.development.prompts_sha256")
+    clean_sha=$(read_json_field "$clean_rec" "artifact.run_sha256")
+    clean_prompts_sha=$(read_json_field "$clean_rec" "artifact.prompts_sha256")
+
+    generate_and_grade "$splits_dir/diagnostic/run.json" "$diag_sha" "$splits_dir/diagnostic/prompts.json" "$diag_prompts_sha" "$BASE_MODEL_DIR" "base" "$diag_dir"
+
+    local trial_rec="$trial_dir/trial_candidates_receipt.json"
+    if [[ ! -s "$trial_rec" ]]; then
+        local loc_args=(
+            localize-candidates
+            --diagnostic-run-manifest "$splits_dir/diagnostic/run.json"
+            --expected-diagnostic-run-sha256 "$diag_sha"
+            --diagnostic-generations "$diag_dir/base.graded.jsonl"
+            --diagnostic-candidate-id base
+            --expected-prompt-contexts "$splits_dir/diagnostic/prompts.json"
+            --expected-prompt-contexts-sha256 "$diag_prompts_sha"
+            --model "$BASE_MODEL_DIR"
+            --output-dir "$trial_dir"
+            --alphas "$ALPHAS"
+            --top-k-matrices "$TOP_K_MATRICES"
+            --top-k-columns "$TOP_K_COLUMNS"
+            --control-seed "$CONTROL_SEED"
+            --envelope profile
+            --device "$EFFECTIVE_DEVICE"
+            --dev-generations-dir "$dev_dir"
+        )
+        if [[ "$INCLUDE_CONTROLS" != "1" ]]; then
+            loc_args+=(--no-norm-matched-controls)
+        fi
+        printf '[Native] localize-candidates device=%s -> %s\n' "$EFFECTIVE_DEVICE" "$trial_dir"
+        HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${loc_args[@]}" >/dev/null
+        stage_mirror
+    fi
+
+    local loc_outcome
+    loc_outcome=$(read_json_field "$trial_rec" "outcome")
+    if [[ "$loc_outcome" != "materialized" ]]; then
+        printf '[Native] Localization abstained (%s); writing summary.\n' "$loc_outcome"
+        run_cli summarize-discovery \
+            --budget-contract "$budget_json" \
+            --trial-receipt "$trial_rec" \
+            --output-json "$RUN_DIR/wp07_discovery_summary.json" \
+            --output-md "$RUN_DIR/wp07_discovery_summary.md" >/dev/null
+        stage_mirror
+        return 0
+    fi
+
+    generate_and_grade "$splits_dir/development/run.json" "$dev_sha" "$splits_dir/development/prompts.json" "$dev_prompts_sha" "$BASE_MODEL_DIR" "base" "$dev_dir"
+    if [[ "$MEASURE_PPL" == "1" && ! -s "$ppl_dir/base.perplexity.json" ]]; then
+        HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli measure-perplexity \
+            --run-manifest "$clean_dir/run.json" \
+            --expected-run-sha256 "$clean_sha" \
+            --expected-prompt-contexts "$clean_dir/prompts.json" \
+            --expected-prompt-contexts-sha256 "$clean_prompts_sha" \
+            --model "$BASE_MODEL_DIR" \
+            --envelope profile \
+            --device "$EFFECTIVE_DEVICE" \
+            --output-json "$ppl_dir/base.perplexity.json" >/dev/null
+    fi
+
+    local line cand_id arm ckpt_dir
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        cand_id=${line%%|*}
+        arm=${line#*|}
+        ckpt_dir="$trial_dir/trials/$cand_id"
+        generate_and_grade "$splits_dir/development/run.json" "$dev_sha" "$splits_dir/development/prompts.json" "$dev_prompts_sha" "$ckpt_dir" "$cand_id" "$dev_dir"
+        if [[ "$MEASURE_PPL" == "1" && ! -s "$ppl_dir/${cand_id}.perplexity.json" ]]; then
+            HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli measure-perplexity \
+                --run-manifest "$clean_dir/run.json" \
+                --expected-run-sha256 "$clean_sha" \
+                --expected-prompt-contexts "$clean_dir/prompts.json" \
+                --expected-prompt-contexts-sha256 "$clean_prompts_sha" \
+                --model "$ckpt_dir" \
+                --envelope profile \
+                --device "$EFFECTIVE_DEVICE" \
+                --output-json "$ppl_dir/${cand_id}.perplexity.json" >/dev/null
+        fi
+        if [[ "$CLEANUP_POLICY" == "prune_controls_immediately" && "$arm" != "targeted" ]]; then
+            local prune_args=(
+                prune-trial-checkpoint
+                --trial-dir "$ckpt_dir"
+                --require-evidence "$dev_dir/${cand_id}.jsonl"
+                --require-evidence "$dev_dir/${cand_id}.telemetry.json"
+                --require-evidence "$dev_dir/${cand_id}.graded.jsonl"
+                --require-evidence "$dev_dir/${cand_id}.graded.summary.json"
+            )
+            if [[ "$MEASURE_PPL" == "1" ]]; then
+                prune_args+=(--require-evidence "$ppl_dir/${cand_id}.perplexity.json")
+            fi
+            run_cli "${prune_args[@]}" >/dev/null
+        fi
+        stage_mirror
+    done < <("$PYTHON_BIN" - "$trial_rec" <<'PY'
+import json
+import sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+for cand in data.get("candidates", []):
+    print(f"{cand['candidate_id']}|{cand['arm']}")
+PY
+)
+
+    local dev_cands="$dev_dir/development_candidates.json"
+    local sel_json="$RUN_DIR/selection_artifact.json"
+    local causal_json="$RUN_DIR/causal_controls_report.json"
+    local causal_md="$RUN_DIR/causal_controls_report.md"
+
+    local asm_args=(assemble-dev-candidates --trial-receipt "$trial_rec" --dev-generations-dir "$dev_dir" --output-json "$dev_cands")
+    local sel_args=(
+        select-development
+        --run-manifest "$splits_dir/development/run.json"
+        --expected-run-sha256 "$dev_sha"
+        --baseline-candidate-id base
+        --baseline-generations "$dev_dir/base.graded.jsonl"
+        --candidates-json "$dev_cands"
+        --expected-prompt-contexts "$splits_dir/development/prompts.json"
+        --expected-prompt-contexts-sha256 "$dev_prompts_sha"
+        --envelope profile
+        --allow-unavailable-tail-health
+        --output-json "$sel_json"
+    )
+    local cmp_args=(
+        compare-causal-controls
+        --dev-run-manifest "$splits_dir/development/run.json"
+        --expected-dev-run-sha256 "$dev_sha"
+        --baseline-generations "$dev_dir/base.graded.jsonl"
+        --baseline-candidate-id base
+        --trial-receipt "$trial_rec"
+        --dev-generations-dir "$dev_dir"
+        --expected-prompt-contexts "$splits_dir/development/prompts.json"
+        --expected-prompt-contexts-sha256 "$dev_prompts_sha"
+        --selection-artifact "$sel_json"
+        --output-json "$causal_json"
+        --output-md "$causal_md"
+        --envelope profile
+    )
+    if [[ "$MEASURE_PPL" == "1" ]]; then
+        local base_ppl
+        base_ppl=$(read_json_field "$ppl_dir/base.perplexity.json" "clean_perplexity")
+        asm_args+=(--perplexity-dir "$ppl_dir" --require-clean-perplexity --expected-clean-run-sha256 "$clean_sha")
+        sel_args+=(--baseline-clean-perplexity "$base_ppl" --require-clean-perplexity)
+        cmp_args+=(--perplexity-dir "$ppl_dir" --baseline-perplexity "$ppl_dir/base.perplexity.json" --expected-clean-run-sha256 "$clean_sha")
+    fi
+
+    run_cli "${asm_args[@]}" >/dev/null
+    run_cli "${sel_args[@]}" >/dev/null
+    run_cli "${cmp_args[@]}" >/dev/null
+
+    run_cli summarize-discovery \
+        --budget-contract "$budget_json" \
+        --trial-receipt "$trial_rec" \
+        --causal-report "$causal_json" \
+        --selection-artifact "$sel_json" \
+        --output-json "$RUN_DIR/wp07_discovery_summary.json" \
+        --output-md "$RUN_DIR/wp07_discovery_summary.md" >/dev/null
+    stage_mirror
+    printf '[Native] Discovery summary written -> %s\n' "$RUN_DIR/wp07_discovery_summary.md"
+}
+
+stage_status() {
+    printf 'Native Run Directory: %s (MODE=%s)\n' "$RUN_DIR" "$MODE"
+    if [[ -n "$DRIVE_DIR" ]]; then
+        printf 'Google Drive Mirror : %s\n' "$DRIVE_DIR"
+    fi
+    local f
+    for f in \
+        "$RUN_DIR/environment_doctor_receipt.json" \
+        "$RUN_DIR/pilot/pilot_receipt.json" \
+        "$RUN_DIR/splits/splits_receipt.json" \
+        "$RUN_DIR/trial_grid/trial_candidates_receipt.json" \
+        "$RUN_DIR/selection_artifact.json" \
+        "$RUN_DIR/causal_controls_report.md" \
+        "$RUN_DIR/wp07_discovery_summary.md"; do
+        if [[ -f "$f" ]]; then
+            printf '  [PRESENT] %s\n' "$f"
+        else
+            printf '  [MISSING] %s\n' "$f"
+        fi
+    done
+}
+
+case "${1:-}" in
+    doctor) stage_doctor ;;
+    hydrate) stage_hydrate ;;
+    pilot) stage_pilot ;;
+    discovery) stage_discovery ;;
+    mirror) stage_mirror ;;
+    status) stage_status ;;
+    -h|--help) usage 0 ;;
+    *) usage 2 ;;
+esac

@@ -174,9 +174,27 @@ preservation corpus, serializes GPU evaluation on a single 12 GB RTX A3000
 targeted-vs-norm-matched-controls specificity report (`compare-causal-controls`),
 and safely prunes bulky unvalidated `.safetensors` trial shards once their
 evidence receipts are verified on disk (`prune-trial-checkpoint`, always
-preserving `trial_manifest.json` and the read-only base checkpoint). Live RTX
-A3000 admission, pilot, and discovery execution remain pending; validated export
-and CLI `run` remain disabled.
+preserving `trial_manifest.json` and the read-only base checkpoint).
+
+For container-free Google Colab / cloud GPU execution (native BF16 on L4/A100/A3000
+or exploratory T4 `sm_75` checks) and pure-CPU end-to-end wiring checks via the
+`transformers` backend (strictly isolated from `source_reproduction` parity), use
+`doctor-env`, `sync-checkpoints`, and [scripts/run_native_gpu.sh](scripts/run_native_gpu.sh):
+
+```bash
+# 0. Inspect GPU compute capability, BF16 hardware support, vLLM/transformers, disk, and Drive mount:
+llm-loop-fix doctor-env --required-mode strict-bf16 --drive-dir /content/drive/MyDrive/llm-loop-fix-runs
+
+# 1. Run container-free pilot or discovery with automatic metadata-only Google Drive resume/mirror
+#    (never uploads bulky .safetensors shards):
+BASE_MODEL_DIR=/content/models/Qwen3.5-0.8B \
+DRIVE_DIR=/content/drive/MyDrive/llm-loop-fix-runs \
+MODE=strict-bf16 \
+bash scripts/run_native_gpu.sh discovery   # modes: strict-bf16 | t4-exploratory | cpu-wiring
+```
+
+Live GPU admission, pilot, and discovery execution remain pending; validated
+export and CLI `run` remain disabled.
 
 ## Implementation Owners
 
@@ -188,7 +206,8 @@ The separate [replay utility](src/llm_loop_fix/replay.py) reconstructs the pinne
 | [prepare.py](src/llm_loop_fix/prepare.py) | Deterministic MIT GSM8K pilot, disjoint train-split, and clean-reference corpus builder |
 | [pilot.py](src/llm_loop_fix/pilot.py) | Lock-safe MIT GSM8K exporter, prospective WP02a budget contract, and feasibility summarizer |
 | [discovery.py](src/llm_loop_fix/discovery.py) | Prospective WP05–WP07 discovery budget, candidate assembly, causal-control comparator, fail-closed trial pruner, and run summarizer |
-| [runner.py](src/llm_loop_fix/runner.py) | NGC runtime admission checks and resumable vLLM generation runner |
+| [cloud.py](src/llm_loop_fix/cloud.py) | Container-free Colab/native CUDA/CPU environment doctor (`doctor-env`) and metadata-only Google Drive checkpoint mirror/hydrate (`sync-checkpoints`) |
+| [runner.py](src/llm_loop_fix/runner.py) | NGC runtime admission checks and resumable `vllm` / `transformers` generation runner |
 | [detector.py](src/llm_loop_fix/detector.py) | Independent generation-health observations and calibrated spans |
 | [evaluation.py](src/llm_loop_fix/evaluation.py) | Pinned math grading and `grade-records` health+grading bridge |
 | [probe.py](src/llm_loop_fix/probe.py) | Explicit model adapters and bounded matched-context statistics |

@@ -508,11 +508,12 @@ class GenerationRecord:
                     raise ValueError("Token-tail availability/EOS does not match actual backend finish")
 
 
-def record_vllm_generations(
+def _record_native_generations(
     item: EvaluationItem,
     output: VllmRequestOutput,
     profile: "EvaluationProfile",
     *,
+    expected_backend: str,
     experiment_id: str,
     candidate_id: str,
     expected_request_id: str,
@@ -521,9 +522,10 @@ def record_vllm_generations(
     backend_version: str,
     run_identity: "EvaluationRunIdentity | None" = None,
 ) -> tuple[GenerationRecord, ...]:
-    """Snapshot complete native outputs; declarations do not validate an engine."""
-    if profile.backend != "vllm" or profile.backend_version != backend_version:
+    if profile.backend != expected_backend or profile.backend_version != backend_version:
         raise ValueError("native backend/version does not match the profile")
+    if expected_backend == "transformers" and profile.track == "source_reproduction":
+        raise ValueError("transformers backend cannot be used for strict source_reproduction profiles")
     if run_identity is not None:
         if not isinstance(run_identity, EvaluationRunIdentity) or run_identity.profile != profile or experiment_id != run_identity.sha256:
             raise ValueError("Native output does not match the frozen evaluation run/profile")
@@ -581,6 +583,64 @@ def record_vllm_generations(
             backend_finish_reason=completion.finish_reason, backend_stop_reason=stop,
         )
     return tuple(indexed[index] for index in range(profile.samples_per_item))
+
+
+def record_vllm_generations(
+    item: EvaluationItem,
+    output: VllmRequestOutput,
+    profile: "EvaluationProfile",
+    *,
+    experiment_id: str,
+    candidate_id: str,
+    expected_request_id: str,
+    expected_prompt_token_ids: tuple[int, ...],
+    thinking_open_from_prompt: bool,
+    backend_version: str,
+    run_identity: "EvaluationRunIdentity | None" = None,
+) -> tuple[GenerationRecord, ...]:
+    """Snapshot complete native vLLM outputs; declarations do not validate an engine."""
+    return _record_native_generations(
+        item,
+        output,
+        profile,
+        expected_backend="vllm",
+        experiment_id=experiment_id,
+        candidate_id=candidate_id,
+        expected_request_id=expected_request_id,
+        expected_prompt_token_ids=expected_prompt_token_ids,
+        thinking_open_from_prompt=thinking_open_from_prompt,
+        backend_version=backend_version,
+        run_identity=run_identity,
+    )
+
+
+def record_transformers_generations(
+    item: EvaluationItem,
+    output: VllmRequestOutput,
+    profile: "EvaluationProfile",
+    *,
+    experiment_id: str,
+    candidate_id: str,
+    expected_request_id: str,
+    expected_prompt_token_ids: tuple[int, ...],
+    thinking_open_from_prompt: bool,
+    backend_version: str,
+    run_identity: "EvaluationRunIdentity | None" = None,
+) -> tuple[GenerationRecord, ...]:
+    """Snapshot complete HuggingFace transformers outputs for CPU wiring or exploratory CUDA profiles."""
+    return _record_native_generations(
+        item,
+        output,
+        profile,
+        expected_backend="transformers",
+        experiment_id=experiment_id,
+        candidate_id=candidate_id,
+        expected_request_id=expected_request_id,
+        expected_prompt_token_ids=expected_prompt_token_ids,
+        thinking_open_from_prompt=thinking_open_from_prompt,
+        backend_version=backend_version,
+        run_identity=run_identity,
+    )
 
 
 def _health_contract(health: GenerationHealth | None) -> tuple[str, bool, str | None, str | None] | None:
@@ -743,6 +803,24 @@ class EvaluationProfile:
             "presence_penalty": self.presence_penalty, "max_tokens": self.max_new_tokens,
             "seed": self.sampling_seed, "stop": list(self.stop_sequences),
             "stop_token_ids": list(self.eos_token_ids), "ignore_eos": False,
+        }
+
+    def transformers_sampling_kwargs(self, *, backend_version: str) -> dict[str, object]:
+        if type(backend_version) is not str or self.backend != "transformers" or self.backend_version != backend_version:
+            raise ValueError("transformers backend/version does not match the profile")
+        if self.track == "source_reproduction":
+            raise ValueError("transformers backend cannot be used for strict source_reproduction profiles")
+        if self.seed_policy != "engine_and_sampling_seed":
+            raise ValueError("unsupported native sampling seed policy")
+        return {
+            "num_return_sequences": self.samples_per_item,
+            "do_sample": self.temperature > 0.0,
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "top_k": self.top_k,
+            "max_new_tokens": self.max_new_tokens,
+            "eos_token_id": list(self.eos_token_ids),
+            "seed": self.sampling_seed,
         }
 
     @property

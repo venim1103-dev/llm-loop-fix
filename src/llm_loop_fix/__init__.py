@@ -4,7 +4,16 @@ from importlib import import_module as _import_module
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from . import detector as detector, discovery as discovery, evaluation as evaluation, localize as localize, manifest as manifest, patch as patch, pilot as pilot, prepare as prepare, probe as probe, records as records, runner as runner, selection as selection, verify as verify
+    from . import cloud as cloud, detector as detector, discovery as discovery, evaluation as evaluation, localize as localize, manifest as manifest, patch as patch, pilot as pilot, prepare as prepare, probe as probe, records as records, runner as runner, selection as selection, verify as verify
+    from .cloud import (
+        DOCTOR_MODES,
+        READINESS_TIERS,
+        CheckpointSyncReceipt,
+        EnvironmentDoctorReport,
+        diagnose_environment,
+        format_doctor_report,
+        sync_run_checkpoints,
+    )
     from .detector import LoopAnalysis, detect_loop_onset
     from .discovery import (
         CLEANUP_POLICIES,
@@ -49,7 +58,7 @@ if TYPE_CHECKING:
         restore_weights,
     )
     from .probe import TrajectoryActivations, collect_contrastive_activations
-    from .records import BatchLimits, iter_generation_records_jsonl, load_generation_records_jsonl
+    from .records import BatchLimits, iter_generation_records_jsonl, load_generation_records_jsonl, record_transformers_generations
     from .prepare import (
         BUILTIN_MIT_CLEAN_ITEMS,
         BUILTIN_MIT_CLEAN_REVISION,
@@ -183,6 +192,14 @@ __all__ = [
     "compare_causal_controls",
     "prune_trial_checkpoint",
     "summarize_wp07_discovery",
+    "record_transformers_generations",
+    "READINESS_TIERS",
+    "DOCTOR_MODES",
+    "EnvironmentDoctorReport",
+    "CheckpointSyncReceipt",
+    "diagnose_environment",
+    "format_doctor_report",
+    "sync_run_checkpoints",
 ]
 
 _EXPORT_MODULES = {
@@ -274,6 +291,14 @@ _EXPORT_MODULES = {
     "compare_causal_controls": "discovery",
     "prune_trial_checkpoint": "discovery",
     "summarize_wp07_discovery": "discovery",
+    "record_transformers_generations": "records",
+    "READINESS_TIERS": "cloud",
+    "DOCTOR_MODES": "cloud",
+    "EnvironmentDoctorReport": "cloud",
+    "CheckpointSyncReceipt": "cloud",
+    "diagnose_environment": "cloud",
+    "format_doctor_report": "cloud",
+    "sync_run_checkpoints": "cloud",
 }
 _SUBMODULES = frozenset(_EXPORT_MODULES.values())
 

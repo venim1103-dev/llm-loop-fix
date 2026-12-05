@@ -11,6 +11,12 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import List
 
+from .cloud import (
+    DOCTOR_MODES,
+    diagnose_environment,
+    format_doctor_report,
+    sync_run_checkpoints,
+)
 from .detector import TokenTailSpec, diagnose_generation_batch
 from .evaluation import grade_and_observe_batch
 from .records import (
@@ -229,6 +235,12 @@ def main() -> None:
     gen.add_argument("--chunk-size", type=int, default=8)
     gen.add_argument("--gpu-memory-utilization", type=float, help="Optional vLLM gpu_memory_utilization (0.1..0.98)")
     gen.add_argument("--enforce-eager", action="store_true", help="Disable CUDA graph capture in vLLM for low-VRAM hosts")
+    gen.add_argument(
+        "--device",
+        choices=("auto", "cpu", "cuda"),
+        default="auto",
+        help="Execution device when the frozen profile uses backend='transformers' (default: auto)",
+    )
 
     prep = subparsers.add_parser(
         "prepare-gsm8k",
@@ -244,7 +256,17 @@ def main() -> None:
     prep.add_argument("--diagnostic-count", type=int, default=64)
     prep.add_argument("--development-count", type=int, default=128)
     prep.add_argument("--confirmation-count", type=int, default=128)
+    prep.add_argument("--backend", choices=("vllm", "transformers"), default="vllm")
     prep.add_argument("--backend-version", default="0.20.1+7124b12a.nv26.5.50625635")
+    prep.add_argument("--dtype", default="bfloat16")
+    prep.add_argument("--max-new-tokens", type=int, default=32768)
+    prep.add_argument("--max-model-len", type=int, default=34816)
+    prep.add_argument(
+        "--track",
+        choices=("source_reproduction", "validated_repair"),
+        default="source_reproduction",
+        help="Evaluation track for pilot mode (default: source_reproduction; use validated_repair for exploratory/CPU profiles)",
+    )
     prep.add_argument("--dependency-lock-sha256", default="0" * 64)
     prep.add_argument("--git-commit", default="0" * 40)
     prep.add_argument("--expected-chat-template-sha256", default=SOURCE_CHAT_TEMPLATE_SHA256)
@@ -324,7 +346,11 @@ def main() -> None:
     clean_prep.add_argument("--item-count", type=int, help="Optional subset count (omit for all items)")
     clean_prep.add_argument("--seed", type=int, default=0)
     clean_prep.add_argument("--samples-per-item", type=int, default=1)
+    clean_prep.add_argument("--backend", choices=("vllm", "transformers"), default="vllm")
     clean_prep.add_argument("--backend-version", default="0.20.1+7124b12a.nv26.5.50625635")
+    clean_prep.add_argument("--dtype", default="bfloat16")
+    clean_prep.add_argument("--max-new-tokens", type=int, default=32768)
+    clean_prep.add_argument("--max-model-len", type=int, default=34816)
     clean_prep.add_argument("--dependency-lock-sha256", default="0" * 64)
     clean_prep.add_argument("--git-commit", default="0" * 40)
     clean_prep.add_argument("--expected-chat-template-sha256", default=SOURCE_CHAT_TEMPLATE_SHA256)
@@ -537,6 +563,28 @@ def main() -> None:
     sum_disc.add_argument("--telemetry", action="append", default=[])
     sum_disc.add_argument("--pruned-receipt", action="append", default=[])
 
+    doc_env = subparsers.add_parser(
+        "doctor-env",
+        help="Container-free Colab/cloud CUDA/CPU environment doctor with BF16 vs. T4 capability triage",
+    )
+    doc_env.add_argument("--required-mode", choices=DOCTOR_MODES, default="any")
+    doc_env.add_argument("--output-dir", default=".runs")
+    doc_env.add_argument("--base-model", help="Optional local base checkpoint directory to inspect")
+    doc_env.add_argument("--drive-dir", help="Optional Google Drive mirror directory to verify accessibility")
+    doc_env.add_argument("--min-free-gib", type=float, default=8.0)
+    doc_env.add_argument("--min-free-vram-gib", type=float, default=7.5)
+    doc_env.add_argument("--output-json", help="Optional atomic JSON path to write the doctor receipt")
+    doc_env.add_argument("--json", action="store_true", help="Print JSON output instead of human-readable text")
+
+    sync_cp = subparsers.add_parser(
+        "sync-checkpoints",
+        help="Safely hydrate or mirror compact JSON/JSONL/Markdown run checkpoints (never uploads .safetensors shards)",
+    )
+    sync_cp.add_argument("--local-dir", required=True, help="Fast local SSD run directory")
+    sync_cp.add_argument("--mirror-dir", required=True, help="Persistent mirror directory (e.g., Google Drive)")
+    sync_cp.add_argument("--direction", choices=("hydrate", "mirror"), required=True)
+    sync_cp.add_argument("--receipt-out", help="Optional atomic JSON output path for CheckpointSyncReceipt")
+
     for cmd in ("diagnose", "run"):
         sub = subparsers.add_parser(cmd)
         sub.add_argument("--model", required=True, help="Hugging Face model ID or path")
@@ -609,6 +657,7 @@ def main() -> None:
                 model_path=args.model,
                 gpu_memory_utilization=args.gpu_memory_utilization,
                 enforce_eager=args.enforce_eager,
+                device=args.device,
             )
             print(json.dumps(summary.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
         except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
@@ -622,7 +671,11 @@ def main() -> None:
                 tokenizer_path=args.tokenizer,
                 seed=args.seed,
                 samples_per_item=args.samples_per_item,
+                backend=args.backend,
                 backend_version=args.backend_version,
+                dtype=args.dtype,
+                max_new_tokens=args.max_new_tokens,
+                max_model_len=args.max_model_len,
                 dependency_lock_sha256=args.dependency_lock_sha256,
                 git_commit=args.git_commit,
                 chat_template_sha256=args.expected_chat_template_sha256,
@@ -636,6 +689,7 @@ def main() -> None:
                     args.input_jsonl,
                     args.output_dir,
                     item_count=args.item_count,
+                    track=args.track,
                     **common_kwargs,
                 )
             else:
@@ -666,7 +720,11 @@ def main() -> None:
                 item_count=args.item_count,
                 seed=args.seed,
                 samples_per_item=args.samples_per_item,
+                backend=args.backend,
                 backend_version=args.backend_version,
+                dtype=args.dtype,
+                max_new_tokens=args.max_new_tokens,
+                max_model_len=args.max_model_len,
                 dependency_lock_sha256=args.dependency_lock_sha256,
                 git_commit=args.git_commit,
                 chat_template_sha256=args.expected_chat_template_sha256,
@@ -1192,6 +1250,40 @@ def main() -> None:
             )
             print(json.dumps(summary, sort_keys=True, separators=(",", ":"), allow_nan=False))
         except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "doctor-env":
+        try:
+            report = diagnose_environment(
+                required_mode=args.required_mode,
+                output_dir=args.output_dir,
+                base_model_dir=args.base_model,
+                drive_dir=args.drive_dir,
+                min_free_gib=args.min_free_gib,
+                min_free_vram_gib=args.min_free_vram_gib,
+                output_json_path=args.output_json,
+            )
+            if args.json:
+                print(json.dumps(report.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
+            else:
+                print(format_doctor_report(report))
+            if not report.mode_satisfied:
+                sys.exit(1)
+        except (OSError, UnicodeError, ValueError, RecursionError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "sync-checkpoints":
+        try:
+            receipt = sync_run_checkpoints(
+                args.local_dir,
+                args.mirror_dir,
+                direction=args.direction,
+                receipt_path=args.receipt_out,
+            )
+            print(json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError) as error:
             parser.error(str(error))
         return
 
