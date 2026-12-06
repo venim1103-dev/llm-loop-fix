@@ -81,6 +81,20 @@ def _reject_constant(value: str) -> None:
     raise ValueError(f"nonfinite JSON value: {value}")
 
 
+def _split_jsonl_lines(text: str) -> list[str]:
+    """Split JSONL text strictly on ASCII line endings (LF/CRLF/CR).
+
+    Unlike str.splitlines(), this does not split inside JSON strings containing
+    unescaped UTF-8 Unicode line/paragraph separators (U+2028, U+2029, U+0085).
+    """
+    if not text:
+        return []
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    if normalized.endswith("\n"):
+        normalized = normalized[:-1]
+    return normalized.split("\n")
+
+
 @dataclass(frozen=True)
 class ChatMessage:
     role: Literal["system", "user", "assistant"]
@@ -160,7 +174,7 @@ def load_evaluation_items(
     items = []
     identities = set()
     allowed = {"id", "prompt", "messages", "instructions", "reference_answer", "evaluator_id", "subject", "length_group"}
-    for line_number, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+    for line_number, line in enumerate(_split_jsonl_lines(Path(path).read_text(encoding="utf-8")), 1):
         if not line.strip():
             continue
         try:

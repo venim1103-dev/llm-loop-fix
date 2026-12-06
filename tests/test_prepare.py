@@ -257,3 +257,37 @@ def test_prepare_wraps_math_qwen_boxed_v1_prompt_and_unwraps_batch_encoding(tmp_
         tok_dir, expected_chat_template_sha256=hashlib.sha256(b"fake-template").hexdigest(),
     )
     assert renderer("hello") == ((10, 20, 30), True)
+
+
+def test_gsm8k_jsonl_preserves_unicode_line_separators_roundtrip(tmp_path):
+    """Rows containing literal U+2028/U+2029/U+0085 (like openai/gsm8k train) must not split mid-JSON."""
+    from llm_loop_fix.pilot import export_mit_gsm8k_jsonl
+    from llm_loop_fix.prepare import load_gsm8k_jsonl
+
+    raw_src = tmp_path / "raw_train.jsonl"
+    rows = [
+        {"question": f"Line sep\u2028problem {i}?", "answer": f"Step 1\u2029Step 2\x85#### {i}"}
+        for i in range(1, 10)
+    ]
+    raw_src.write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+        encoding="utf-8",
+    )
+    exported = tmp_path / "gsm8k_train.jsonl"
+    export_mit_gsm8k_jsonl(exported, split="train", local_source=raw_src, expected_row_count=9)
+    loaded = load_gsm8k_jsonl(exported)
+    assert len(loaded) == 9
+    assert "\u2028" in loaded[0][0]
+    assert "\u2029" in loaded[0][1]
+
+    splits = prepare_gsm8k_train_splits(
+        exported,
+        tmp_path / "splits",
+        diagnostic_count=2,
+        development_count=2,
+        confirmation_count=2,
+        seed=0,
+        render_prompt_fn=_fake_renderer,
+    )
+    assert splits.disjoint_verified is True
+    assert splits.source_rows_total == 9

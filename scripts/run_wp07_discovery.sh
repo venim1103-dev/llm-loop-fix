@@ -267,7 +267,8 @@ try:
     raw_bytes = Path(raw_jsonl_path).read_bytes()
     if not raw_bytes.endswith(b"\n"):
         raise SystemExit(1)
-    lines = raw_bytes.decode("utf-8").splitlines()
+    raw_text = raw_bytes.decode("utf-8").replace("\r\n", "\n")
+    lines = raw_text[:-1].split("\n")
     if len(lines) != total_records:
         raise SystemExit(1)
     for line in lines:

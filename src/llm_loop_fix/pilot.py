@@ -24,6 +24,7 @@ from .records import (
     SOURCE_MODEL_REPO,
     SOURCE_MODEL_REVISION,
     _reject_constant,
+    _split_jsonl_lines,
     _unique_object,
 )
 from .runner import _validate_vllm_runtime_options
@@ -158,7 +159,7 @@ def _parse_and_validate_gsm8k_rows(
 
 def _parse_jsonl_bytes(raw: bytes) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    for line_no, line in enumerate(raw.decode("utf-8").splitlines(), 1):
+    for line_no, line in enumerate(_split_jsonl_lines(raw.decode("utf-8")), 1):
         stripped = line.strip()
         if not stripped:
             continue

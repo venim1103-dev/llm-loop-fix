@@ -23,6 +23,7 @@ from .records import (
     GenerationRecord,
     SampleKey,
     _reject_constant,
+    _split_jsonl_lines,
     _unique_object,
     record_from_json,
 )
@@ -494,8 +495,8 @@ def _local_jsonl_is_valid_extension(src_data: bytes, dst_data: bytes) -> bool:
     except UnicodeDecodeError:
         return False
 
-    src_lines = src_text.splitlines()
-    dst_lines = dst_text.splitlines()
+    src_lines = _split_jsonl_lines(src_text)
+    dst_lines = _split_jsonl_lines(dst_text)
     if not src_lines or len(dst_lines) <= len(src_lines):
         return False
     if any(not line.strip() for line in src_lines) or any(not line.strip() for line in dst_lines):

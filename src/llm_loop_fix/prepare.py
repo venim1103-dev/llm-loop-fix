@@ -23,6 +23,7 @@ from .records import (
     SOURCE_MODEL_REVISION,
     SourceGsm8kProjection,
     _reject_constant,
+    _split_jsonl_lines,
     _unique_object,
 )
 from .runner import QWEN35_EXPECTED_EOS_TOKEN_IDS
@@ -86,7 +87,7 @@ def _read_regular_utf8_text(path: Path, *, max_bytes: int) -> str:
 def load_gsm8k_jsonl(path: str | Path) -> tuple[tuple[str, str], ...]:
     """Load (question, raw_answer) pairs from a regular non-symlink GSM8K JSONL file."""
     text = _read_regular_utf8_text(Path(path), max_bytes=_MAX_GSM8K_INPUT_BYTES)
-    lines = text.splitlines()
+    lines = _split_jsonl_lines(text)
     if not lines:
         raise ValueError("GSM8K JSONL input must be nonempty")
     rows: list[tuple[str, str]] = []
@@ -662,7 +663,7 @@ class CleanCorpusReceipt:
 
 def _load_clean_jsonl(path: str | Path) -> tuple[tuple[str | None, str, str], ...]:
     text = _read_regular_utf8_text(Path(path), max_bytes=_MAX_GSM8K_INPUT_BYTES)
-    lines = text.splitlines()
+    lines = _split_jsonl_lines(text)
     if not lines:
         raise ValueError("Clean corpus JSONL input must be nonempty")
     rows: list[tuple[str | None, str, str]] = []
