@@ -923,7 +923,10 @@ def run_resumable_generation(
                 for record in records:
                     encoded = (record_to_json(record) + "\n").encode("utf-8")
                     if len(encoded) - 1 > effective_limits.max_line_bytes:
-                        raise ValueError("Serialized generation record exceeds BatchLimits.max_line_bytes")
+                        raise ValueError(
+                            f"Serialized generation record ({len(encoded) - 1} bytes) exceeds "
+                            f"BatchLimits.max_line_bytes ({effective_limits.max_line_bytes} bytes)"
+                        )
                     chunk_lines.append(encoded)
                     chunk_records.append(record)
 

@@ -1152,3 +1152,64 @@ def test_runner_confirmation_report_matches_binds_selection_and_runs(tmp_path: P
     _write_conf(c_clean_sha="8" * 64)
     for script in scripts:
         assert _run_check(script) != 0
+
+
+def test_runner_pilot_manifest_matches_reuses_frozen_manifest(tmp_path: Path):
+    """pilot_manifest_matches reuses a verified frozen pilot manifest across commits and rejects config/hash drift."""
+    gsm8k_jsonl = tmp_path / "gsm8k_test.jsonl"
+    gsm8k_jsonl.write_text(
+        "\n".join(
+            json.dumps({"question": f"What is {i} + {i}?", "answer": f"Sum.\n#### {2 * i}"})
+            for i in range(1, 5)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    pilot_dir = tmp_path / "pilot"
+    prepare_gsm8k_pilot(
+        gsm8k_jsonl,
+        pilot_dir,
+        item_count=2,
+        samples_per_item=2,
+        seed=0,
+        backend="vllm",
+        backend_version="0.34.0",
+        dtype="bfloat16",
+        max_new_tokens=32768,
+        max_model_len=34816,
+        track="source_reproduction",
+        git_commit="a" * 40,
+        render_prompt_fn=_dummy_renderer,
+    )
+
+    text = _RUNNER_SCRIPT.read_text(encoding="utf-8")
+    match = re.search(r"(pilot_manifest_matches\(\) \{.*?\n\})", text, flags=re.DOTALL)
+    assert match is not None, "pilot_manifest_matches missing from run_native_gpu.sh"
+
+    def _check(*, item_count: int = 2, dtype: str = "bfloat16", backend_ver: str = "0.34.0") -> int:
+        harness = (
+            "set -euo pipefail\n"
+            f"REPO_ROOT={json.dumps(str(_REPO_ROOT))}\n"
+            f"PYTHON_BIN={json.dumps(sys.executable)}\n"
+            f"ITEM_COUNT={item_count}\n"
+            "SAMPLES_PER_ITEM=2\n"
+            "SEED=0\n"
+            "EFFECTIVE_BACKEND=vllm\n"
+            f"EFFECTIVE_BACKEND_VERSION={json.dumps(backend_ver)}\n"
+            f"EFFECTIVE_DTYPE={json.dumps(dtype)}\n"
+            "EFFECTIVE_MAX_NEW=32768\n"
+            "EFFECTIVE_MAX_LEN=34816\n"
+            "EFFECTIVE_PILOT_TRACK=source_reproduction\n"
+            f"{match.group(1)}\n"
+            f"pilot_manifest_matches {json.dumps(str(pilot_dir))}\n"
+        )
+        return subprocess.run(["bash", "-c", harness], capture_output=True, text=True, check=False).returncode
+
+    assert _check() == 0
+    assert _check(item_count=4) != 0
+    assert _check(dtype="float16") != 0
+    assert _check(backend_ver="0.35.0") != 0
+
+    # Tampering prompts.json invalidates manifest reuse
+    (pilot_dir / "prompts.json").write_text("{}", encoding="utf-8")
+    assert _check() != 0

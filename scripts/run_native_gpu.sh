@@ -492,6 +492,81 @@ generate_and_grade() {
     fi
 }
 
+pilot_manifest_matches() {
+    local pilot_dir=$1
+    local rec_path="$pilot_dir/pilot_receipt.json"
+    local run_path="$pilot_dir/run.json"
+    local prompts_path="$pilot_dir/prompts.json"
+    [[ -s "$rec_path" && -s "$run_path" && -s "$prompts_path" ]] || return 1
+    PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON_BIN" - \
+        "$rec_path" "$run_path" "$prompts_path" \
+        "$ITEM_COUNT" "$SAMPLES_PER_ITEM" "$SEED" \
+        "$EFFECTIVE_BACKEND" "$EFFECTIVE_BACKEND_VERSION" "$EFFECTIVE_DTYPE" \
+        "$EFFECTIVE_MAX_NEW" "$EFFECTIVE_MAX_LEN" "$EFFECTIVE_PILOT_TRACK" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+from llm_loop_fix.records import EvaluationRunIdentity
+
+(
+    rec_path,
+    run_path,
+    prompts_path,
+    item_count_raw,
+    samples_raw,
+    seed_raw,
+    backend,
+    backend_version,
+    dtype,
+    max_new_raw,
+    max_len_raw,
+    track,
+) = sys.argv[1:13]
+try:
+    rec = json.loads(Path(rec_path).read_text(encoding="utf-8"))
+    if rec.get("record_type") != "prepared_gsm8k_pilot":
+        raise SystemExit(1)
+    if int(rec.get("seed", -1)) != int(seed_raw):
+        raise SystemExit(1)
+    art = rec.get("artifact")
+    if not isinstance(art, dict):
+        raise SystemExit(1)
+    run_sha = art.get("run_sha256")
+    prompts_sha = art.get("prompts_sha256")
+    if not isinstance(run_sha, str) or len(run_sha) != 64:
+        raise SystemExit(1)
+    if not isinstance(prompts_sha, str) or len(prompts_sha) != 64:
+        raise SystemExit(1)
+    actual_prompts_sha = hashlib.sha256(Path(prompts_path).read_bytes()).hexdigest()
+    if actual_prompts_sha != prompts_sha:
+        raise SystemExit(1)
+    identity = EvaluationRunIdentity.from_json(
+        Path(run_path).read_text(encoding="utf-8"),
+        expected_sha256=run_sha,
+        max_bytes=64 * 1048576,
+    )
+    if len(identity.dataset.items) != int(item_count_raw):
+        raise SystemExit(1)
+    p = identity.profile
+    if (
+        p.track != track
+        or p.backend != backend
+        or p.backend_version != backend_version
+        or p.dtype != dtype
+        or p.max_new_tokens != int(max_new_raw)
+        or p.max_model_len != int(max_len_raw)
+        or p.samples_per_item != int(samples_raw)
+    ):
+        raise SystemExit(1)
+except SystemExit:
+    raise
+except Exception:
+    raise SystemExit(1)
+PY
+}
+
 stage_pilot() {
     require_dir "BASE_MODEL_DIR" "$BASE_MODEL_DIR"
     require_dir "EDITED_MODEL_DIR" "$EDITED_MODEL_DIR"
@@ -512,37 +587,42 @@ stage_pilot() {
     printf '[Native] export-gsm8k (split=test, source_mode=%s) -> %s\n' "$GSM8K_SOURCE_MODE" "$gsm_jsonl"
     run_cli "${exp_args[@]}" >/dev/null
 
-    local git_commit
-    git_commit=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || printf '%040d' 0)
-    local prep_args=(
-        prepare-gsm8k
-        --mode pilot
-        --input-jsonl "$gsm_jsonl"
-        --output-dir "$pilot_dir"
-        --tokenizer "$BASE_MODEL_DIR"
-        --item-count "$ITEM_COUNT"
-        --samples-per-item "$SAMPLES_PER_ITEM"
-        --seed "$SEED"
-        --backend "$EFFECTIVE_BACKEND"
-        --backend-version "$EFFECTIVE_BACKEND_VERSION"
-        --dtype "$EFFECTIVE_DTYPE"
-        --max-new-tokens "$EFFECTIVE_MAX_NEW"
-        --max-model-len "$EFFECTIVE_MAX_LEN"
-        --track "$EFFECTIVE_PILOT_TRACK"
-        --git-commit "$git_commit"
-    )
-    if [[ "$ALLOW_UNPINNED_CHAT_TEMPLATE" == "1" ]]; then
-        prep_args+=(--allow-unpinned-chat-template)
-    fi
-    printf '[Native] prepare-gsm8k (mode=pilot, items=%s, samples=%s, track=%s, backend=%s@%s)\n' \
-        "$ITEM_COUNT" "$SAMPLES_PER_ITEM" "$EFFECTIVE_PILOT_TRACK" "$EFFECTIVE_BACKEND" "$EFFECTIVE_BACKEND_VERSION"
-    HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${prep_args[@]}" >/dev/null
-
     local pilot_rec="$pilot_dir/pilot_receipt.json"
     local budget_json="$pilot_dir/wp02a_budget_contract.json"
     local admission_json="$pilot_dir/admission_receipt.json"
     local pilot_summary_json="$pilot_dir/pilot_summary.json"
     local pilot_summary_md="$pilot_dir/pilot_summary.md"
+
+    if pilot_manifest_matches "$pilot_dir"; then
+        printf '[Native] Reusing verified frozen pilot manifest under %s (preserving completed checkpoints)\n' "$pilot_dir"
+    else
+        local git_commit
+        git_commit=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || printf '%040d' 0)
+        local prep_args=(
+            prepare-gsm8k
+            --mode pilot
+            --input-jsonl "$gsm_jsonl"
+            --output-dir "$pilot_dir"
+            --tokenizer "$BASE_MODEL_DIR"
+            --item-count "$ITEM_COUNT"
+            --samples-per-item "$SAMPLES_PER_ITEM"
+            --seed "$SEED"
+            --backend "$EFFECTIVE_BACKEND"
+            --backend-version "$EFFECTIVE_BACKEND_VERSION"
+            --dtype "$EFFECTIVE_DTYPE"
+            --max-new-tokens "$EFFECTIVE_MAX_NEW"
+            --max-model-len "$EFFECTIVE_MAX_LEN"
+            --track "$EFFECTIVE_PILOT_TRACK"
+            --git-commit "$git_commit"
+        )
+        if [[ "$ALLOW_UNPINNED_CHAT_TEMPLATE" == "1" ]]; then
+            prep_args+=(--allow-unpinned-chat-template)
+        fi
+        printf '[Native] prepare-gsm8k (mode=pilot, items=%s, samples=%s, track=%s, backend=%s@%s)\n' \
+            "$ITEM_COUNT" "$SAMPLES_PER_ITEM" "$EFFECTIVE_PILOT_TRACK" "$EFFECTIVE_BACKEND" "$EFFECTIVE_BACKEND_VERSION"
+        HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${prep_args[@]}" >/dev/null
+    fi
+
     local run_sha prompts_sha
     run_sha=$(read_json_field "$pilot_rec" "artifact.run_sha256")
     prompts_sha=$(read_json_field "$pilot_rec" "artifact.prompts_sha256")

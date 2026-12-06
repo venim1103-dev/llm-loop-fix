@@ -719,3 +719,58 @@ def test_generate_records_cli_integration(tmp_path, monkeypatch, capsys):
     assert captured_kwargs["expected_prompt_contexts"] == {"item-0": ((10, 11), True)}
     assert captured_kwargs["model_path"] == "/tmp/model"
 
+
+def test_profile_limits_admit_multimegabyte_32k_json_escaped_record(tmp_path):
+    """A realistic 32,768-token completion with LaTeX/Unicode escapes (>1 MiB JSON line) must succeed."""
+    item = EvaluationItem(
+        "gsm8k_test_0",
+        "openai/gsm8k:main/test",
+        SOURCE_GSM8K_REVISION,
+        "benchmark",
+        "What is 2 + 2?",
+        "4",
+        evaluator_id="source-mathqa-is-correct",
+    )
+    profile = _source_gsm8k_profile()
+    identity = EvaluationRunIdentity(DatasetManifest((item,)), profile, "e" * 40)
+    limits = BatchLimits.for_run(identity)
+    assert limits.max_line_bytes >= 34816 * 192
+
+    # 32,768 tokens with realistic LaTeX/Unicode math (JSON-escaped > 1.2 MiB with 32k token IDs).
+    verbose_text = ("\\frac{2×2}{1} → 4\n" * 32000) + "</think>\\boxed{4}"
+    token_ids = (248000,) * 32768
+    prompt_contexts = {item.item_id: ((10, 11, 12), True)}
+
+    class _FakeCompletion:
+        def __init__(self, idx: int):
+            self.index = idx
+            self.text = verbose_text
+            self.token_ids = token_ids
+            self.finish_reason = "length"
+            self.stop_reason = None
+
+    class _FakeOutput:
+        def __init__(self, request_id: str, prompt_token_ids: tuple[int, ...]):
+            self.request_id = request_id
+            self.prompt_token_ids = prompt_token_ids
+            self.outputs = (_FakeCompletion(0), _FakeCompletion(1))
+            self.finished = True
+
+    out_jsonl = tmp_path / "wp01_replay.jsonl"
+    summary = run_resumable_generation(
+        identity,
+        candidate_id="wp01_replay",
+        expected_prompt_contexts=prompt_contexts,
+        output_jsonl_path=out_jsonl,
+        backend_version=profile.backend_version,
+        limits=limits,
+        generate_batch_fn=lambda reqs, _kw: tuple(_FakeOutput(rid, pids) for _, rid, pids in reqs),
+        runtime_env_fn=lambda: {"device_name": "NVIDIA L4"},
+        peak_vram_fn=lambda: 4096,
+    )
+    assert summary.total_records == 2
+    first_line = out_jsonl.read_bytes().splitlines()[0]
+    assert len(first_line) > 1048576
+    loaded = load_generation_records_jsonl(out_jsonl, limits=limits)
+    assert len(loaded) == 2
+    assert len(loaded[0].generated_token_ids) == 32768

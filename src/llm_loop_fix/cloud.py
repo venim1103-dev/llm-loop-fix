@@ -51,7 +51,7 @@ _ALLOWED_SYNC_SUFFIXES: frozenset[str] = frozenset({".json", ".jsonl", ".md", ".
 _HEAVY_EXCLUDED_SUFFIXES: frozenset[str] = frozenset(
     {".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".gguf"}
 )
-_MAX_SYNC_FILE_BYTES = 64 * 1048576
+_MAX_SYNC_FILE_BYTES = 256 * 1048576
 _MAX_SYNC_FILES = 4096
 
 
