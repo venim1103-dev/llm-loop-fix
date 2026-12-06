@@ -242,43 +242,46 @@ force-push. A blocked push does not invalidate local work or authorize expansion
 
 ## Current State (2026-12-06)
 
-- WP00, WP01 (exact published-artifact replay), and the prospectively budgeted
-  **WP02a 16×2 MIT GSM8K strict-BF16 pilot** (`locally_reproduced`,
-  `source_reproduction_pilot_only`, `repair_acceptance_validated: false`) have
-  passed on live `NVIDIA L4` (`native:strict-bf16:vllm:0.34.0`, `bfloat16`,
-  `max_new_tokens=32768`, `math-verify@0.9.0`,
-  `run_sha256=0ddc2c678dfe738f9ecf68467e5d7033477b5c39fa4542c32090d25a62cd16ca`):
-  - `admit-runtime` passed for immutable base + exact WP01 `p50c` replay.
-  - Accuracy improved `15.625% (5/32) -> 56.25% (18/32)` (`+40.625 pp`; `13`
-    rescued, `0` regressed; `11/16` problems improved, `5` tied, `0` regressed);
-    32K cap hits dropped `84.375% (27/32) -> 6.25% (2/32)`; median length
-    dropped `32,768 -> 9,839.5` tokens; `wp01_replay` ran at `956.7 tok/s`
-    (`463.7 s`) with `CHUNK_SIZE=16`.
-  - Diagnostic finding for WP03/WP05: exact n-gram repetition flagged only
-    `12/32` (`37.5%`) of base samples vs. `27/32` (`84.4%`) real cap-hits, while
-    `3/5` `new_loop` flags on `wp01_replay` occurred on cleanly solved answers.
-- Live-hardware hardening on `main` closed Colab subprocess output streaming,
-  `--no-deps` editable install (preventing `torch` downgrade against `vllm`),
-  vLLM multimodal text-only guards, widened 32K JSONL `BatchLimits.for_run`
-  (`max_model_len * 192`), frozen pilot manifest reuse on resume, device-wide
-  VRAM sampling for vLLM v1 workers (`runner.py`), and `use_cache=False` +
-  `logits_to_keep=1` in `probe.py` (preventing 16.3 GiB `lm_head` logits OOM on
-  32K diagnostic sequences). The [advisory pilot][harness-pilot] remains
-  fixture-tested only; instruction-level controls still apply.
-- **Active critical path (WP05–WP07, GPU-gated):** execute the prospectively
-  budgeted WP05–WP07 automatic discovery, post-cast Frobenius norm-matched
-  causal controls, clean perplexity preservation, and independent confirmation
-  workflow on disjoint MIT GSM8K train splits via
-  `notebooks/colab_l4_a100_runner.ipynb` (`EXPERIMENT_WORKFLOW="discovery"`,
-  `strict-bf16`, `CHUNK_SIZE=16`, `ENFORCE_EAGER=False`) or locally on RTX A3000
-  via `scripts/run_wp07_discovery.sh`. Validated export
-  (`export_validated_checkpoint`) and CLI `run` remain disabled until empirical
-  confirmation passes.
-- **Decoupled external blockers:** MATH-500 (**WP02b**, missing explicit card
-  license / upstream competition rights) and IFEval (**WP02c**, NLTK `punkt_tab`
-  and `langdetect` rights / checker kwargs) do not block WP05–WP07 math
-  discovery. Full 1,319-item WP02a reproduction remains optional/separately
-  budgeted.
+- **Completed empirical milestones (`locally_reproduced`, `repair_acceptance_validated: false`,
+  `validated_export_enabled: false`; full provenance in
+  [wp02a-wp07-live-l4-evidence-20261206.json][live-evidence]):**
+  - **WP00 & WP01:** baseline CI/containers and exact BF16 published-artifact replay passed.
+  - **WP02a 16×2 MIT GSM8K strict-BF16 pilot** (`source_reproduction_pilot_only`,
+    `run_sha256=0ddc2c67...`, `native:strict-bf16:vllm:0.34.0`): `admit-runtime`
+    passed; accuracy rose `15.625% (5/32) -> 56.25% (18/32)` (`+40.625 pp`, `13`
+    rescued / `0` regressed); 32K cap hits fell `84.4% -> 6.25%` (`base` on
+    `NVIDIA L4`, `wp01_replay` on `NVIDIA A100-SXM4-40GB`).
+  - **WP05–WP07 automatic discovery round 1** (`wp07-gsm8k-discovery`, code
+    `e4cb760`, `15` `NVIDIA L4` arms in `18,105.0 s` / `5.03 h`, peak VRAM
+    `17,599.12 MiB`, `9` trial arms pruned reclaiming `14.64 GiB`):
+    - **WP05:** 32K probing ran OOM-free (`logits_to_keep=1`); unfiltered top-2
+      selected `layers.23.mlp.down_proj` + `layers.15.self_attn.o_proj`,
+      displacing `layers.19.mlp.down_proj` (#3, peak col `11=0.0896` — `4.6×`
+      any edited column and an exact matrix match to published `p50c`).
+    - **WP06 (passed specificity gate):** `overall_verdict=targeted_outperforms_controls`
+      across post-cast Frobenius norm-matched controls (`rel_err <= 1.2e-6`);
+      at `alpha=2.0` (`‖ΔW‖_F=0.6659`), `targeted_a2` reached `37.50%`
+      (`+31.25 pp`, `+10/-0`, clean PPL `0.9917×`) vs. `ctrl_dir_a2` `3.12%`
+      (`-3.12 pp`, PPL `1.0048×`) and `ctrl_col_a2` `12.50%` (`+6.25 pp`,
+      PPL `1.0203×`) — `+34.4 pp` and `+25.0 pp` margins.
+    - **WP07 (`overall_outcome: confirmation_no_patch`):** dev selected
+      `targeted_a2`; untouched confirmation gained `+21.875 pp` (`15.6% -> 37.5%`,
+      `+10/-3`, `CI=[-0.0189, +0.4564]`, `p=0.0618`) and clean corpus passed PPL
+      (`0.9917×`) & gained `+21.875 pp` (`34.4% -> 56.25%`, `+9/-2`), returning
+      principled `no_patch` under frozen gates. Forensics showed `0` wrong-answer
+      regressions: all `3` confirmation and `2` clean regressions were stochastic
+      32K cap-hits, and unmodified base itself hit 32K caps on `29/32` (`90.6%`)
+      clean items under `enable_thinking=True`.
+- **Active decision point (before any round-2 GPU budget):** keep
+  `export_validated_checkpoint` and CLI `run` disabled; decide whether to build
+  round-2 upgrades (`--target-family mlp_only` filter in `localize.py`/`cli.py`,
+  higher `alpha` grid, and a **fresh** disjoint `CONF_COUNT=32` confirmation
+  holdout without recycling round-1 confirmation items or relaxing frozen
+  thresholds). The [advisory pilot][harness-pilot] remains fixture-tested only;
+  instruction-level controls still apply.
+- **Decoupled external blockers:** MATH-500 (**WP02b**) and IFEval (**WP02c**)
+  remain blocked on third-party dataset/NLP resource rights and do not block
+  MIT GSM8K math discovery. Full 1,319-item WP02a reproduction remains optional.
 - Verified CPU test interpreter on this host: `.runs/wp00/cpu/bin/python`
   (Python 3.12, hash-locked CPU + `evaluation` + `dev` stack; no GPU present on
   this VM). Python `>=3.10`, locks, and ignored assets are unchanged. No
@@ -293,6 +296,7 @@ force-push. A blocked push does not invalidate local work or authorize expansion
 [design]: docs/DESIGN.md
 [plan]: docs/PLAN.md
 [queue]: docs/PLAN.md#4-immediate-implementation-queue
+[live-evidence]: docs/wp02a-wp07-live-l4-evidence-20261206.json
 [harness-pilot]: docs/PLAN.md#outcome-checkpoint-hook-pilot
 [review]: docs/REVIEW.md
 [deep-review]: docs/REVIEW.md#10-deep-project-and-architecture-review-2026-12-04
