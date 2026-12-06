@@ -1203,3 +1203,9 @@ def test_qwen35_conditional_generation_bf16_trial_materialization_and_drive_reco
     rebuilt_shard_sha = audit_safetensors(fresh_targeted / "model.safetensors")["file_sha256"]
     orig_shard_sha = audit_safetensors(targeted_dir / "model.safetensors")["file_sha256"]
     assert rebuilt_shard_sha == orig_shard_sha
+
+    from llm_loop_fix.probe import _probe_forward_kwargs
+
+    fwd_kw = _probe_forward_kwargs(reloaded)
+    assert fwd_kw.get("use_cache") is False
+    assert fwd_kw.get("logits_to_keep") == 1

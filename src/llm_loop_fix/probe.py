@@ -1,6 +1,7 @@
 """Contrastive activation and layer input probing via PyTorch forward hooks."""
 
 from dataclasses import dataclass, field
+import inspect
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 import torch
 import torch.nn as nn
@@ -257,6 +258,25 @@ def _explicit_analysis_slices(
     return slice(c_start, c_end), None
 
 
+def _probe_forward_kwargs(model: nn.Module) -> Dict[str, Any]:
+    """Return memory-saving forward kwargs (use_cache=False, logits_to_keep=1) when supported.
+
+    Hooked transformer layers and MLP down_proj inputs are unaffected because
+    logits_to_keep only slices the hidden states after the final layer norm
+    before lm_head, preventing 16+ GiB logit allocations on 32K-token sequences.
+    """
+    kwargs: Dict[str, Any] = {}
+    try:
+        params = inspect.signature(model.forward).parameters
+    except (TypeError, ValueError):
+        return kwargs
+    if "use_cache" in params:
+        kwargs["use_cache"] = False
+    if "logits_to_keep" in params:
+        kwargs["logits_to_keep"] = 1
+    return kwargs
+
+
 @torch.no_grad()
 def collect_contrastive_activations(
     model: nn.Module,
@@ -372,6 +392,7 @@ def collect_contrastive_activations(
             hooks.append(mod.register_forward_hook(make_proj_hook(name)))
 
         device = next(model.parameters()).device
+        fwd_kwargs = _probe_forward_kwargs(model)
 
         for input_index, (seq, p_len) in enumerate(paired_inputs):
             if capture_budget is not None and (tuple(seq.shape), seq.dtype) != input_metadata[input_index]:
@@ -398,7 +419,7 @@ def collect_contrastive_activations(
 
             expected_sequence_tokens = seq.numel()
             input_ids = seq.unsqueeze(0).to(device)
-            model(input_ids)
+            model(input_ids, **fwd_kwargs)
             if loop_slice is not None:
                 stats.num_looping_prompts += 1
             else:
@@ -671,6 +692,7 @@ def collect_recorded_contrastive_activations(
             hooks.append(mod.register_forward_hook(make_proj_hook(name)))
 
         device = next(model.parameters()).device
+        fwd_kwargs = _probe_forward_kwargs(model)
         use_item_balancing = prompt_balanced and balance_by == "item"
         for item_id, token_ids, clean_slices, loop_slices in prepared_items:
             current_layer_outputs.clear()
@@ -679,7 +701,9 @@ def collect_recorded_contrastive_activations(
             active_loops = loop_slices
             expected_sequence_tokens = len(token_ids)
             seq_tensor = torch.tensor(token_ids, dtype=torch.int64)
-            model(seq_tensor.unsqueeze(0).to(device))
+            model(seq_tensor.unsqueeze(0).to(device), **fwd_kwargs)
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
             if loop_slices:
                 stats.num_looping_prompts += 1
             else:

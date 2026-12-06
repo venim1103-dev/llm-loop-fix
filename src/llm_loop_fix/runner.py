@@ -191,7 +191,13 @@ def _default_peak_vram_bytes() -> int | None:
         import torch
 
         if torch.cuda.is_available():
-            return int(torch.cuda.max_memory_allocated())
+            alloc = int(torch.cuda.max_memory_allocated())
+            try:
+                free_b, total_b = torch.cuda.mem_get_info(0)
+                used_b = max(0, int(total_b) - int(free_b))
+                return max(alloc, used_b)
+            except Exception:
+                return alloc
     except Exception:
         return None
     return None
@@ -844,6 +850,14 @@ def run_resumable_generation(
     started = time.monotonic()
     newly_generated_items = 0
     newly_generated_tokens = 0
+    peak_vram_seen: int | None = None
+
+    def sample_peak_vram() -> int | None:
+        nonlocal peak_vram_seen
+        sample = vram_reader()
+        if isinstance(sample, int) and not isinstance(sample, bool):
+            peak_vram_seen = sample if peak_vram_seen is None else max(peak_vram_seen, sample)
+        return peak_vram_seen
 
     def emit_telemetry(status: str) -> None:
         if telem_path is None:
@@ -867,7 +881,7 @@ def run_resumable_generation(
             "total_generated_tokens": total_generated_tokens,
             "elapsed_seconds": round(elapsed, 6),
             "tokens_per_second": round(tps, 4) if tps is not None else None,
-            "peak_vram_bytes": vram_reader(),
+            "peak_vram_bytes": sample_peak_vram(),
             "runtime_env": runtime_env,
         }
         _write_atomic_json(telem_path, payload)
@@ -901,6 +915,7 @@ def run_resumable_generation(
                 for item in chunk
             )
             outputs = batch_fn(requests, dict(sampling_kwargs))
+            sample_peak_vram()
             if len(outputs) != len(requests):
                 raise ValueError("Generation backend returned a mismatched chunk size")
 
@@ -971,5 +986,5 @@ def run_resumable_generation(
         total_generated_tokens=total_generated_tokens,
         elapsed_seconds=round(elapsed, 6),
         tokens_per_second=round(tps, 4) if tps is not None else None,
-        peak_vram_bytes=vram_reader(),
+        peak_vram_bytes=sample_peak_vram(),
     )

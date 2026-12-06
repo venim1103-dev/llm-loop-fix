@@ -756,6 +756,7 @@ def test_profile_limits_admit_multimegabyte_32k_json_escaped_record(tmp_path):
             self.outputs = (_FakeCompletion(0), _FakeCompletion(1))
             self.finished = True
 
+    vram_samples = iter([8192, 16384, 4096, 0])
     out_jsonl = tmp_path / "wp01_replay.jsonl"
     summary = run_resumable_generation(
         identity,
@@ -766,9 +767,10 @@ def test_profile_limits_admit_multimegabyte_32k_json_escaped_record(tmp_path):
         limits=limits,
         generate_batch_fn=lambda reqs, _kw: tuple(_FakeOutput(rid, pids) for _, rid, pids in reqs),
         runtime_env_fn=lambda: {"device_name": "NVIDIA L4"},
-        peak_vram_fn=lambda: 4096,
+        peak_vram_fn=lambda: next(vram_samples, 0),
     )
     assert summary.total_records == 2
+    assert summary.peak_vram_bytes == 16384
     first_line = out_jsonl.read_bytes().splitlines()[0]
     assert len(first_line) > 1048576
     loaded = load_generation_records_jsonl(out_jsonl, limits=limits)

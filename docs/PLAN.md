@@ -1,24 +1,23 @@
 # Roadmap and Step-by-Step Execution Guide
 
-Revision: 2026-12-04 (deep review and decoupled WP02a live queue; historical
+Revision: 2026-12-06 (WP02a strict-BF16 pilot locally reproduced; active
+milestone advanced to WP05–WP07 automatic discovery & confirmation; historical
 receipts keep their original dates).
 
-**Execution state: bounded deep review complete, then stop.** The
-[2026-12-04 deep review][deep-review] audited all 11 source modules, 6 test
-suites, container/CI configs, JSON inventories, and project docs (findings
-R01–R08). No source code, locks, or experiment allowances changed in this
-review. A new explicit continuation should follow [section 4][live-queue],
-not renew old static-audit or preparation threads. Closed hard budgets and
-historical constraints are unchanged.
+**Execution state: WP02a pilot complete (`locally_reproduced`); WP05–WP07
+automatic discovery ready for GPU execution.** Follow [section 4][live-queue]
+for the active queue. Closed hard budgets and historical constraints remain
+unchanged.
 
-**Current milestone: WP02a matched math pilot and behavioral reproduction (MIT
-GSM8K via NGC vLLM + locked CPU grading).** WP00/WP01 pass their declared
-gates, including exact published-artifact replay. Substantial offline/recorded/
-toy infrastructure exists across WP02–WP09, but no matched behavioral
-reproduction, automatic discovery, or validated real-model repair has been
-completed locally. Independent selection/confirmation is absent; validated-
-repair export remains disabled. More source inventories are not a substitute
-for these research outcomes.
+**Current milestone: WP05–WP07 controlled automatic discovery, post-cast
+Frobenius norm-matched causal controls, clean preservation, and independent
+confirmation on disjoint MIT GSM8K train splits.** WP00, WP01 (exact published-
+artifact replay), and the prospectively budgeted WP02a 16×2 MIT GSM8K
+strict-BF16 pilot (`+40.6 pp` accuracy, `13` rescued / `0` regressed, cap hits
+`84.4% -> 6.25%` on NVIDIA L4; `repair_acceptance_validated: false`) pass their
+declared gates. Automatic discovery, causal-control verification, independent
+confirmation, and validated-repair export remain pending live GPU execution;
+`export_validated_checkpoint` and CLI `run` remain disabled.
 
 Start with the [live queue][live-queue], [2026-12-04 deep review][deep-review],
 and [AGENTS.md][agent-workflow]. Technical contracts remain in
@@ -73,14 +72,14 @@ Store local experiment products under the already ignored `.runs/<experiment_id>
 | --- | --- | --- | --- |
 | WP00 | Complete | None | Honest documentation, green focused tests, explicit CI/dependency policy, fresh CPU/CUDA image checks |
 | WP01 | Complete: exact artifact parity | Pinned upstream inputs; WP00 before integrating project code | Exact published-artifact replay report |
-| WP02a | In progress (active critical path): contracts offline-tested; NGC container GPU-smoked; MIT GSM8K preflighted; blocked on P0 scale caps (R01) & NGC Qwen3.5 runner/admission (R02) | WP01 for edited artifact | Configurable/streaming batch envelopes, NGC live Qwen3.5 EOS/MTP admission, resumable vLLM runner, bounded MIT GSM8K pilot, and matched GSM8K behavioral reproduction |
+| WP02a | Pilot complete (`locally_reproduced` 2026-12-06 on NVIDIA L4: `admit-runtime` passed, 16×2 MIT GSM8K `+40.6 pp` accuracy, `13` rescued / `0` regressed, cap hits `84.4% -> 6.25%`); full 1,319-item run optional | WP01 for edited artifact | Optional separately budgeted full 1,319-item matched GSM8K reproduction |
 | WP02b | Deferred on external rights: MATH-500 source inventory complete, missing explicit card license / competition-problem clearance | WP02a runtime/runner; explicit upstream rights decision | Rights-cleared MATH-500 admission and matched behavioral reproduction |
 | WP02c | Deferred on external rights: IFEval static checker inventory complete, blocked on NLTK `punkt_tab` / `langdetect` rights and checker kwargs | WP02a runtime/runner; NLP resource rights clearance | Rights-cleared official IFEval execution and cross-domain generalization report |
-| WP03 | In progress: declared-pattern health, exact periodic-block admission and negative controls offline-tested | WP02a's record/profile contracts | Shared independent health observations, scaled envelopes, and safe no-loop diagnosis |
+| WP03 | In progress: declared-pattern health, exact periodic-block admission and negative controls offline-tested; WP02a pilot showed 15/27 base cap-hits evaded exact n-gram detection | WP02a's record/profile contracts | Shared independent health observations, scaled envelopes, and safe no-loop diagnosis |
 | WP04 | In progress: frozen numerical lifecycle offline-tested | WP00, WP01's artifact contract | Validated proposal/materialization and exception-safe patch lifecycle |
-| WP05 | In progress: adapter contract, position semantics, and recorded probing offline-tested | WP02a, WP03 | Explicit text adapter (no arbitrary `ModuleList` fallback), problem-level balancing, bounded probing, measured real-model memory envelope |
-| WP06 | In progress: signed writer/control builders, stored-norm comparison and frozen construction offline-tested; post-cast norm matching & empirical controls absent | WP02a, WP05; WP04 before persistent edits | Post-cast Frobenius norm-matched controls, automatic-localization feasibility, and causal-control evidence |
-| WP07 | In progress: source-only grid/joins/outcomes/baseline reuse and legacy zero/finite-metric guards; selection/confirmation engine and clean corpus absent | WP02a, WP03, WP04, WP06 | Utility-aware selection, disjoint MIT train splits + clean non-math corpus, calibrated confirmation, abstention |
+| WP05 | Active critical path (offline-verified + 32K `logits_to_keep=1` OOM guard; live GPU diagnostic run next) | WP02a, WP03 | Real-model diagnostic activation probing and candidate localization on disjoint MIT GSM8K train split |
+| WP06 | Active critical path (post-cast Frobenius norm-matched controls offline-verified; live GPU causal-control run next) | WP02a, WP05; WP04 before persistent edits | Live GPU automatic-localization feasibility and causal-control evidence beating norm-matched random controls |
+| WP07 | Active critical path (disjoint train splits, 32-item MIT clean corpus, selection & calibrated confirmation engine offline-verified; live GPU run next) | WP02a, WP03, WP04, WP06 | Live GPU utility-aware selection, clean perplexity preservation, calibrated confirmation, or principled abstention |
 | WP08 | In progress: recorded-byte coverage/export fixtures; accepted-repair export disabled | WP04, WP07 | Strict provenance (closing legacy `validate_edit_manifest` gaps) and atomically validated export |
 | WP09 | Conditional follow-up: recorded-byte slices/application fixtures, not accepted repair distribution | WP08 | Bit-exact distributable patch and correct-base application |
 | WP10 | Conditional follow-up | WP07, WP08 | Second-model/domain generalization beyond the initial controls |
@@ -382,13 +381,15 @@ offline engineering increments are complete:
 
 No dependency locks or experiment allowances changed.
 
-**Verification boundary (2026-12-05):** Increments 1–9 (Dev PR 0 / #1 at
-`c73273f`), PR review & Codex hardening (Dev PR 1 / #2 at `bf86aaa`), and
-post-PR #2 GPU-readiness hardening (`Qwen3_5` text-tower shard mapping, Colab
-Drive reconnect shard rematerialization, real WP07 telemetry aggregation, and
-WP02a native pilot admission/budget/summary parity) pass full CPU CI; live GPU
-admission, WP02a pilot, and WP05–WP07 empirical confirmation remain pending GPU
-hardware execution.
+**Verification boundary (2026-12-06):** Increments 1–9 (Dev PR 0 / #1 at
+`c73273f`), PR review & Codex hardening (Dev PR 1 / #2 at `bf86aaa`),
+post-PR #2 GPU-readiness hardening, and live Colab NVIDIA L4 (`strict-bf16`,
+`vllm@0.34.0`, `torch@2.14.0`, `transformers@5.22.2`) runtime admission +
+WP02a 16×2 MIT GSM8K behavioral pilot (`locally_reproduced`,
+`repair_acceptance_validated: false`) have completed. WP05–WP07 automatic
+discovery, norm-matched causal controls, independent confirmation, and
+validated export remain pending GPU execution; `export_validated_checkpoint`
+and CLI `run` remain disabled.
 
 **Two-environment workflow (R06):** prepare frozen manifests via
 `prepare-gsm8k` and `prepare-clean-corpus`, verify the runtime via
@@ -403,21 +404,33 @@ and grade/select/confirm offline via `grade-records --envelope profile`,
 
 ### Active outcome and prioritized next slices
 
-The active research outcome is **WP02a: bounded matched base vs. published-edit
-behavioral reproduction on MIT-licensed `openai/gsm8k`**, executed via
-`notebooks/colab_l4_a100_runner.ipynb` (`strict-bf16` on Colab L4/A100) or
-`scripts/run_wp02a_pilot.sh` (local RTX A3000 + NGC vLLM). Execute the
-following slices in order rather than adding peripheral offline helpers or
-static audits:
+The active research outcome is now **WP05–WP07: controlled automatic
+localization, post-cast Frobenius norm-matched causal controls, clean
+preservation, and independent confirmation on disjoint MIT `openai/gsm8k`
+train splits** (following the completed 2026-12-06 WP02a `source_reproduction`
+pilot below), executed via `notebooks/colab_l4_a100_runner.ipynb`
+(`EXPERIMENT_WORKFLOW="discovery"`, `strict-bf16`, `CHUNK_SIZE=16`,
+`ENFORCE_EAGER=False` on Colab L4/A100) or `scripts/run_wp07_discovery.sh` on
+local RTX A3000.
+
+#### 2026-12-06 WP02a Strict-BF16 Pilot Receipt (`locally_reproduced`, `source_reproduction_pilot_only`)
+- **Experiment / Run / Budget:** `wp02a-gsm8k-pilot-16x2` | `run_sha256=0ddc2c678dfe738f9ecf68467e5d7033477b5c39fa4542c32090d25a62cd16ca` | `budget_contract_sha256=8cce384c16b752698841bd073c4964ef50403e4a19bcec7a375fe0ec76b86827`
+- **Runtime / Hardware:** `native:strict-bf16:vllm:0.34.0` on `NVIDIA L4` (`sm_89`, `bfloat16`, `max_new_tokens=32768`, `math-verify@0.9.0`, `admit-runtime` passed for immutable base + exact WP01 `p50c` replay; `repair_acceptance_validated: false`).
+- **Behavioral outcome (16 GSM8K `main/test` items × 2 samples = 32 paired samples, `not_comparable=0`):**
+  - Accuracy: `base 15.625% (5/32)` -> `wp01_replay 56.25% (18/32)` (**+40.625 pp**; `13` rescued, **`0` regressed**, `5` both correct, `14` both wrong; problem-level `11` improved, `5` tied, `0` regressed).
+  - 32,768-token cap hits: `84.375% (27/32)` -> `6.25% (2/32)` (`-78.125 pp`; all `13/13` rescued samples were base cap-hits).
+  - Usable boxed answer rate: `15.625% (5/32)` -> `90.625% (29/32)`; median generated tokens `32,768` -> `9,839.5` (mean delta `-14,981.4` tok/sample).
+  - Throughput & feasibility: `base` at `CHUNK_SIZE=4` (`3,740.3s`, `246.8 tok/s`, `923,045` tok); `wp01_replay` resumed at `CHUNK_SIZE=16` (`463.7s`, `956.7 tok/s`, `443,640` tok — 3.88× faster, ~10.6 h extrapolated for full 1,319-item `wp01_replay` arm on L4). Observed `peak_vram_bytes=0.0` exposed vLLM v1 worker-process VRAM reporting gap (fixed via `torch.cuda.mem_get_info` in `runner.py`).
+  - **WP03/WP05 diagnostic finding:** default exact n-gram repetition flagged only `12/32` (`37.5%`) of base samples vs. `27/32` (`84.4%`) real cap-hits (`15/27` non-exact/rambling/tail cap-hits missed), while `3/5` `new_loop` flags on `wp01_replay` occurred on cleanly solved answers (`2` rescued, `1` both_correct).
 
 | Priority | Slice | Specific gap & owning code | Observable evidence to advance |
 | --- | --- | --- | --- |
-| **P0-1** | **Scale batch, token, and file envelopes (R01)** — *merged & CI-verified* | `BatchLimits`, streaming JSONL, incremental SHA-256 diagnosis, `--envelope {strict,profile}`, and `--allow-gsm8k-projection-bridge` merged to `main` (`bf86aaa`). | Done offline (green GitHub Actions Python 3.10/3.12 CPU + packaging). |
-| **P0-2** | **Qwen3.5-0.8B runtime admission check & resumable vLLM runner (R02)** — *code merged & CI-verified; live GPU probe pending* | `runner.py` (`admit-runtime` / `generate-records`) wired into both `scripts/run_wp02a_pilot.sh` and `scripts/run_native_gpu.sh` (`strict-bf16`); live GPU execution against `Qwen/Qwen3.5-0.8B` + WP01 replay not yet run. | Run `llm-loop-fix admit-runtime` on Colab L4/A100 or RTX A3000 and record a passing `admission_receipt.json` confirming live EOS IDs (`248046`/`248044`), `<think>\n` framing, BF16 dtypes, and 15-MTP parity. |
-| **P0-3** | **WP02a bounded MIT GSM8K pilot (R03)** — *CLI + notebook + runner merged; live GPU pilot pending* | `stage-wp01`, `export-gsm8k`, `prepare-gsm8k --mode pilot`, `write-pilot-budget`, `summarize-pilot`, and `render-report` wired end-to-end; zero real-model runs executed yet. | Under a prospectively recorded `wp02a_budget_contract.json`, run 16–32 GSM8K test problems (`samples_per_item=2`) on immutable base vs. WP01 replay; record `pilot_summary.json` (VRAM, tokens/s, wall time, cap-hit share, accuracy delta, and 1,319-item extrapolation). |
-| **P1-1** | **WP02a full GSM8K reproduction** | Full 1,319-item (`2,638` samples/arm) comparison under frozen `source_reproduction` if P0-3 confirms hardware feasibility. | Complete paired GSM8K reproduction report with discrepancies vs. `source_reported` metrics and exact uncertainty. |
-| **P1-2** | **Unify legacy & recorded pipelines (R04)** — *merged & CI-verified* | Legacy `diagnose` emits `DeprecationWarning`; `probe.py`, `localize.py`, `verify.py`, and `manifest.py` (including real BF16 `Qwen3_5ForConditionalGeneration` shard mapping) merged and tested offline. | Done offline (green GitHub Actions `pytest`). |
-| **P1-3** | **Norm-matched controls & WP07 selection/confirmation engine (R05)** — *engine + 32-item MIT clean corpus merged; live GPU discovery/confirmation pending* | Post-cast Frobenius norm-matched controls (`localize.py`), norm-certified control auditing & `build_trial_candidate_grid` (`verify.py`), pure-Python selection & calibrated Studentized-t/permutation confirmation (`selection.py`), 32-item MIT clean preservation corpus (`prepare.py`), and Drive-resumable runners merged; real-model discovery/confirmation runs remain pending GPU execution. | Run prospectively budgeted WP05–WP07 discovery + confirmation on Colab L4/A100 or RTX A3000 and record `wp07_discovery_summary.json` + `confirmation_report.json`. |
+| **P0-1** | **Scale batch, token, and file envelopes (R01)** — *merged, CI & live L4 verified* | `BatchLimits` (widened to `max_model_len * 192` after live 32K JSON-escaped record >1 MiB), streaming JSONL, incremental SHA-256 diagnosis, `--envelope {strict,profile}`, and `--allow-gsm8k-projection-bridge` verified on live L4 32K run (`59fbc71`). | Done. |
+| **P0-2** | **Qwen3.5-0.8B runtime admission check & resumable vLLM runner (R02)** — *live L4 verified* | `admit-runtime` passed on live `NVIDIA L4` (`vllm@0.34.0`, `bfloat16`) verifying exact 15-MTP parity, BF16 target dtypes, pinned Qwen3.5 `<think>` chat template, and live EOS behavior; resumable `generate-records` completed both arms with Drive checkpoint recovery. | Done. |
+| **P0-3** | **WP02a bounded MIT GSM8K pilot (R03)** — *locally reproduced (2026-12-06)* | Prospectively budgeted 16×2 strict-BF16 pilot (`run_sha256=0ddc2c67...`) completed on NVIDIA L4 (`+40.6 pp` accuracy, `13` rescued / `0` regressed, cap hits `84.4% -> 6.25%`); `repair_acceptance_validated: false`. | Done (pilot gate met; full 1,319-item run remains optional/separately budgeted). |
+| **P1-1** | **WP02a full GSM8K reproduction** *(optional follow-up)* | Full 1,319-item (`2,638` samples/arm) comparison under frozen `source_reproduction` (~10.6 h candidate + ~22 h base at `CHUNK_SIZE=16` on L4, or faster on A100/H100) if separately budgeted. | Complete paired GSM8K reproduction report with discrepancies vs. `source_reported` metrics and exact uncertainty. |
+| **P1-2** | **Unify legacy & recorded pipelines (R04)** — *merged & CI-verified; 32K OOM guard added* | `probe.py` (`use_cache=False`, `logits_to_keep=1` preventing 16.3 GiB `lm_head` OOM on 32K traces), `localize.py`, `verify.py`, and `manifest.py` merged and tested offline. | Done offline (green GitHub Actions `pytest`). |
+| **P1-3** | **Norm-matched controls & WP07 selection/confirmation engine (R05)** — *active critical path (live GPU run next)* | Post-cast Frobenius norm-matched controls (`localize.py`), norm-certified control auditing & `build_trial_candidate_grid` (`verify.py`), pure-Python selection & calibrated Studentized-t/permutation confirmation (`selection.py`), 32-item MIT clean preservation corpus (`prepare.py`), and Drive-resumable runners ready; live GPU discovery/confirmation not yet run. Note WP02a finding that 15/27 base cap-hits evaded exact n-gram detection. | Run prospectively budgeted WP05–WP07 discovery + confirmation on Colab L4/A100 (`EXPERIMENT_WORKFLOW="discovery"`) or RTX A3000 and record `wp07_discovery_summary.json` + `causal_controls_report.json` + `confirmation_report.json`. |
 | **P2** | **Legacy manifest invariants & maintenance (R07, R08)** — *merged & CI-verified* | Hardened `validate_edit_manifest` and `docs/PLAN_HISTORY.md` archive merged to `main`. | Done offline (green GitHub Actions `pytest`). |
 
 **Recent completed offline increments (retained):**
