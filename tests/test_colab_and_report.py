@@ -658,6 +658,7 @@ def test_colab_notebook_nbformat_ast_hygiene_and_cli_flag_parity():
     assert nb["nbformat"] == 4
     assert isinstance(nb["nbformat_minor"], int) and nb["nbformat_minor"] >= 0
     assert nb["metadata"].get("accelerator") == "GPU"
+    assert nb["metadata"].get("colab", {}).get("gpuType") == "G4"
 
     cells = nb["cells"]
     assert len(cells) >= 6
