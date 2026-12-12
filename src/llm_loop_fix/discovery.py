@@ -42,7 +42,7 @@ DISCOVERY_TARGET_FAMILIES = ("all", "mlp_only", "attn_only")
 DISCOVERY_MATRIX_SCORES = ("all_pos_sum", "top_k_sum")
 DISCOVERY_COLUMN_SCORES = ("contrastive_delta", "loop_excess")
 DISCOVERY_CONTRASTIVE_MODES = ("pooled", "paired_onset")
-DISCOVERY_CONTROLS_SCOPES = ("all_alphas", "selected_only")
+DISCOVERY_CONTROLS_SCOPES = ("all_alphas", "selected_only", "skip")
 DISCOVERY_CLEAN_PROFILES = ("v1_thinking", "v2_greedy_nothink")
 _APPROX_CHECKPOINT_GIB = 1.6
 
@@ -108,12 +108,13 @@ class DiscoveryBudgetContract:
     contrastive_mode: Literal["pooled", "paired_onset"] = "pooled"
     onset_window: int = 512
     exclude_cap_hit_from_clean: bool = False
-    controls_scope: Literal["all_alphas", "selected_only"] = "all_alphas"
+    controls_scope: Literal["all_alphas", "selected_only", "skip"] = "all_alphas"
     clean_profile: Literal["v1_thinking", "v2_greedy_nothink"] = "v1_thinking"
     max_dev_usability_regressions: int = 0
     max_confirmation_usability_regressions: int = 0
     max_clean_correctness_regressions: int = 0
     max_clean_usability_regressions: int = 0
+    max_clean_net_usability_drop: int | None = None
     min_clean_net_accuracy_gain: float | None = None
     runtime_label: str | None = None
     repair_acceptance_validated: bool = False
@@ -145,12 +146,13 @@ def write_wp07_budget_contract(
     contrastive_mode: Literal["pooled", "paired_onset"] = "pooled",
     onset_window: int = 512,
     exclude_cap_hit_from_clean: bool = False,
-    controls_scope: Literal["all_alphas", "selected_only"] = "all_alphas",
+    controls_scope: Literal["all_alphas", "selected_only", "skip"] = "all_alphas",
     clean_profile: Literal["v1_thinking", "v2_greedy_nothink"] = "v1_thinking",
     max_dev_usability_regressions: int = 0,
     max_confirmation_usability_regressions: int = 0,
     max_clean_correctness_regressions: int = 0,
     max_clean_usability_regressions: int = 0,
+    max_clean_net_usability_drop: int | None = None,
     min_clean_net_accuracy_gain: float | None = None,
     include_norm_matched_controls: bool = True,
     control_seed: int = 0,
@@ -199,6 +201,9 @@ def write_wp07_budget_contract(
         raise ValueError("max_clean_correctness_regressions must be a nonnegative integer")
     if type(max_clean_usability_regressions) is not int or max_clean_usability_regressions < 0:
         raise ValueError("max_clean_usability_regressions must be a nonnegative integer")
+    if max_clean_net_usability_drop is not None:
+        if type(max_clean_net_usability_drop) is not int or max_clean_net_usability_drop < 0:
+            raise ValueError("max_clean_net_usability_drop must be a nonnegative integer")
     if min_clean_net_accuracy_gain is not None:
         if not _is_plain_finite(min_clean_net_accuracy_gain) or not -1.0 <= float(min_clean_net_accuracy_gain) <= 1.0:
             raise ValueError("min_clean_net_accuracy_gain must be finite and in [-1.0, 1.0]")
@@ -292,7 +297,8 @@ def write_wp07_budget_contract(
     if conf_n < 16:
         raise ValueError("Confirmation split requires at least 16 problems for calibrated WP07 confirmation")
 
-    arms_per_alpha = 3 if include_norm_matched_controls else 1
+    effective_include_controls = include_norm_matched_controls and controls_scope != "skip"
+    arms_per_alpha = 3 if effective_include_controls else 1
     planned_trial_arms = len(ordered_alphas) * arms_per_alpha
     est_peak_gib = round(planned_trial_arms * _APPROX_CHECKPOINT_GIB, 2)
 
@@ -328,8 +334,9 @@ def write_wp07_budget_contract(
         max_confirmation_usability_regressions=max_confirmation_usability_regressions,
         max_clean_correctness_regressions=max_clean_correctness_regressions,
         max_clean_usability_regressions=max_clean_usability_regressions,
+        max_clean_net_usability_drop=max_clean_net_usability_drop,
         min_clean_net_accuracy_gain=min_clean_net_accuracy_gain,
-        include_norm_matched_controls=include_norm_matched_controls,
+        include_norm_matched_controls=effective_include_controls,
         control_seed=control_seed,
         planned_trial_arms=planned_trial_arms,
         cleanup_policy=cleanup_policy,
@@ -1145,6 +1152,7 @@ def summarize_wp07_discovery(
         "max_confirmation_usability_regressions": int(budget.get("max_confirmation_usability_regressions", 0)),
         "max_clean_correctness_regressions": int(budget.get("max_clean_correctness_regressions", 0)),
         "max_clean_usability_regressions": int(budget.get("max_clean_usability_regressions", 0)),
+        "max_clean_net_usability_drop": budget.get("max_clean_net_usability_drop"),
         "min_clean_net_accuracy_gain": budget.get("min_clean_net_accuracy_gain"),
         "localization_outcome": loc_outcome,
         "localization_abstention_reason": loc_abstain,

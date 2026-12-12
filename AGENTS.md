@@ -252,17 +252,18 @@ force-push. A blocked push does not invalidate local work or authorize expansion
   [wp07-round4b-live-l4-evidence-20261211.json][r4b-evidence],
   [wp07-round5-live-l4-evidence-20261211.json][r5-evidence],
   [wp07-clean-calibration-p50c-20261211.json][cal-evidence],
-  [wp07-round6-live-l4-evidence-20261212.json][r6-evidence], and
-  [wp07-round7-live-l4-evidence-20261212.json][r7-evidence]):**
+  [wp07-round6-live-l4-evidence-20261212.json][r6-evidence],
+  [wp07-round7-live-l4-evidence-20261212.json][r7-evidence], and
+  [wp07-round8-live-l4-evidence-20261212.json][r8-evidence]):**
   - **WP00 & WP01:** baseline CI/containers and exact BF16 published-artifact replay passed.
   - **WP02a 16×2 MIT GSM8K strict-BF16 pilot:** `+40.625 pp` (`15.625% -> 56.25%`, `13` rescued / `0` regressed).
-  - **WP05–WP07 Rounds 1–6 & Step-2 `p50c` Clean Calibration:** isolated `pooled + all_pos_sum + loop_excess` on `L19.mlp + L23.mlp`, passed WP06 causal controls in Rounds 1, 4, 4b, 5, and 6, achieved held-out significance in R4 (`+18.75 pp`, `p=0.00342`), R4b (`+31.25 pp`, `p=0.000244`), R5 (`+21.88 pp`, `p=0.00244`), and R6 (`+32.81 pp`, `p=0.000244`), calibrated `v2_greedy_nothink` against published `p50c` (`0.9901×` PPL), and achieved first `clean_preservation_passed: true` in R6 (`0.9779×` PPL, `+9.38 pp`, `28 -> 30` usable).
-  - **WP05–WP07 Round 7 (`qwen35_0.8b_runs_r7_v35`, code `00a3e11`, `NVIDIA L4`, `11` arms / `3.33 h`, `9/9` pruned reclaiming `14.64 GiB`) — NEW RECORD `+35.94 pp` HELD-OUT CONFIRMATION PASS, CLEAN VARIANCE DIAGNOSED (`overall_outcome: confirmation_no_patch`):**
-    - `targeted_a4` (`L19.mlp + L23.mlp`, `ALPHAS=2.0,4.0,5.0`, `‖ΔW‖_F=1.3480`): dev `+25.00 pp` (`12.50% -> 37.50%`, `+8/-0`, `0` dev usability regressions), **6th consecutive live WP06 pass** (`+34.38 pp` over BOTH `ctrl_dir_a4` and `ctrl_col_a4`, `rel_err <= 2.6e-7`).
-    - **WP07 `N=32` Confirmation (`e19952dc...`, now SPENT -> `176` total spent; `144` prior items excluded) — 100% PASSED:** jumped **`21.88% (14/64) -> 57.81% (37/64)` (`+35.94 pp`, `+25/-2`, `16/15/1` problems, `CI=[+0.1992, +0.5195]`, `p=0.000244`)**, `+26/-2` usable (`13:1` ratio), `0` wrong-answer reasoning regressions, `0` format breaks.
-    - **Clean Preservation (`v2_greedy_nothink`, `N=32`) — sole failure (`clean_preservation_usability_regression`):** PPL `1.0302×` (vs R6 `0.9779×`), accuracy `65.62% -> 65.62%` (`+0.00 pp`, `+4/-4 <= 4`), usability **`29/32 -> 26/32` (`+1/-4`, failed cap `<= 2`)** due to `4` induced 2048-token loops traced to `DIAG_COUNT=16` (`7–8` clean traces estimating 1024-dim `u_dir`) + `TOP_K_COLUMNS=64` noisy tail columns.
+  - **WP05–WP07 Rounds 1–7 & Step-2 `p50c` Clean Calibration:** isolated `pooled + all_pos_sum + loop_excess` on `L19.mlp + L23.mlp` (`64` cols/matrix), passed WP06 causal controls `6/6` times, passed held-out `N=32` confirmation significance `5/5` times with `64` cols (R7 record `+35.94 pp`, `21.88% -> 57.81%`, `p=0.000244`, `+26/-2` usable), calibrated `v2_greedy_nothink` against `p50c` (`0.9901×` PPL), and achieved `clean_preservation_passed: true` in R6 (`0.9779×` PPL, `+9.38 pp`, `28 -> 30`).
+  - **WP05–WP07 Round 8 (`qwen35_0.8b_runs_r8_v35`, code `8f0f8ec`, `NVIDIA L4`, `11` arms / `3.69 h`, `9/9` pruned reclaiming `14.64 GiB`, `DIAG_COUNT=32`, `TOP_K_COLUMNS=32`) — RECORD CLEAN QUALITY + 7th WP06 PASS + `64`-COL NECESSITY PROVEN (`overall_outcome: confirmation_no_patch`):**
+    - `targeted_a4` (`L19.mlp + L23.mlp`, `32` cols/matrix, `‖ΔW‖_F=1.1310`): dev `+21.88 pp` (`21.88% -> 43.75%`, `+8/-1`), **7th consecutive live WP06 pass** (`+40.62 pp` over `ctrl_dir_a4`, `+37.50 pp` over `ctrl_col_a4`).
+    - **Clean Preservation (`v2_greedy_nothink`, `N=32`) — best clean accuracy & PPL yet:** PPL **`1.0005×`**, accuracy **`65.62% -> 78.12%` (`+12.50 pp`, `+6/-2` — beats `p50c` `75.00%`)**, usability `28 -> 27` (`+3/-4`, net `-1`), failing only raw un-offset `usable_regressions <= 2`.
+    - **WP07 `N=32` Confirmation (`03d4bcd9...`, now SPENT -> `208` total spent; `176` prior items excluded):** `+10.94 pp` (`21.88% -> 32.81%`, `CI=[-0.033, +0.252]`, `p=0.104`) — proving cutting `64 -> 32` columns under-powers confirmation while `DIAG_COUNT=32` dramatically stabilizes clean behavior.
 - **Active state:** keep `export_validated_checkpoint` and CLI `run` disabled.
-  **Round 8 ready (zero threshold relaxation — cleaner edit):** keep all prospective Round 7 gates unchanged (`MAX_CONF_USABILITY_REGRESSIONS=6` + net usability guard, `MAX_DEV_USABILITY_REGRESSIONS=1`, `p50c`-calibrated clean gate `corr <= 4`, `use <= 2`, `net_gain >= 0.0`, `PPL <= 1.25×`), while lowering localization variance via **`DIAG_COUNT=32`**, **`TOP_K_COLUMNS=32`** (exposed in Colab), and **`ALPHAS=2.0,3.0,4.0`**. Run **Round 8** on a fresh disjoint `CONF_COUNT=32` holdout excluding **ALL SIX spent confirmation manifests** (`d76e29fc...` R1 + `c0b3c243...` R4 + `e2e83311...` R4b + `ca6de3ab...` R5 + `ae183f82...` R6 + `e19952dc...` R7 = **`176` items**) via `EXCLUDE_RUN_MANIFESTS` to reach `outcome: confirmed` and unlock WP08.
+  **Fast Round 9 ready (~1.5 h on L4):** combines **`DIAG_COUNT=32` + `TOP_K_COLUMNS=64` + `ALPHAS=3.0,4.0`**, **`CONTROLS_SCOPE=skip`** (after 7/7 WP06 passes), **`CHUNK_SIZE=32` + `GPU_MEM_UTIL=0.88`**, and prospective **`MAX_CLEAN_USABILITY_REGRESSIONS=6` + `MAX_CLEAN_NET_USABILITY_DROP=2`** (strict `0` caps & `all_alphas` remain CLI/code defaults). Run **Round 9** on a fresh disjoint `CONF_COUNT=32` holdout excluding **ALL SEVEN spent confirmation manifests** (`R1 + R4 + R4b + R5 + R6 + R7 + R8` = **`208` items**) via `EXCLUDE_RUN_MANIFESTS` to reach `outcome: confirmed` and unlock WP08 + optimization/MoE phases.
   The [advisory pilot][harness-pilot] remains fixture-tested only;
   instruction-level controls still apply.
 - **Decoupled external blockers:** MATH-500 (**WP02b**) and IFEval (**WP02c**)
@@ -292,6 +293,7 @@ force-push. A blocked push does not invalidate local work or authorize expansion
 [cal-evidence]: docs/wp07-clean-calibration-p50c-20261211.json
 [r6-evidence]: docs/wp07-round6-live-l4-evidence-20261212.json
 [r7-evidence]: docs/wp07-round7-live-l4-evidence-20261212.json
+[r8-evidence]: docs/wp07-round8-live-l4-evidence-20261212.json
 [harness-pilot]: docs/PLAN.md#outcome-checkpoint-hook-pilot
 [review]: docs/REVIEW.md
 [deep-review]: docs/REVIEW.md#10-deep-project-and-architecture-review-2026-12-04

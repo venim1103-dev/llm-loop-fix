@@ -1361,6 +1361,42 @@ def test_budget_contract_and_causal_controls_selected_only_mode(tmp_path: Path, 
     assert summary["controls_scope"] == "selected_only"
     assert summary["causal_control_verdict"] == "targeted_outperforms_controls"
 
+    # Verify controls_scope=skip plans targeted-only arms and records max_clean_net_usability_drop.
+    skip_budget_json = tmp_path / "budget_skip.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "llm-loop-fix",
+            "write-discovery-budget",
+            "--train-splits-receipt",
+            str(splits_dir / "splits_receipt.json"),
+            "--clean-corpus-receipt",
+            str(clean_rec),
+            "--export-receipt",
+            str(export_rec),
+            "--output-json",
+            str(skip_budget_json),
+            "--runtime-label",
+            "native:strict-bf16:vllm:0.35.0",
+            "--alphas",
+            "3.0,4.0",
+            "--controls-scope",
+            "skip",
+            "--max-clean-usability-regressions",
+            "6",
+            "--max-clean-net-usability-drop",
+            "2",
+        ],
+    )
+    cli.main()
+    skip_payload = json.loads(capsys.readouterr().out)
+    assert skip_payload["controls_scope"] == "skip"
+    assert skip_payload["include_norm_matched_controls"] is False
+    assert skip_payload["planned_trial_arms"] == 2
+    assert skip_payload["max_clean_usability_regressions"] == 6
+    assert skip_payload["max_clean_net_usability_drop"] == 2
+
 
 def test_probe_paired_onset_matches_adjacent_windows_and_truncates_forward_pass():
     from dataclasses import replace as dc_replace

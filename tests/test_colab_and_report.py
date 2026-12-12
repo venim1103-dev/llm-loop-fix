@@ -699,7 +699,7 @@ def test_colab_notebook_nbformat_ast_hygiene_and_cli_flag_parity():
     assert "subprocess.run(" not in all_source
     assert "DIAG_COUNT = 32" in all_source
     assert "TOP_K_MATRICES" in all_source
-    assert "TOP_K_COLUMNS = 32" in all_source
+    assert "TOP_K_COLUMNS = 64" in all_source
     assert '"TOP_K_COLUMNS": str(TOP_K_COLUMNS)' in all_source
     assert "TARGET_FAMILY" in all_source
     assert 'MATRIX_SCORE = "all_pos_sum"' in all_source
@@ -707,14 +707,18 @@ def test_colab_notebook_nbformat_ast_hygiene_and_cli_flag_parity():
     assert 'CONTRASTIVE_MODE = "pooled"' in all_source
     assert "ONSET_WINDOW" in all_source
     assert "EXCLUDE_CAP_HIT_CLEAN = False" in all_source
-    assert 'ALPHAS = "2.0,3.0,4.0"' in all_source
-    assert 'CONTROLS_SCOPE = "selected_only"' in all_source
+    assert 'ALPHAS = "3.0,4.0"' in all_source
+    assert 'CONTROLS_SCOPE = "skip"' in all_source
     assert 'CLEAN_PROFILE = "v2_greedy_nothink"' in all_source
     assert "MAX_DEV_USABILITY_REGRESSIONS = 1" in all_source
     assert "MAX_CONF_USABILITY_REGRESSIONS = 6" in all_source
     assert "MAX_CLEAN_CORRECTNESS_REGRESSIONS = 4" in all_source
-    assert "MAX_CLEAN_USABILITY_REGRESSIONS = 2" in all_source
+    assert "MAX_CLEAN_USABILITY_REGRESSIONS = 6" in all_source
+    assert 'MAX_CLEAN_NET_USABILITY_DROP = "2"' in all_source
+    assert '"MAX_CLEAN_NET_USABILITY_DROP": str(MAX_CLEAN_NET_USABILITY_DROP)' in all_source
     assert 'MIN_CLEAN_NET_ACCURACY_GAIN = "0.0"' in all_source
+    assert "GPU_MEM_UTIL = 0.88" in all_source
+    assert "CHUNK_SIZE = 32" in all_source
     assert "EXCLUDE_RUN_MANIFESTS" in all_source
     assert '"calibrate-clean"' in all_source
     assert "clean_calibration_report.html" in all_source

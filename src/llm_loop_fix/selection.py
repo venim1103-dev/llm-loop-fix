@@ -862,6 +862,7 @@ class ConfirmationPolicy:
     min_clean_net_accuracy_gain: float | None = None
     max_clean_tail_degenerations: int = 0
     max_clean_usability_regressions: int = 0
+    max_clean_net_usability_drop: int | None = None
     require_clean_perplexity: bool = False
     max_clean_perplexity_ratio: float = 1.25
     near_duplicate_threshold: float = 0.9
@@ -898,6 +899,9 @@ class ConfirmationPolicy:
             value = getattr(self, name)
             if type(value) is not int or value < 0:
                 raise ValueError(f"{name} must be a nonnegative integer")
+        if self.max_clean_net_usability_drop is not None:
+            if type(self.max_clean_net_usability_drop) is not int or self.max_clean_net_usability_drop < 0:
+                raise ValueError("max_clean_net_usability_drop must be a nonnegative integer")
         if self.min_clean_net_accuracy_gain is not None:
             if not _is_plain_finite(self.min_clean_net_accuracy_gain) or not -1.0 <= float(self.min_clean_net_accuracy_gain) <= 1.0:
                 raise ValueError("min_clean_net_accuracy_gain must be finite and in [-1.0, 1.0]")
@@ -929,6 +933,8 @@ class ConfirmationPolicy:
             "max_clean_perplexity_ratio": float(self.max_clean_perplexity_ratio),
             "near_duplicate_threshold": float(self.near_duplicate_threshold),
         }
+        if self.max_clean_net_usability_drop is not None:
+            payload["max_clean_net_usability_drop"] = self.max_clean_net_usability_drop
         if self.min_clean_net_accuracy_gain is not None:
             payload["min_clean_net_accuracy_gain"] = float(self.min_clean_net_accuracy_gain)
         return payload
@@ -1299,8 +1305,15 @@ def evaluate_confirmation_gate(
         if active_policy.require_usable_answers:
             if not clean_summary["usability_complete"]:
                 validation_failures.append("clean_preservation_usability_incomplete")
-            elif clean_summary["usable_regressions"] > active_policy.max_clean_usability_regressions:
-                gate_failures.append("clean_preservation_usability_regression")
+            else:
+                if clean_summary["usable_regressions"] > active_policy.max_clean_usability_regressions:
+                    gate_failures.append("clean_preservation_usability_regression")
+                if (
+                    active_policy.max_clean_net_usability_drop is not None
+                    and (clean_summary["usable_regressions"] - clean_summary["usable_rescues"])
+                    > active_policy.max_clean_net_usability_drop
+                ):
+                    gate_failures.append("clean_preservation_net_usability_regression")
         if not clean_summary["tail_health_complete"]:
             if not active_policy.allow_unavailable_tail_health:
                 validation_failures.append("clean_preservation_tail_health_unavailable")

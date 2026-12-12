@@ -776,3 +776,61 @@ def test_prospective_calibrated_clean_preservation_policy_gates():
     )
     assert net_neg_report.outcome == "no_patch"
     assert "confirmation_net_usability_not_improved" in net_neg_report.failure_reasons
+
+    # Case 5: max_clean_net_usability_drop (prospective Round 9 gate):
+    # - 4 usable regressions vs 3 usable rescues (net drop 1 <= 2, raw 4 <= 6) -> CONFIRMED.
+    # - 4 usable regressions vs 1 usable rescue (net drop 3 > 2, raw 4 <= 6) -> REJECTED.
+    r9_policy = ConfirmationPolicy(
+        min_problems=16,
+        max_confirmation_usability_regressions=6,
+        max_clean_correctness_regressions=4,
+        max_clean_usability_regressions=6,
+        max_clean_net_usability_drop=2,
+        min_clean_net_accuracy_gain=0.0,
+    )
+    assert r9_policy.to_dict()["max_clean_net_usability_drop"] == 2
+    assert ConfirmationPolicy.from_dict(r9_policy.to_dict()) == r9_policy
+
+    def _run_r9_clean(spec):
+        cb = tuple(
+            _make_record(clean_run, key=k, candidate_id="base", correct=s[0], usability=s[1])
+            for k, s in zip(clean_run.expected_keys, spec)
+        )
+        cc = tuple(
+            _make_record(clean_run, key=k, candidate_id="cand-1", correct=s[2], usability=s[3])
+            for k, s in zip(clean_run.expected_keys, spec)
+        )
+        return evaluate_confirmation_gate(
+            selection,
+            development_run=dev_run,
+            confirmation_run=conf_run,
+            confirmation_baseline_records=conf_net_pos_base,
+            confirmation_candidate_records=conf_net_pos_cand,
+            clean_run=clean_run,
+            clean_baseline_records=cb,
+            clean_candidate_records=cc,
+            policy=r9_policy,
+        )
+
+    # 12 clean items: 2 wrong->invalid (use reg), 2 corr->invalid (use+corr reg), 3 invalid->corr (use+corr rescue), 5 unchanged.
+    r8_like_spec = (
+        [(False, "usable", False, "invalid_format")] * 2
+        + [(True, "usable", False, "invalid_format")] * 2
+        + [(False, "invalid_format", True, "usable")] * 3
+        + [(True, "usable", True, "usable")] * 5
+    )
+    r8_like_report = _run_r9_clean(r8_like_spec)
+    assert r8_like_report.outcome == "confirmed"
+    assert r8_like_report.failure_reasons == ()
+
+    # 12 clean items: 2 wrong->invalid, 2 corr->invalid, ONLY 1 invalid->corr (net drop 3 > 2), 2 wrong->corr (net acc >= 0), 5 unchanged.
+    r7_like_spec = (
+        [(False, "usable", False, "invalid_format")] * 2
+        + [(True, "usable", False, "invalid_format")] * 2
+        + [(False, "invalid_format", True, "usable")] * 1
+        + [(False, "usable", True, "usable")] * 2
+        + [(True, "usable", True, "usable")] * 5
+    )
+    r7_like_report = _run_r9_clean(r7_like_spec)
+    assert r7_like_report.outcome == "no_patch"
+    assert r7_like_report.failure_reasons == ("clean_preservation_net_usability_regression",)

@@ -37,6 +37,7 @@ MAX_DEV_USABILITY_REGRESSIONS=${MAX_DEV_USABILITY_REGRESSIONS:-0}
 MAX_CONF_USABILITY_REGRESSIONS=${MAX_CONF_USABILITY_REGRESSIONS:-0}
 MAX_CLEAN_CORRECTNESS_REGRESSIONS=${MAX_CLEAN_CORRECTNESS_REGRESSIONS:-0}
 MAX_CLEAN_USABILITY_REGRESSIONS=${MAX_CLEAN_USABILITY_REGRESSIONS:-0}
+MAX_CLEAN_NET_USABILITY_DROP=${MAX_CLEAN_NET_USABILITY_DROP:-}
 MIN_CLEAN_NET_ACCURACY_GAIN=${MIN_CLEAN_NET_ACCURACY_GAIN:-}
 EXCLUDE_RUN_MANIFESTS=${EXCLUDE_RUN_MANIFESTS:-}
 INCLUDE_CONTROLS=${INCLUDE_CONTROLS:-1}
@@ -76,12 +77,13 @@ Environment variables:
   CONTRASTIVE_MODE          Contrastive probing mode: pooled (default) | paired_onset
   ONSET_WINDOW              Matched pre/post-onset token window for paired_onset (default: 512)
   EXCLUDE_CAP_HIT_CLEAN     1 to exclude 32K cap-hit records from clean contrastive mean (default: 0)
-  CONTROLS_SCOPE            Causal control evaluation scope: all_alphas (default) | selected_only
+  CONTROLS_SCOPE            Causal control evaluation scope: all_alphas (default) | selected_only | skip
   CLEAN_PROFILE             Clean-preservation decoding profile: v1_thinking (default) | v2_greedy_nothink
   MAX_DEV_USABILITY_REGRESSIONS      Prospective development usability regression cap (default: 0)
   MAX_CONF_USABILITY_REGRESSIONS     Prospective confirmation usability regression cap (default: 0)
   MAX_CLEAN_CORRECTNESS_REGRESSIONS  Prospective clean correctness regression cap (default: 0)
   MAX_CLEAN_USABILITY_REGRESSIONS    Prospective clean usability regression cap (default: 0)
+  MAX_CLEAN_NET_USABILITY_DROP       Optional prospective clean net usability drop cap (e.g. 2)
   MIN_CLEAN_NET_ACCURACY_GAIN        Optional prospective minimum clean net accuracy gain (e.g. 0.0)
   EXCLUDE_RUN_MANIFESTS     Optional comma-separated prior run.json paths to exclude from fresh splits
   CLEANUP_POLICY            prune_controls_immediately (default) | prune_after_select | keep_all
@@ -149,9 +151,9 @@ case "$EXCLUDE_CAP_HIT_CLEAN" in
 esac
 
 case "$CONTROLS_SCOPE" in
-    all_alphas|selected_only) ;;
+    all_alphas|selected_only|skip) ;;
     *)
-        printf 'ERROR: CONTROLS_SCOPE must be all_alphas or selected_only (got %s)\n' "$CONTROLS_SCOPE" >&2
+        printf 'ERROR: CONTROLS_SCOPE must be all_alphas, selected_only, or skip (got %s)\n' "$CONTROLS_SCOPE" >&2
         exit 2
         ;;
 esac
@@ -181,6 +183,11 @@ fi
 
 if ! [[ "$MAX_CLEAN_USABILITY_REGRESSIONS" =~ ^[0-9]+$ ]]; then
     printf 'ERROR: MAX_CLEAN_USABILITY_REGRESSIONS must be a nonnegative integer (got %s)\n' "$MAX_CLEAN_USABILITY_REGRESSIONS" >&2
+    exit 2
+fi
+
+if [[ -n "$MAX_CLEAN_NET_USABILITY_DROP" ]] && ! [[ "$MAX_CLEAN_NET_USABILITY_DROP" =~ ^[0-9]+$ ]]; then
+    printf 'ERROR: MAX_CLEAN_NET_USABILITY_DROP must be a nonnegative integer or empty (got %s)\n' "$MAX_CLEAN_NET_USABILITY_DROP" >&2
     exit 2
 fi
 
@@ -1094,13 +1101,16 @@ stage_discovery() {
         --gpu-target "$MODE"
         --retention-dir "$RUN_DIR"
     )
+    if [[ -n "$MAX_CLEAN_NET_USABILITY_DROP" ]]; then
+        bud_args+=(--max-clean-net-usability-drop "$MAX_CLEAN_NET_USABILITY_DROP")
+    fi
     if [[ -n "$MIN_CLEAN_NET_ACCURACY_GAIN" ]]; then
         bud_args+=(--min-clean-net-accuracy-gain "$MIN_CLEAN_NET_ACCURACY_GAIN")
     fi
     if [[ "$EXCLUDE_CAP_HIT_CLEAN" == "1" ]]; then
         bud_args+=(--exclude-cap-hit-clean)
     fi
-    if [[ "$INCLUDE_CONTROLS" != "1" ]]; then
+    if [[ "$INCLUDE_CONTROLS" != "1" || "$CONTROLS_SCOPE" == "skip" ]]; then
         bud_args+=(--no-norm-matched-controls)
     fi
     run_cli "${bud_args[@]}" >/dev/null
@@ -1145,7 +1155,7 @@ stage_discovery() {
     if [[ "$EXCLUDE_CAP_HIT_CLEAN" == "1" ]]; then
         loc_args+=(--exclude-cap-hit-clean)
     fi
-    if [[ "$INCLUDE_CONTROLS" != "1" ]]; then
+    if [[ "$INCLUDE_CONTROLS" != "1" || "$CONTROLS_SCOPE" == "skip" ]]; then
         loc_args+=(--no-norm-matched-controls)
     fi
     if [[ ! -s "$trial_rec" ]]; then
@@ -1191,7 +1201,7 @@ stage_discovery() {
         [[ -z "$line" ]] && continue
         cand_id=${line%%|*}
         arm=${line#*|}
-        if [[ "$CONTROLS_SCOPE" == "selected_only" && "$arm" != "targeted" ]]; then
+        if [[ ("$CONTROLS_SCOPE" == "selected_only" || "$CONTROLS_SCOPE" == "skip") && "$arm" != "targeted" ]]; then
             continue
         fi
         ckpt_dir="$trial_dir/trials/$cand_id"
@@ -1414,6 +1424,8 @@ PY
 )
     elif [[ "$CONTROLS_SCOPE" == "selected_only" ]]; then
         printf '[Native] CONTROLS_SCOPE=selected_only -> dev selection outcome=%s; skipping control arms.\n' "$sel_outcome"
+    elif [[ "$CONTROLS_SCOPE" == "skip" ]]; then
+        printf '[Native] CONTROLS_SCOPE=skip -> skipping norm-matched control arms.\n'
     fi
 
     run_cli "${cmp_args[@]}" >/dev/null
@@ -1442,7 +1454,7 @@ PY
                 if [[ "$MEASURE_PPL" == "1" ]]; then
                     prune_args+=(--require-evidence "$ppl_dir/${cand_id}.perplexity.json")
                 fi
-            elif [[ "$CONTROLS_SCOPE" == "selected_only" && "$arm" != "targeted" ]]; then
+            elif [[ ("$CONTROLS_SCOPE" == "selected_only" || "$CONTROLS_SCOPE" == "skip") && "$arm" != "targeted" ]]; then
                 prune_args+=(
                     --require-evidence "$sel_json"
                     --require-evidence "$causal_json"
@@ -1516,6 +1528,9 @@ PY
             --envelope profile
             --output-json "$conf_json"
         )
+        if [[ -n "$MAX_CLEAN_NET_USABILITY_DROP" ]]; then
+            conf_args+=(--max-clean-net-usability-drop "$MAX_CLEAN_NET_USABILITY_DROP")
+        fi
         if [[ -n "$MIN_CLEAN_NET_ACCURACY_GAIN" ]]; then
             conf_args+=(--min-clean-net-accuracy-gain "$MIN_CLEAN_NET_ACCURACY_GAIN")
         fi

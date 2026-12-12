@@ -565,6 +565,7 @@ def main() -> None:
     conf.add_argument("--max-confirmation-new-tail-degenerations", type=int, default=0)
     conf.add_argument("--max-clean-correctness-regressions", type=int, default=0)
     conf.add_argument("--max-clean-usability-regressions", type=int, default=0)
+    conf.add_argument("--max-clean-net-usability-drop", type=int, default=None)
     conf.add_argument("--min-clean-net-accuracy-gain", type=float, default=None)
     conf.add_argument("--allow-unavailable-tail-health", action="store_true")
     conf.add_argument("--no-require-clean-preservation", action="store_true")
@@ -622,7 +623,7 @@ def main() -> None:
         "--controls-scope",
         choices=DISCOVERY_CONTROLS_SCOPES,
         default="all_alphas",
-        help="Evaluate norm-matched controls across all_alphas (default) or selected_only (winning alpha only)",
+        help="Evaluate norm-matched controls across all_alphas (default), selected_only (winning alpha), or skip",
     )
     disc_budget.add_argument(
         "--clean-profile",
@@ -653,6 +654,12 @@ def main() -> None:
         type=int,
         default=0,
         help="Prospective clean-preservation usability regression cap (default: 0)",
+    )
+    disc_budget.add_argument(
+        "--max-clean-net-usability-drop",
+        type=int,
+        default=None,
+        help="Optional prospective clean-preservation net usability drop cap (usable_regressions - usable_rescues <= cap)",
     )
     disc_budget.add_argument(
         "--min-clean-net-accuracy-gain",
@@ -1324,6 +1331,7 @@ def main() -> None:
                 require_clean_preservation=not args.no_require_clean_preservation,
                 max_clean_correctness_regressions=args.max_clean_correctness_regressions,
                 max_clean_usability_regressions=args.max_clean_usability_regressions,
+                max_clean_net_usability_drop=args.max_clean_net_usability_drop,
                 min_clean_net_accuracy_gain=args.min_clean_net_accuracy_gain,
                 require_clean_perplexity=args.require_clean_perplexity,
                 max_clean_perplexity_ratio=args.max_clean_perplexity_ratio,
@@ -1379,6 +1387,7 @@ def main() -> None:
                 max_confirmation_usability_regressions=args.max_confirmation_usability_regressions,
                 max_clean_correctness_regressions=args.max_clean_correctness_regressions,
                 max_clean_usability_regressions=args.max_clean_usability_regressions,
+                max_clean_net_usability_drop=args.max_clean_net_usability_drop,
                 min_clean_net_accuracy_gain=args.min_clean_net_accuracy_gain,
                 include_norm_matched_controls=not args.no_norm_matched_controls,
                 control_seed=args.control_seed,
