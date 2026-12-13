@@ -138,6 +138,8 @@ class EnvironmentDoctorReport:
     warnings: tuple[str, ...]
     remediations: tuple[str, ...]
     fp8_hardware_supported: bool = False
+    fp8_w8a16_marlin_supported: bool = False
+    gpu_count: int = 0
     schema_version: int = field(default=1, init=False)
     record_type: str = field(default="environment_doctor_receipt", init=False)
 
@@ -185,6 +187,8 @@ def diagnose_environment(
     }
     in_colab = bool(probe.get("in_colab", False))
     cuda_available = bool(probe.get("cuda_available", False))
+    raw_gpu_count = probe.get("gpu_count", 1 if cuda_available else 0)
+    gpu_count = int(raw_gpu_count) if (cuda_available and type(raw_gpu_count) is int and raw_gpu_count >= 0) else (1 if cuda_available else 0)
     device_name = str(probe["device_name"]) if probe.get("device_name") else None
 
     raw_cap = probe.get("cuda_capability")
@@ -195,6 +199,12 @@ def diagnose_environment(
     bf16_hw = bool(
         probe.get(
             "bf16_hardware_supported",
+            cuda_available and cuda_capability is not None and cuda_capability >= (8, 0),
+        )
+    )
+    fp8_w8a16_marlin = bool(
+        probe.get(
+            "fp8_w8a16_marlin_supported",
             cuda_available and cuda_capability is not None and cuda_capability >= (8, 0),
         )
     )
@@ -385,6 +395,8 @@ def diagnose_environment(
         warnings=tuple(warnings),
         remediations=tuple(remediations),
         fp8_hardware_supported=fp8_hw,
+        fp8_w8a16_marlin_supported=fp8_w8a16_marlin,
+        gpu_count=gpu_count,
     )
     if output_json_path is not None:
         _write_atomic_json(Path(output_json_path), report.to_dict())
@@ -394,7 +406,7 @@ def diagnose_environment(
 def format_doctor_report(report: EnvironmentDoctorReport) -> str:
     """Render a concise human-readable terminal summary of EnvironmentDoctorReport."""
     banner = {
-        "native_bf16_ready": "STRICT BF16 vLLM READY (L4 / A100 / RTX A3000)",
+        "native_bf16_ready": "STRICT BF16 vLLM READY (L4 / A100 / RTX 3090 / RTX A3000)",
         "t4_exploratory_only": "EXPLORATORY CUDA ONLY (T4 / sm<8.0 or missing vLLM)",
         "cpu_wiring_only": "CPU WIRING ONLY (No CUDA GPU)",
     }[report.readiness_tier]
@@ -407,9 +419,9 @@ def format_doctor_report(report: EnvironmentDoctorReport) -> str:
     lines = [
         f"=== llm-loop-fix Environment Doctor: {banner} ===",
         f"Mode Check     : required={report.required_mode} -> {'PASS' if report.mode_satisfied else 'FAIL'}",
-        f"Readiness Tier : {report.readiness_tier} (strict_bf16_parity={report.strict_bf16_parity_supported}, fp8_hw={report.fp8_hardware_supported})",
+        f"Readiness Tier : {report.readiness_tier} (strict_bf16_parity={report.strict_bf16_parity_supported}, fp8_hw={report.fp8_hardware_supported}, fp8_w8a16={report.fp8_w8a16_marlin_supported})",
         f"Runtime        : Python {report.python_version} | Colab={report.in_colab}",
-        f"GPU / CUDA     : available={report.cuda_available} | device={report.device_name or 'none'} | capability={cap_str} | VRAM={vram_str}",
+        f"GPU / CUDA     : available={report.cuda_available} | gpus={report.gpu_count} | device={report.device_name or 'none'} | capability={cap_str} | VRAM={vram_str}",
         f"Packages       : torch={report.packages.get('torch')} | transformers={report.packages.get('transformers')} | vllm={report.packages.get('vllm')} | math-verify={report.packages.get('math_verify')}",
         f"Fast Kernels   : causal_conv1d={report.packages.get('causal_conv1d')} | flash_linear_attention={report.packages.get('flash_linear_attention')}",
         f"Disk Headroom  : {report.disk_free_gib:.2f} GiB free at {report.output_dir} (min {report.min_free_gib:.2f} GiB -> {'OK' if report.disk_ok else 'LOW'})",

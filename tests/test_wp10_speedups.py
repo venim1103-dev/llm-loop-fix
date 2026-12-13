@@ -22,6 +22,7 @@ from llm_loop_fix.runner import (
     EarlyStopLoopConfig,
     _run_vllm_chunk_with_early_stop,
     _vllm_quantization_kwargs,
+    _vllm_runtime_kwargs,
     detect_early_stop_loop,
     run_resumable_generation,
 )
@@ -300,33 +301,75 @@ def test_doctor_env_fp8_hardware_capability_triage(tmp_path: Path):
         "vram_free_bytes": 40 * 1024**3,
         "vram_total_bytes": 40 * 1024**3,
     }
-    # A100 (sm_80): BF16 ready, NO native FP8
+    # Turing T4 (sm_75): no BF16, no FP8-Marlin, no native FP8
+    r_t4 = diagnose_environment(
+        required_mode="t4-exploratory",
+        output_dir=tmp_path,
+        env_probe_fn=lambda: {**base_probe, "device_name": "Tesla T4", "cuda_capability": (7, 5), "gpu_count": 1},
+        disk_free_fn=lambda _: 100 * 1024**3,
+    )
+    assert r_t4.bf16_hardware_supported is False
+    assert r_t4.fp8_w8a16_marlin_supported is False
+    assert r_t4.fp8_hardware_supported is False
+    assert r_t4.gpu_count == 1
+
+    # A100 (sm_80): BF16 + W8A16 FP8-Marlin ready, NO native sm>=8.9 FP8/KV-cache
     r_a100 = diagnose_environment(
         required_mode="strict-bf16",
         output_dir=tmp_path,
-        env_probe_fn=lambda: {**base_probe, "device_name": "NVIDIA A100", "cuda_capability": (8, 0)},
+        env_probe_fn=lambda: {**base_probe, "device_name": "NVIDIA A100", "cuda_capability": (8, 0), "gpu_count": 1},
         disk_free_fn=lambda _: 100 * 1024**3,
     )
     assert r_a100.bf16_hardware_supported is True
+    assert r_a100.fp8_w8a16_marlin_supported is True
     assert r_a100.fp8_hardware_supported is False
+    assert r_a100.gpu_count == 1
 
-    # Blackwell G4 (sm_120): BF16 + native FP8 ready
+    # Dual RTX 3090 NVLink (sm_86, gpu_count=2): BF16 + W8A16 FP8-Marlin ready, NO native sm>=8.9 FP8/KV-cache
+    r_3090 = diagnose_environment(
+        required_mode="strict-bf16",
+        output_dir=tmp_path,
+        env_probe_fn=lambda: {
+            **base_probe,
+            "in_colab": False,
+            "device_name": "NVIDIA GeForce RTX 3090",
+            "cuda_capability": (8, 6),
+            "gpu_count": 2,
+            "vram_free_bytes": 23 * 1024**3,
+            "vram_total_bytes": 24 * 1024**3,
+        },
+        disk_free_fn=lambda _: 100 * 1024**3,
+    )
+    assert r_3090.bf16_hardware_supported is True
+    assert r_3090.fp8_w8a16_marlin_supported is True
+    assert r_3090.fp8_hardware_supported is False
+    assert r_3090.gpu_count == 2
+    rendered_3090 = format_doctor_report(r_3090)
+    assert "gpus=2" in rendered_3090
+    assert "fp8_hw=False, fp8_w8a16=True" in rendered_3090
+
+    # Blackwell G4 (sm_120): BF16 + W8A16 + native FP8 ready
     r_g4 = diagnose_environment(
         required_mode="strict-bf16",
         output_dir=tmp_path,
-        env_probe_fn=lambda: {**base_probe, "device_name": "NVIDIA RTX PRO 6000", "cuda_capability": (12, 0)},
+        env_probe_fn=lambda: {**base_probe, "device_name": "NVIDIA RTX PRO 6000", "cuda_capability": (12, 0), "gpu_count": 1},
         disk_free_fn=lambda _: 100 * 1024**3,
     )
     assert r_g4.bf16_hardware_supported is True
+    assert r_g4.fp8_w8a16_marlin_supported is True
     assert r_g4.fp8_hardware_supported is True
 
 
 def test_vllm_quantization_kwargs_validation():
     assert _vllm_quantization_kwargs() == {}
     assert _vllm_quantization_kwargs("fp8", "auto") == {"quantization": "fp8"}
+    assert _vllm_quantization_kwargs("gptq_marlin", "auto") == {"quantization": "gptq_marlin"}
+    assert _vllm_quantization_kwargs("awq_marlin", "auto") == {"quantization": "awq_marlin"}
     assert _vllm_quantization_kwargs("fp8", "fp8") == {"quantization": "fp8", "kv_cache_dtype": "fp8"}
     assert _vllm_quantization_kwargs(None, "fp8_e4m3") == {"kv_cache_dtype": "fp8_e4m3"}
     assert "fp8" in SUPPORTED_VLLM_QUANTIZATIONS
+    assert "gptq_marlin" in SUPPORTED_VLLM_QUANTIZATIONS
+    assert "awq_marlin" in SUPPORTED_VLLM_QUANTIZATIONS
     assert "fp8" in SUPPORTED_VLLM_KV_CACHE_DTYPES
 
     with pytest.raises(ValueError, match="quantization"):
@@ -335,10 +378,31 @@ def test_vllm_quantization_kwargs_validation():
         _vllm_quantization_kwargs("fp8", "int4")
 
 
+def test_vllm_runtime_kwargs_ampere_tp_and_mtp():
+    assert _vllm_runtime_kwargs() == {}
+    assert _vllm_runtime_kwargs(quantization="fp8", kv_cache_dtype="auto", tensor_parallel_size=2) == {
+        "quantization": "fp8",
+        "tensor_parallel_size": 2,
+    }
+    assert _vllm_runtime_kwargs(tensor_parallel_size=2, mtp_speculative_tokens=3) == {
+        "tensor_parallel_size": 2,
+        "speculative_config": {"method": "mtp", "num_speculative_tokens": 3},
+        "enable_prefix_caching": False,
+    }
+    with pytest.raises(ValueError, match="tensor_parallel_size"):
+        _vllm_runtime_kwargs(tensor_parallel_size=0)
+    with pytest.raises(ValueError, match="tensor_parallel_size"):
+        _vllm_runtime_kwargs(tensor_parallel_size=32)
+    with pytest.raises(ValueError, match="mtp_speculative_tokens"):
+        _vllm_runtime_kwargs(mtp_speculative_tokens=9)
+    with pytest.raises(ValueError, match="mtp_speculative_tokens"):
+        _vllm_runtime_kwargs(mtp_speculative_tokens=-1)
+
+
 def test_run_resumable_generation_refuses_quantization_on_source_reproduction_and_records_on_validated(tmp_path: Path):
     from llm_loop_fix.records import SOURCE_CHAT_TEMPLATE_SHA256
 
-    # Strict source_reproduction profile MUST refuse quantization and non-auto kv_cache_dtype!
+    # Strict source_reproduction profile MUST refuse quantization, non-auto kv_cache_dtype, and MTP speculation!
     src_item = EvaluationItem(
         item_id="gsm8k-src-001",
         source="openai/gsm8k:main/test",
@@ -384,8 +448,17 @@ def test_run_resumable_generation_refuses_quantization_on_source_reproduction_an
             backend_version="0.35.0",
             kv_cache_dtype="fp8",
         )
+    with pytest.raises(ValueError, match="forbidden on strict source_reproduction"):
+        run_resumable_generation(
+            src_ident,
+            candidate_id="base",
+            expected_prompt_contexts={"gsm8k-src-001": ((1, 2, 3), True)},
+            output_jsonl_path=tmp_path / "src.jsonl",
+            backend_version="0.35.0",
+            mtp_speculative_tokens=2,
+        )
 
-    # validated_repair run accepts quantization + fp8 kv_cache_dtype and records both in summary & telemetry
+    # validated_repair run accepts quantization + kv_cache_dtype + TP + MTP and records all in summary & telemetry
     val_ident = _make_run_identity("development")
     item_id = val_ident.dataset.items[0].item_id
 
@@ -403,11 +476,17 @@ def test_run_resumable_generation_refuses_quantization_on_source_reproduction_an
         telemetry_path=telem_path,
         backend_version="0.35.0",
         quantization="fp8",
-        kv_cache_dtype="fp8",
+        kv_cache_dtype="auto",
+        tensor_parallel_size=2,
+        mtp_speculative_tokens=2,
         generate_batch_fn=_fake_batch,
     )
     assert summary.vllm_quantization == "fp8"
-    assert summary.vllm_kv_cache_dtype == "fp8"
+    assert summary.vllm_kv_cache_dtype == "auto"
+    assert summary.tensor_parallel_size == 2
+    assert summary.mtp_speculative_tokens == 2
     telem = json.loads(telem_path.read_text(encoding="utf-8"))
     assert telem["vllm_quantization"] == "fp8"
-    assert telem["vllm_kv_cache_dtype"] == "fp8"
+    assert telem["vllm_kv_cache_dtype"] == "auto"
+    assert telem["tensor_parallel_size"] == 2
+    assert telem["mtp_speculative_tokens"] == 2

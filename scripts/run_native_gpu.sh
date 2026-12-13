@@ -58,6 +58,8 @@ EARLY_STOP_LOOP=${EARLY_STOP_LOOP:-0}
 VLLM_QUANTIZATION=${VLLM_QUANTIZATION:-}
 VLLM_KV_CACHE_DTYPE=${VLLM_KV_CACHE_DTYPE:-auto}
 QUANTIZE_SCOPE=${QUANTIZE_SCOPE:-screen_only}
+TENSOR_PARALLEL_SIZE=${TENSOR_PARALLEL_SIZE:-1}
+MTP_SPECULATIVE_TOKENS=${MTP_SPECULATIVE_TOKENS:-0}
 
 usage() {
     local code=${1:-2}
@@ -67,7 +69,7 @@ Usage: scripts/run_native_gpu.sh <doctor|hydrate|stage|pilot|discovery|calibrate
 Container-free runner for Google Colab (L4/A100/T4), cloud GPUs, or pure-CPU wiring tests.
 
 Environment variables:
-  MODE                      strict-bf16 (default, L4/A100/A3000), t4-exploratory, or cpu-wiring
+  MODE                      strict-bf16 (default, L4/A100/3090/A3000), t4-exploratory, or cpu-wiring
   PYTHON_BIN                Active Python interpreter (default: python3)
   RUN_DIR                   Fast local SSD output directory (default: .runs/native)
   DRIVE_DIR                 Optional Google Drive mirror directory for auto-hydrate/auto-mirror
@@ -102,9 +104,11 @@ Environment variables:
   EXPORT_VALIDATED_PATCH    1 (default) to auto-export compact WP09 patch on confirmed WP07 pass (mirrored to Drive)
   EXPORT_VALIDATED_CHECKPOINT  1 to also export full WP08 validated checkpoint directory locally (default: 0)
   EARLY_STOP_LOOP           1 to abort rollouts locked in exact periodic loops during diag/dev ONLY (default: 0; never used on confirmation/clean)
-  VLLM_QUANTIZATION         Optional vLLM weight quantization for discovery: "" (default BF16), auto_fp8 (FP8 on sm>=8.9 else BF16), fp8, awq, gptq, bitsandbytes, compressed-tensors, modelopt, online, fp8_marlin
-  VLLM_KV_CACHE_DTYPE       Optional vLLM KV-cache dtype for discovery: auto (default), auto_fp8, fp8, fp8_e4m3, fp8_e5m2
+  VLLM_QUANTIZATION         Optional vLLM weight quantization for discovery: "" (default BF16), auto_fp8 (W8A8 on sm>=8.9, W8A16 FP8-Marlin on sm>=8.0 Ampere A100/3090, else BF16), fp8, awq, awq_marlin, gptq, gptq_marlin, bitsandbytes, compressed-tensors, modelopt, online, fp8_marlin
+  VLLM_KV_CACHE_DTYPE       Optional vLLM KV-cache dtype for discovery: auto (default), auto_fp8 (fp8 on sm>=8.9 else BF16 auto), fp8, fp8_e4m3, fp8_e5m2
   QUANTIZE_SCOPE            screen_only (default: diag/dev only; confirmation stays strict BF16) | all_discovery (also confirmation/clean for 35B+ models)
+  TENSOR_PARALLEL_SIZE      vLLM tensor parallel degree: 1 (default), 2..16 (e.g. 2 for dual RTX 3090 NVLink), or auto (uses detected gpu_count)
+  MTP_SPECULATIVE_TOKENS    Optional native Qwen3.5 MTP speculative tokens for discovery: 0 (default off) or 1..8 (best for 27B/35B at low batch)
 EOF
     exit "$code"
 }
@@ -207,6 +211,24 @@ if [[ -n "$MIN_CLEAN_NET_ACCURACY_GAIN" ]] && ! [[ "$MIN_CLEAN_NET_ACCURACY_GAIN
     printf 'ERROR: MIN_CLEAN_NET_ACCURACY_GAIN must be a finite number or empty (got %s)\n' "$MIN_CLEAN_NET_ACCURACY_GAIN" >&2
     exit 2
 fi
+
+if [[ "$TENSOR_PARALLEL_SIZE" != "auto" ]] && { ! [[ "$TENSOR_PARALLEL_SIZE" =~ ^[1-9][0-9]*$ ]] || (( TENSOR_PARALLEL_SIZE > 16 )); }; then
+    printf 'ERROR: TENSOR_PARALLEL_SIZE must be auto or an integer between 1 and 16 (got %s)\n' "$TENSOR_PARALLEL_SIZE" >&2
+    exit 2
+fi
+
+if ! [[ "$MTP_SPECULATIVE_TOKENS" =~ ^[0-8]$ ]]; then
+    printf 'ERROR: MTP_SPECULATIVE_TOKENS must be an integer between 0 and 8 (got %s)\n' "$MTP_SPECULATIVE_TOKENS" >&2
+    exit 2
+fi
+
+case "$QUANTIZE_SCOPE" in
+    screen_only|all_discovery) ;;
+    *)
+        printf 'ERROR: QUANTIZE_SCOPE must be screen_only or all_discovery (got %s)\n' "$QUANTIZE_SCOPE" >&2
+        exit 2
+        ;;
+esac
 
 run_cli() {
     PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" \
@@ -552,6 +574,22 @@ stage_wp01() {
     printf '[Native] WP01 staging verified -> %s\n' "$stage_receipt"
 }
 
+resolve_tensor_parallel_size() {
+    if [[ "$TENSOR_PARALLEL_SIZE" == "auto" ]]; then
+        local detected="1"
+        if [[ -f "$RUN_DIR/environment_doctor_receipt.json" ]]; then
+            detected=$(read_json_field "$RUN_DIR/environment_doctor_receipt.json" "gpu_count" 2>/dev/null || printf '1')
+        fi
+        if [[ "$detected" =~ ^[1-9][0-9]*$ ]] && (( detected <= 16 )); then
+            printf '%s' "$detected"
+        else
+            printf '1'
+        fi
+    else
+        printf '%s' "$TENSOR_PARALLEL_SIZE"
+    fi
+}
+
 generate_and_grade() {
     local manifest=$1
     local run_sha=$2
@@ -562,6 +600,7 @@ generate_and_grade() {
     local out_dir=$7
     local allow_early_stop=${8:-0}
     local allow_quant=${9:-$allow_early_stop}
+    local allow_mtp=${10:-$allow_quant}
 
     mkdir -p "$out_dir"
     local raw_jsonl="$out_dir/${candidate_id}.jsonl"
@@ -586,21 +625,32 @@ generate_and_grade() {
         )
         local eff_quant=""
         local eff_kv_dtype="auto"
+        local eff_tp="1"
+        local eff_mtp="0"
         if [[ "$EFFECTIVE_BACKEND" == "vllm" ]]; then
             gen_args+=(--gpu-memory-utilization "$GPU_MEM_UTIL")
             if [[ "$ENFORCE_EAGER" == "1" ]]; then
                 gen_args+=(--enforce-eager)
             fi
+            eff_tp=$(resolve_tensor_parallel_size)
+            if (( eff_tp > 1 )); then
+                gen_args+=(--tensor-parallel-size "$eff_tp")
+            fi
             if [[ "$allow_quant" == "1" && ( -n "$VLLM_QUANTIZATION" || "$VLLM_KV_CACHE_DTYPE" != "auto" ) ]]; then
                 local fp8_hw="False"
+                local fp8_w8a16="False"
                 if [[ -f "$RUN_DIR/environment_doctor_receipt.json" ]]; then
                     fp8_hw=$(read_json_field "$RUN_DIR/environment_doctor_receipt.json" "fp8_hardware_supported" 2>/dev/null || printf 'False')
+                    fp8_w8a16=$(read_json_field "$RUN_DIR/environment_doctor_receipt.json" "fp8_w8a16_marlin_supported" 2>/dev/null || printf 'False')
                 fi
                 if [[ "$VLLM_QUANTIZATION" == "auto_fp8" ]]; then
                     if [[ "$fp8_hw" == "True" || "$fp8_hw" == "true" ]]; then
                         eff_quant="fp8"
+                    elif [[ "$fp8_w8a16" == "True" || "$fp8_w8a16" == "true" ]]; then
+                        eff_quant="fp8"
+                        printf '[Native] VLLM_QUANTIZATION=auto_fp8: Ampere sm>=8.0 detected (fp8_w8a16=true, fp8_hw=false); enabling W8A16 FP8-Marlin weights (KV cache stays BF16).\n'
                     else
-                        printf '[Native] VLLM_QUANTIZATION=auto_fp8: GPU lacks native FP8 (fp8_hw=%s); staying on BF16.\n' "$fp8_hw"
+                        printf '[Native] VLLM_QUANTIZATION=auto_fp8: GPU lacks FP8/Marlin support (fp8_hw=%s, fp8_w8a16=%s); staying on BF16/FP16.\n' "$fp8_hw" "$fp8_w8a16"
                     fi
                 elif [[ -n "$VLLM_QUANTIZATION" ]]; then
                     eff_quant="$VLLM_QUANTIZATION"
@@ -608,6 +658,8 @@ generate_and_grade() {
                 if [[ "$VLLM_KV_CACHE_DTYPE" == "auto_fp8" ]]; then
                     if [[ "$fp8_hw" == "True" || "$fp8_hw" == "true" ]]; then
                         eff_kv_dtype="fp8"
+                    else
+                        printf '[Native] VLLM_KV_CACHE_DTYPE=auto_fp8: GPU lacks native sm>=8.9 FP8 KV-cache (fp8_hw=%s); keeping KV cache auto/BF16.\n' "$fp8_hw"
                     fi
                 elif [[ -n "$VLLM_KV_CACHE_DTYPE" ]]; then
                     eff_kv_dtype="$VLLM_KV_CACHE_DTYPE"
@@ -619,14 +671,18 @@ generate_and_grade() {
                     gen_args+=(--kv-cache-dtype "$eff_kv_dtype")
                 fi
             fi
+            if [[ "$allow_mtp" == "1" ]] && (( MTP_SPECULATIVE_TOKENS > 0 )); then
+                eff_mtp="$MTP_SPECULATIVE_TOKENS"
+                gen_args+=(--mtp-speculative-tokens "$eff_mtp")
+            fi
         fi
         local early_stop_flag=0
         if [[ "$allow_early_stop" == "1" && "$EARLY_STOP_LOOP" == "1" ]]; then
             gen_args+=(--early-stop-loop)
             early_stop_flag=1
         fi
-        printf '[Native] generate-records backend=%s device=%s candidate=%s early_stop_loop=%s quant=%s kv_cache=%s\n' \
-            "$EFFECTIVE_BACKEND" "$EFFECTIVE_DEVICE" "$candidate_id" "$early_stop_flag" "${eff_quant:-none}" "$eff_kv_dtype"
+        printf '[Native] generate-records backend=%s device=%s candidate=%s tp=%s early_stop_loop=%s quant=%s kv_cache=%s mtp=%s\n' \
+            "$EFFECTIVE_BACKEND" "$EFFECTIVE_DEVICE" "$candidate_id" "$eff_tp" "$early_stop_flag" "${eff_quant:-none}" "$eff_kv_dtype" "$eff_mtp"
         HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${gen_args[@]}" >/dev/null
         rm -f "$graded_jsonl" "$summary_json"
         stage_mirror
@@ -966,6 +1022,11 @@ stage_pilot() {
                 admit_args+=(--gpu-memory-utilization "$GPU_MEM_UTIL")
                 if [[ "$ENFORCE_EAGER" == "1" ]]; then
                     admit_args+=(--enforce-eager)
+                fi
+                local admit_tp
+                admit_tp=$(resolve_tensor_parallel_size)
+                if (( admit_tp > 1 )); then
+                    admit_args+=(--tensor-parallel-size "$admit_tp")
                 fi
             fi
             if [[ "$ALLOW_UNPINNED_CHAT_TEMPLATE" == "1" ]]; then
@@ -1551,10 +1612,10 @@ PY
         if [[ "$QUANTIZE_SCOPE" == "all_discovery" ]]; then
             conf_allow_quant=1
         fi
-        generate_and_grade "$splits_dir/confirmation/run.json" "$conf_sha" "$splits_dir/confirmation/prompts.json" "$conf_prompts_sha" "$BASE_MODEL_DIR" "base" "$conf_dir" "0" "$conf_allow_quant"
-        generate_and_grade "$splits_dir/confirmation/run.json" "$conf_sha" "$splits_dir/confirmation/prompts.json" "$conf_prompts_sha" "$winner_ckpt" "$winner_id" "$conf_dir" "0" "$conf_allow_quant"
-        generate_and_grade "$clean_dir/run.json" "$clean_sha" "$clean_dir/prompts.json" "$clean_prompts_sha" "$BASE_MODEL_DIR" "base" "$conf_clean_dir" "0" "$conf_allow_quant"
-        generate_and_grade "$clean_dir/run.json" "$clean_sha" "$clean_dir/prompts.json" "$clean_prompts_sha" "$winner_ckpt" "$winner_id" "$conf_clean_dir" "0" "$conf_allow_quant"
+        generate_and_grade "$splits_dir/confirmation/run.json" "$conf_sha" "$splits_dir/confirmation/prompts.json" "$conf_prompts_sha" "$BASE_MODEL_DIR" "base" "$conf_dir" "0" "$conf_allow_quant" "1"
+        generate_and_grade "$splits_dir/confirmation/run.json" "$conf_sha" "$splits_dir/confirmation/prompts.json" "$conf_prompts_sha" "$winner_ckpt" "$winner_id" "$conf_dir" "0" "$conf_allow_quant" "1"
+        generate_and_grade "$clean_dir/run.json" "$clean_sha" "$clean_dir/prompts.json" "$clean_prompts_sha" "$BASE_MODEL_DIR" "base" "$conf_clean_dir" "0" "$conf_allow_quant" "1"
+        generate_and_grade "$clean_dir/run.json" "$clean_sha" "$clean_dir/prompts.json" "$clean_prompts_sha" "$winner_ckpt" "$winner_id" "$conf_clean_dir" "0" "$conf_allow_quant" "1"
 
         local conf_args=(
             confirm-repair

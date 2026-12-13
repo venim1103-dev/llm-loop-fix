@@ -243,8 +243,10 @@ def main() -> None:
     admit.add_argument("--probe-max-tokens", type=int, default=16)
     admit.add_argument("--gpu-memory-utilization", type=float, help="Optional vLLM gpu_memory_utilization (0.1..0.98)")
     admit.add_argument("--enforce-eager", action="store_true", help="Disable CUDA graph capture in vLLM for low-VRAM hosts")
-    admit.add_argument("--quantization", choices=SUPPORTED_VLLM_QUANTIZATIONS, help="Optional vLLM weight quantization (e.g. fp8 on sm>=8.9)")
-    admit.add_argument("--kv-cache-dtype", choices=SUPPORTED_VLLM_KV_CACHE_DTYPES, default="auto", help="Optional vLLM KV-cache dtype (default: auto)")
+    admit.add_argument("--quantization", choices=SUPPORTED_VLLM_QUANTIZATIONS, help="Optional vLLM weight quantization (e.g. fp8 for W8A8 on sm>=8.9 or W8A16 Marlin on sm>=8.0)")
+    admit.add_argument("--kv-cache-dtype", choices=SUPPORTED_VLLM_KV_CACHE_DTYPES, default="auto", help="Optional vLLM KV-cache dtype (default: auto; fp8 requires sm>=8.9)")
+    admit.add_argument("--tensor-parallel-size", type=int, default=1, help="vLLM tensor parallel degree across GPUs (default: 1; e.g. 2 for dual RTX 3090 NVLink)")
+    admit.add_argument("--mtp-speculative-tokens", type=int, default=0, help="Optional native Qwen3.5 MTP speculative tokens (0=disabled, 1..8)")
     admit.add_argument("--output-json", help="Optional atomic JSON output path for the RuntimeAdmissionReceipt")
 
     gen = subparsers.add_parser(
@@ -263,8 +265,10 @@ def main() -> None:
     gen.add_argument("--chunk-size", type=int, default=8)
     gen.add_argument("--gpu-memory-utilization", type=float, help="Optional vLLM gpu_memory_utilization (0.1..0.98)")
     gen.add_argument("--enforce-eager", action="store_true", help="Disable CUDA graph capture in vLLM for low-VRAM hosts")
-    gen.add_argument("--quantization", choices=SUPPORTED_VLLM_QUANTIZATIONS, help="Optional vLLM weight quantization for validated_repair runs (e.g. fp8 on sm>=8.9; forbidden on source_reproduction)")
-    gen.add_argument("--kv-cache-dtype", choices=SUPPORTED_VLLM_KV_CACHE_DTYPES, default="auto", help="Optional vLLM KV-cache dtype (default: auto; forbidden on source_reproduction)")
+    gen.add_argument("--quantization", choices=SUPPORTED_VLLM_QUANTIZATIONS, help="Optional vLLM weight quantization for validated_repair runs (e.g. fp8 for W8A8 on sm>=8.9 or W8A16 Marlin on sm>=8.0; forbidden on source_reproduction)")
+    gen.add_argument("--kv-cache-dtype", choices=SUPPORTED_VLLM_KV_CACHE_DTYPES, default="auto", help="Optional vLLM KV-cache dtype (default: auto; fp8 requires sm>=8.9; forbidden on source_reproduction)")
+    gen.add_argument("--tensor-parallel-size", type=int, default=1, help="vLLM tensor parallel degree across GPUs (default: 1; e.g. 2 for dual RTX 3090 NVLink)")
+    gen.add_argument("--mtp-speculative-tokens", type=int, default=0, help="Optional native Qwen3.5 MTP speculative tokens (0=disabled, 1..8; forbidden on source_reproduction)")
     gen.add_argument(
         "--device",
         choices=("auto", "cpu", "cuda"),
@@ -877,6 +881,8 @@ def main() -> None:
                 enforce_eager=args.enforce_eager,
                 quantization=args.quantization,
                 kv_cache_dtype=args.kv_cache_dtype,
+                tensor_parallel_size=args.tensor_parallel_size,
+                mtp_speculative_tokens=args.mtp_speculative_tokens,
             )
             receipt_text = json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False)
             if args.output_json:
@@ -930,6 +936,8 @@ def main() -> None:
                 enforce_eager=args.enforce_eager,
                 quantization=args.quantization,
                 kv_cache_dtype=args.kv_cache_dtype,
+                tensor_parallel_size=args.tensor_parallel_size,
+                mtp_speculative_tokens=args.mtp_speculative_tokens,
                 device=args.device,
                 early_stop_loop=early_stop_cfg,
             )

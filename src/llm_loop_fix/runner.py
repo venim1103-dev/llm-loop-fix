@@ -43,7 +43,9 @@ SUPPORTED_VLLM_QUANTIZATIONS: tuple[str, ...] = (
     "online",
     "bitsandbytes",
     "awq",
+    "awq_marlin",
     "gptq",
+    "gptq_marlin",
     "compressed-tensors",
     "modelopt",
     "fp8_marlin",
@@ -174,11 +176,15 @@ def _default_runtime_env() -> dict[str, Any]:
         env["cuda_build"] = torch.version.cuda
         cuda_ok = bool(torch.cuda.is_available())
         env["cuda_available"] = cuda_ok
+        env["gpu_count"] = int(torch.cuda.device_count()) if cuda_ok else 0
         env["device_name"] = torch.cuda.get_device_name(0) if cuda_ok else None
         if cuda_ok:
             major, minor = torch.cuda.get_device_capability(0)
-            env["cuda_capability"] = [int(major), int(minor)]
-            env["bf16_hardware_supported"] = bool((int(major), int(minor)) >= (8, 0))
+            cap = (int(major), int(minor))
+            env["cuda_capability"] = [cap[0], cap[1]]
+            env["bf16_hardware_supported"] = bool(cap >= (8, 0))
+            env["fp8_w8a16_marlin_supported"] = bool(cap >= (8, 0))
+            env["fp8_hardware_supported"] = bool(cap >= (8, 9))
             try:
                 free_b, total_b = torch.cuda.mem_get_info(0)
                 env["vram_free_bytes"] = int(free_b)
@@ -189,14 +195,19 @@ def _default_runtime_env() -> dict[str, Any]:
         else:
             env["cuda_capability"] = None
             env["bf16_hardware_supported"] = False
+            env["fp8_w8a16_marlin_supported"] = False
+            env["fp8_hardware_supported"] = False
             env["vram_free_bytes"] = None
             env["vram_total_bytes"] = None
     except Exception:
         env["cuda_build"] = None
         env["cuda_available"] = False
+        env["gpu_count"] = 0
         env["device_name"] = None
         env["cuda_capability"] = None
         env["bf16_hardware_supported"] = False
+        env["fp8_w8a16_marlin_supported"] = False
+        env["fp8_hardware_supported"] = False
         env["vram_free_bytes"] = None
         env["vram_total_bytes"] = None
     return env
@@ -254,6 +265,8 @@ def _validate_vllm_runtime_options(
     *,
     quantization: str | None = None,
     kv_cache_dtype: str = "auto",
+    tensor_parallel_size: int = 1,
+    mtp_speculative_tokens: int = 0,
 ) -> None:
     if type(enforce_eager) is not bool:
         raise ValueError("enforce_eager must be a boolean")
@@ -273,6 +286,12 @@ def _validate_vllm_runtime_options(
         raise ValueError(
             f"kv_cache_dtype must be one of {SUPPORTED_VLLM_KV_CACHE_DTYPES} (got {kv_cache_dtype!r})"
         )
+    if type(tensor_parallel_size) is not int or not 1 <= tensor_parallel_size <= 16:
+        raise ValueError(f"tensor_parallel_size must be an integer between 1 and 16 (got {tensor_parallel_size!r})")
+    if type(mtp_speculative_tokens) is not int or not 0 <= mtp_speculative_tokens <= 8:
+        raise ValueError(
+            f"mtp_speculative_tokens must be an integer between 0 and 8 (got {mtp_speculative_tokens!r})"
+        )
 
 
 def _vllm_quantization_kwargs(
@@ -286,6 +305,35 @@ def _vllm_quantization_kwargs(
         kwargs["quantization"] = quantization
     if kv_cache_dtype != "auto":
         kwargs["kv_cache_dtype"] = kv_cache_dtype
+    return kwargs
+
+
+def _vllm_runtime_kwargs(
+    *,
+    quantization: str | None = None,
+    kv_cache_dtype: str = "auto",
+    tensor_parallel_size: int = 1,
+    mtp_speculative_tokens: int = 0,
+) -> dict[str, Any]:
+    """Return validated vLLM LLM(...) kwargs for quantization, KV cache, tensor parallelism, and native MTP."""
+    _validate_vllm_runtime_options(
+        None,
+        False,
+        quantization=quantization,
+        kv_cache_dtype=kv_cache_dtype,
+        tensor_parallel_size=tensor_parallel_size,
+        mtp_speculative_tokens=mtp_speculative_tokens,
+    )
+    kwargs = _vllm_quantization_kwargs(quantization=quantization, kv_cache_dtype=kv_cache_dtype)
+    if tensor_parallel_size > 1:
+        kwargs["tensor_parallel_size"] = tensor_parallel_size
+    if mtp_speculative_tokens > 0:
+        kwargs["speculative_config"] = {
+            "method": "mtp",
+            "num_speculative_tokens": mtp_speculative_tokens,
+        }
+        # Qwen3.5 hybrid GatedDeltaNet + MTP requires prefix caching disabled in vLLM for safe speculative rollback.
+        kwargs["enable_prefix_caching"] = False
     return kwargs
 
 
@@ -359,6 +407,8 @@ def _default_run_vllm_probe(
     enforce_eager: bool = False,
     quantization: str | None = None,
     kv_cache_dtype: str = "auto",
+    tensor_parallel_size: int = 1,
+    mtp_speculative_tokens: int = 0,
 ) -> dict[str, Any]:
     from transformers import AutoTokenizer
     from vllm import LLM, SamplingParams
@@ -381,7 +431,14 @@ def _default_run_vllm_probe(
         "trust_remote_code": False,
     }
     llm_kwargs.update(_vllm_text_only_kwargs(checkpoint_path, LLM))
-    llm_kwargs.update(_vllm_quantization_kwargs(quantization=quantization, kv_cache_dtype=kv_cache_dtype))
+    llm_kwargs.update(
+        _vllm_runtime_kwargs(
+            quantization=quantization,
+            kv_cache_dtype=kv_cache_dtype,
+            tensor_parallel_size=tensor_parallel_size,
+            mtp_speculative_tokens=mtp_speculative_tokens,
+        )
+    )
     if gpu_memory_utilization is not None:
         llm_kwargs["gpu_memory_utilization"] = float(gpu_memory_utilization)
     if enforce_eager:
@@ -439,6 +496,8 @@ def admit_ngc_runtime(
     enforce_eager: bool = False,
     quantization: str | None = None,
     kv_cache_dtype: str = "auto",
+    tensor_parallel_size: int = 1,
+    mtp_speculative_tokens: int = 0,
     inspect_checkpoint_fn: Callable[[Path], dict[str, dict[str, Any]]] | None = None,
     inspect_tokenizer_fn: Callable[[Path], dict[str, Any]] | None = None,
     run_probe_fn: Callable[[Path, tuple[int, ...], int], dict[str, Any]] | None = None,
@@ -458,6 +517,8 @@ def admit_ngc_runtime(
         enforce_eager,
         quantization=quantization,
         kv_cache_dtype=kv_cache_dtype,
+        tensor_parallel_size=tensor_parallel_size,
+        mtp_speculative_tokens=mtp_speculative_tokens,
     )
     if expected_chat_template_sha256 is not None and (
         type(expected_chat_template_sha256) is not str
@@ -478,6 +539,8 @@ def admit_ngc_runtime(
                 enforce_eager=enforce_eager,
                 quantization=quantization,
                 kv_cache_dtype=kv_cache_dtype,
+                tensor_parallel_size=tensor_parallel_size,
+                mtp_speculative_tokens=mtp_speculative_tokens,
             )
     else:
         probe_runner = run_probe_fn
@@ -619,6 +682,8 @@ class ResumableGenerationSummary:
     early_stop_loop_aborts: int = 0
     vllm_quantization: str | None = None
     vllm_kv_cache_dtype: str = "auto"
+    tensor_parallel_size: int = 1
+    mtp_speculative_tokens: int = 0
     schema_version: int = field(default=1, init=False)
     record_type: str = field(default="resumable_generation_summary", init=False)
 
@@ -745,6 +810,8 @@ def _build_default_vllm_batch_fn(
     enforce_eager: bool = False,
     quantization: str | None = None,
     kv_cache_dtype: str = "auto",
+    tensor_parallel_size: int = 1,
+    mtp_speculative_tokens: int = 0,
     early_stop_loop: EarlyStopLoopConfig | None = None,
 ) -> Callable[[tuple[tuple[EvaluationItem, str, tuple[int, ...]], ...], dict[str, Any]], Sequence[VllmRequestOutput]]:
     from vllm import LLM, SamplingParams
@@ -758,7 +825,14 @@ def _build_default_vllm_batch_fn(
         "trust_remote_code": False,
     }
     llm_kwargs.update(_vllm_text_only_kwargs(model_path, LLM))
-    llm_kwargs.update(_vllm_quantization_kwargs(quantization=quantization, kv_cache_dtype=kv_cache_dtype))
+    llm_kwargs.update(
+        _vllm_runtime_kwargs(
+            quantization=quantization,
+            kv_cache_dtype=kv_cache_dtype,
+            tensor_parallel_size=tensor_parallel_size,
+            mtp_speculative_tokens=mtp_speculative_tokens,
+        )
+    )
     if gpu_memory_utilization is not None:
         llm_kwargs["gpu_memory_utilization"] = float(gpu_memory_utilization)
     if enforce_eager:
@@ -816,6 +890,7 @@ def load_local_transformers_model(
     *,
     torch_dtype: Any = "auto",
     device: str = "auto",
+    device_map: str | None = None,
 ) -> Any:
     """Load a local CausalLM or VLM (e.g. Qwen3.5) with Transformers v5 dtype compatibility."""
     import inspect
@@ -825,6 +900,8 @@ def load_local_transformers_model(
 
     if device not in ("auto", "cpu", "cuda"):
         raise ValueError("device must be one of 'auto', 'cpu', or 'cuda'")
+    if device_map is not None and (type(device_map) is not str or not device_map.strip()):
+        raise ValueError("device_map must be None or a nonempty string (e.g. 'auto')")
     if device == "cuda" and not torch.cuda.is_available():
         raise ValueError("Requested device='cuda' but CUDA is unavailable")
     resolved_device = "cuda" if (device == "cuda" or (device == "auto" and torch.cuda.is_available())) else "cpu"
@@ -833,6 +910,8 @@ def load_local_transformers_model(
         "local_files_only": True,
         "trust_remote_code": False,
     }
+    if device_map is not None:
+        load_kwargs["device_map"] = device_map
     sig_params = inspect.signature(AutoModelForCausalLM.from_pretrained).parameters
     major_ver = int(str(getattr(_transformers, "__version__", "0")).split(".", 1)[0] or "0")
     if "dtype" in sig_params or major_ver >= 5:
@@ -845,7 +924,8 @@ def load_local_transformers_model(
         from transformers import AutoModelForImageTextToText
 
         model = AutoModelForImageTextToText.from_pretrained(os.fspath(model_path), **load_kwargs)
-    model.to(resolved_device)
+    if device_map is None:
+        model.to(resolved_device)
     model.eval()
     return model
 
@@ -1069,6 +1149,8 @@ def run_resumable_generation(
     enforce_eager: bool = False,
     quantization: str | None = None,
     kv_cache_dtype: str = "auto",
+    tensor_parallel_size: int = 1,
+    mtp_speculative_tokens: int = 0,
     device: str = "auto",
     early_stop_loop: EarlyStopLoopConfig | None = None,
     generate_batch_fn: Callable[
@@ -1100,6 +1182,8 @@ def run_resumable_generation(
         enforce_eager,
         quantization=quantization,
         kv_cache_dtype=kv_cache_dtype,
+        tensor_parallel_size=tensor_parallel_size,
+        mtp_speculative_tokens=mtp_speculative_tokens,
     )
     if quantization is not None or kv_cache_dtype != "auto":
         if run_identity.profile.track == "source_reproduction":
@@ -1108,6 +1192,15 @@ def run_resumable_generation(
             )
         if run_identity.profile.backend != "vllm":
             raise ValueError("vLLM quantization and kv_cache_dtype require backend='vllm'")
+    if mtp_speculative_tokens > 0:
+        if run_identity.profile.track == "source_reproduction":
+            raise ValueError(
+                "vLLM MTP speculative decoding is forbidden on strict source_reproduction profiles"
+            )
+        if run_identity.profile.backend != "vllm":
+            raise ValueError("vLLM MTP speculative decoding requires backend='vllm'")
+    if tensor_parallel_size > 1 and run_identity.profile.backend != "vllm":
+        raise ValueError("tensor_parallel_size > 1 requires backend='vllm'")
     effective_limits = BatchLimits.for_run(run_identity) if limits is None else limits
     if type(effective_limits) is not BatchLimits:
         raise ValueError("Resumable generation limits must be a BatchLimits instance")
@@ -1179,6 +1272,8 @@ def run_resumable_generation(
             "early_stop_loop_config": early_stop_loop.to_dict() if early_stop_loop is not None else None,
             "vllm_quantization": quantization,
             "vllm_kv_cache_dtype": kv_cache_dtype,
+            "tensor_parallel_size": tensor_parallel_size,
+            "mtp_speculative_tokens": mtp_speculative_tokens,
             "total_prompt_tokens": total_prompt_tokens,
             "total_generated_tokens": total_generated_tokens,
             "elapsed_seconds": round(elapsed, 6),
@@ -1200,6 +1295,8 @@ def run_resumable_generation(
                     enforce_eager=enforce_eager,
                     quantization=quantization,
                     kv_cache_dtype=kv_cache_dtype,
+                    tensor_parallel_size=tensor_parallel_size,
+                    mtp_speculative_tokens=mtp_speculative_tokens,
                     early_stop_loop=early_stop_loop,
                 )
             else:
@@ -1297,4 +1394,6 @@ def run_resumable_generation(
         early_stop_loop_aborts=early_stop_aborts,
         vllm_quantization=quantization,
         vllm_kv_cache_dtype=kv_cache_dtype,
+        tensor_parallel_size=tensor_parallel_size,
+        mtp_speculative_tokens=mtp_speculative_tokens,
     )
