@@ -15,6 +15,10 @@ Supports dense and Sparse MoE decoder architectures including:
 
 from __future__ import annotations
 
+from dataclasses import dataclass as _dataclass
+import json as _json
+from pathlib import Path as _Path
+import re as _re
 from typing import Any, Literal, Mapping
 
 TARGET_FAMILIES: tuple[str, ...] = (
@@ -259,3 +263,196 @@ def inspect_moe_checkpoint_layout(
         "unfused_routed_writer_count": len(unfused_routed_writers),
         "fused_routed_writer_count": len(fused_routed_writers),
     }
+
+
+@_dataclass(frozen=True)
+class ModelPreset:
+    """Curated model metadata for staging and recommended discovery defaults."""
+
+    repo_id: str
+    slug: str
+    architecture: str
+    is_moe: bool
+    approx_bf16_gib: float
+    approx_fp8_gib: float
+    pinned_revision: str | None = None
+    has_wp01_replay: bool = False
+    recommended_target_family: TargetFamily = "all"
+    recommended_vllm_quantization: str = ""
+    recommended_probe_device_map: str = ""
+    notes: str = ""
+
+
+MODEL_PRESETS: dict[str, ModelPreset] = {
+    "Qwen/Qwen3.5-0.8B": ModelPreset(
+        repo_id="Qwen/Qwen3.5-0.8B",
+        slug="qwen35_0.8b",
+        architecture="qwen3_5",
+        is_moe=False,
+        approx_bf16_gib=1.6,
+        approx_fp8_gib=1.0,
+        pinned_revision="2fc06364715b967f1860aea9cf38778875588b17",
+        has_wp01_replay=True,
+        recommended_target_family="all",
+        recommended_vllm_quantization="",
+        recommended_probe_device_map="",
+        notes="WP01/WP07 validated reference dense model (fits any 16+ GB GPU in BF16).",
+    ),
+    "Qwen/Qwen3.5-4B": ModelPreset(
+        repo_id="Qwen/Qwen3.5-4B",
+        slug="qwen35_4b",
+        architecture="qwen3_5",
+        is_moe=False,
+        approx_bf16_gib=8.4,
+        approx_fp8_gib=4.5,
+        recommended_target_family="all",
+        recommended_vllm_quantization="auto_fp8",
+        recommended_probe_device_map="",
+        notes="Dense 4B hybrid GatedDeltaNet; fits L4 / A100 / single RTX 3090.",
+    ),
+    "Qwen/Qwen3.5-9B": ModelPreset(
+        repo_id="Qwen/Qwen3.5-9B",
+        slug="qwen35_9b",
+        architecture="qwen3_5",
+        is_moe=False,
+        approx_bf16_gib=18.0,
+        approx_fp8_gib=9.5,
+        recommended_target_family="all",
+        recommended_vllm_quantization="auto_fp8",
+        recommended_probe_device_map="",
+        notes="Dense 9B hybrid GatedDeltaNet; fits L4 (FP8) / A100 / single RTX 3090.",
+    ),
+    "Qwen/Qwen3.5-27B": ModelPreset(
+        repo_id="Qwen/Qwen3.5-27B",
+        slug="qwen35_27b",
+        architecture="qwen3_5",
+        is_moe=False,
+        approx_bf16_gib=54.0,
+        approx_fp8_gib=28.0,
+        recommended_target_family="all",
+        recommended_vllm_quantization="auto_fp8",
+        recommended_probe_device_map="auto",
+        notes="Dense 27B hybrid; fits G4 96GB / A100 80GB / dual RTX 3090 NVLink (TP=2, FP8-Marlin).",
+    ),
+    "Qwen/Qwen3.5-35B-A3B": ModelPreset(
+        repo_id="Qwen/Qwen3.5-35B-A3B",
+        slug="qwen35_35b_a3b",
+        architecture="qwen3_5_moe",
+        is_moe=True,
+        approx_bf16_gib=70.0,
+        approx_fp8_gib=36.0,
+        recommended_target_family="all",
+        recommended_vllm_quantization="auto_fp8",
+        recommended_probe_device_map="auto",
+        notes="Hybrid GatedDeltaNet + 256-expert MoE (3B active, 1 shared expert); fits G4 96GB / A100 80GB / 2x3090 NVLink (TP=2, FP8-Marlin).",
+    ),
+    "Qwen/Qwen3.6-35B-A3B": ModelPreset(
+        repo_id="Qwen/Qwen3.6-35B-A3B",
+        slug="qwen36_35b_a3b",
+        architecture="qwen3_5_moe",
+        is_moe=True,
+        approx_bf16_gib=70.0,
+        approx_fp8_gib=36.0,
+        recommended_target_family="all",
+        recommended_vllm_quantization="auto_fp8",
+        recommended_probe_device_map="auto",
+        notes="Updated Hybrid MoE (35B total / 3B active, 1 shared expert); fits G4 96GB / A100 80GB / 2x3090 NVLink (TP=2, FP8-Marlin).",
+    ),
+    "Qwen/Qwen3-30B-A3B": ModelPreset(
+        repo_id="Qwen/Qwen3-30B-A3B",
+        slug="qwen3_30b_a3b",
+        architecture="qwen3_moe",
+        is_moe=True,
+        approx_bf16_gib=61.0,
+        approx_fp8_gib=31.0,
+        recommended_target_family="all_with_experts",
+        recommended_vllm_quantization="auto_fp8",
+        recommended_probe_device_map="auto",
+        notes="Unfused 128-expert MoE (no shared expert); use TARGET_FAMILY=attn_only or all_with_experts/routed_experts_only.",
+    ),
+    "Qwen/Qwen4-35B-A3B": ModelPreset(
+        repo_id="Qwen/Qwen4-35B-A3B",
+        slug="qwen4_35b_a3b",
+        architecture="qwen4_moe",
+        is_moe=True,
+        approx_bf16_gib=114.0,
+        approx_fp8_gib=58.0,
+        recommended_target_family="all",
+        recommended_vllm_quantization="auto_fp8",
+        recommended_probe_device_map="auto",
+        notes="Hybrid GatedDeltaNet + Qwen Sparse Attention + 256-expert MoE + 20B n-gram table (40.96 GB); requires latest vLLM/Transformers supporting qwen4_moe and G4 96GB / high-RAM CPU offload.",
+    ),
+}
+
+
+def model_slug_for_repo(repo_id: str) -> str:
+    """Return a clean filesystem-safe slug for a HuggingFace model repo ID."""
+    cleaned = str(repo_id).strip()
+    if not cleaned:
+        raise ValueError("repo_id must be a nonempty string")
+    if cleaned in MODEL_PRESETS:
+        return MODEL_PRESETS[cleaned].slug
+    tail = cleaned.split("/")[-1].lower()
+    slug = _re.sub(r"[^a-z0-9._-]+", "_", tail).strip("._-")
+    return slug or "custom_model"
+
+
+def detect_local_checkpoint_eos_token_ids(checkpoint_dir: str | _Path) -> tuple[int, ...]:
+    """Pure-Python detection of EOS/stop token IDs from local HF config/tokenizer JSON files."""
+    root = _Path(checkpoint_dir)
+    if not root.is_dir() or root.is_symlink():
+        raise ValueError(f"Checkpoint directory must be a real non-symlink directory: {root}")
+
+    eos_ids: list[int] = []
+
+    def _add(val: Any) -> None:
+        if type(val) is int and val >= 0 and val not in eos_ids:
+            eos_ids.append(val)
+        elif isinstance(val, list):
+            for item in val:
+                if type(item) is int and item >= 0 and item not in eos_ids:
+                    eos_ids.append(item)
+
+    for fname in ("generation_config.json", "config.json"):
+        fpath = root / fname
+        if fpath.is_file() and not fpath.is_symlink():
+            try:
+                obj = _json.loads(fpath.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, ValueError):
+                continue
+            if isinstance(obj, dict):
+                _add(obj.get("eos_token_id"))
+                text_cfg = obj.get("text_config")
+                if isinstance(text_cfg, dict):
+                    _add(text_cfg.get("eos_token_id"))
+
+    tok_cfg_path = root / "tokenizer_config.json"
+    if tok_cfg_path.is_file() and not tok_cfg_path.is_symlink():
+        try:
+            tok_cfg = _json.loads(tok_cfg_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            tok_cfg = None
+        if isinstance(tok_cfg, dict):
+            special_targets: set[str] = {"<|im_end|>", "<|endoftext|>", "<|eot_id|>"}
+            raw_eos = tok_cfg.get("eos_token")
+            if isinstance(raw_eos, str) and raw_eos:
+                special_targets.add(raw_eos)
+            elif isinstance(raw_eos, dict) and isinstance(raw_eos.get("content"), str):
+                special_targets.add(raw_eos["content"])
+            decoder = tok_cfg.get("added_tokens_decoder")
+            if isinstance(decoder, dict):
+                by_content: dict[str, int] = {}
+                for tid_str, meta in decoder.items():
+                    if tid_str.isdigit() and isinstance(meta, dict):
+                        content = meta.get("content")
+                        if isinstance(content, str) and content in special_targets:
+                            by_content[content] = int(tid_str)
+                for preferred in ("<|im_end|>", "<|endoftext|>", "<|eot_id|>"):
+                    if preferred in by_content:
+                        _add(by_content[preferred])
+                for content, tid in sorted(by_content.items()):
+                    _add(tid)
+
+    if not eos_ids:
+        raise ValueError(f"Could not detect EOS token IDs from local checkpoint metadata: {root}")
+    return tuple(eos_ids)

@@ -10,6 +10,9 @@ PYTHON_BIN=${PYTHON_BIN:-python3}
 MODE=${MODE:-strict-bf16}
 RUN_DIR=${RUN_DIR:-$REPO_ROOT/.runs/native}
 DRIVE_DIR=${DRIVE_DIR:-}
+MODEL_REPO=${MODEL_REPO:-Qwen/Qwen3.5-0.8B}
+MODEL_REVISION=${MODEL_REVISION:-}
+EXPECTED_EOS_TOKEN_IDS=${EXPECTED_EOS_TOKEN_IDS:-auto}
 BASE_MODEL_DIR=${BASE_MODEL_DIR:-}
 EDITED_MODEL_DIR=${EDITED_MODEL_DIR:-}
 LOCAL_GSM8K_SOURCE=${LOCAL_GSM8K_SOURCE:-}
@@ -74,6 +77,9 @@ Environment variables:
   PYTHON_BIN                Active Python interpreter (default: python3)
   RUN_DIR                   Fast local SSD output directory (default: .runs/native)
   DRIVE_DIR                 Optional Google Drive mirror directory for auto-hydrate/auto-mirror
+  MODEL_REPO                HuggingFace model repo ID (default: Qwen/Qwen3.5-0.8B; e.g. Qwen/Qwen3.5-35B-A3B, Qwen/Qwen4-35B-A3B)
+  MODEL_REVISION            Optional 40-char HF commit SHA (default: preset pin or resolved from model_stage_receipt.json)
+  EXPECTED_EOS_TOKEN_IDS    Comma-separated EOS token IDs or auto (default: auto)
   BASE_MODEL_DIR            Local base checkpoint directory (required for pilot/discovery)
   EDITED_MODEL_DIR          Local WP01 replayed checkpoint (required for pilot)
   LOCAL_GSM8K_SOURCE        Optional pre-downloaded MIT GSM8K JSONL/Parquet file
@@ -560,20 +566,76 @@ stage_mirror() {
         --receipt-out "$RUN_DIR/last_mirror_receipt.json" >/dev/null
 }
 
+resolve_model_identity() {
+    EFFECTIVE_MODEL_REPO="$MODEL_REPO"
+    EFFECTIVE_MODEL_REVISION="$MODEL_REVISION"
+    if [[ -z "$EFFECTIVE_MODEL_REVISION" || "${EFFECTIVE_MODEL_REVISION,,}" == "auto" ]]; then
+        if [[ -f "$RUN_DIR/model_stage_receipt.json" ]]; then
+            local rec_repo rec_rev
+            rec_repo=$(read_json_field "$RUN_DIR/model_stage_receipt.json" "repo_id" 2>/dev/null || printf '')
+            rec_rev=$(read_json_field "$RUN_DIR/model_stage_receipt.json" "resolved_revision" 2>/dev/null || printf '')
+            if [[ "$rec_repo" == "$EFFECTIVE_MODEL_REPO" && "$rec_rev" =~ ^[0-9a-f]{40}$ ]]; then
+                EFFECTIVE_MODEL_REVISION="$rec_rev"
+            fi
+        fi
+    fi
+    if [[ -z "$EFFECTIVE_MODEL_REVISION" || "${EFFECTIVE_MODEL_REVISION,,}" == "auto" ]]; then
+        if [[ "$EFFECTIVE_MODEL_REPO" == "Qwen/Qwen3.5-0.8B" ]]; then
+            EFFECTIVE_MODEL_REVISION="2fc06364715b967f1860aea9cf38778875588b17"
+        else
+            EFFECTIVE_MODEL_REVISION="0000000000000000000000000000000000000000"
+        fi
+    fi
+    if [[ "${EXPECTED_EOS_TOKEN_IDS,,}" == "auto" ]]; then
+        if [[ "$EFFECTIVE_MODEL_REPO" == "Qwen/Qwen3.5-0.8B" ]]; then
+            EFFECTIVE_EOS_IDS="248046,248044"
+        else
+            EFFECTIVE_EOS_IDS="auto"
+        fi
+    else
+        EFFECTIVE_EOS_IDS="$EXPECTED_EOS_TOKEN_IDS"
+    fi
+    if [[ "$ALLOW_UNPINNED_CHAT_TEMPLATE" == "1" || "$EFFECTIVE_MODEL_REPO" != "Qwen/Qwen3.5-0.8B" ]]; then
+        EFFECTIVE_ALLOW_UNPINNED_CHAT_TEMPLATE=1
+    else
+        EFFECTIVE_ALLOW_UNPINNED_CHAT_TEMPLATE=0
+    fi
+}
+
 stage_wp01() {
-    local base_out=${BASE_MODEL_DIR:-$RUN_DIR/models/qwen35_0.8b_base}
-    local replay_out=${EDITED_MODEL_DIR:-$RUN_DIR/models/qwen35_0.8b_wp01_replay}
-    local artifacts_out="$RUN_DIR/models/wp01_artifacts"
-    local stage_receipt="$RUN_DIR/wp01_stage_receipt.json"
     mkdir -p "$RUN_DIR/models"
-    printf '[Native] Staging pinned Qwen/Qwen3.5-0.8B base + bit-exact WP01 replay -> %s\n' "$replay_out"
-    run_cli stage-wp01 \
-        --base-dir "$base_out" \
-        --replay-dir "$replay_out" \
-        --artifacts-dir "$artifacts_out" \
-        --receipt-out "$stage_receipt" >/dev/null
-    stage_mirror
-    printf '[Native] WP01 staging verified -> %s\n' "$stage_receipt"
+    if [[ "$MODEL_REPO" == "Qwen/Qwen3.5-0.8B" ]]; then
+        local base_out=${BASE_MODEL_DIR:-$RUN_DIR/models/qwen35_0.8b_base}
+        local replay_out=${EDITED_MODEL_DIR:-$RUN_DIR/models/qwen35_0.8b_wp01_replay}
+        local artifacts_out="$RUN_DIR/models/wp01_artifacts"
+        local stage_receipt="$RUN_DIR/wp01_stage_receipt.json"
+        printf '[Native] Staging pinned Qwen/Qwen3.5-0.8B base + bit-exact WP01 replay -> %s\n' "$replay_out"
+        run_cli stage-wp01 \
+            --base-dir "$base_out" \
+            --replay-dir "$replay_out" \
+            --artifacts-dir "$artifacts_out" \
+            --receipt-out "$stage_receipt" >/dev/null
+        stage_mirror
+        printf '[Native] WP01 staging verified -> %s\n' "$stage_receipt"
+    else
+        local slug
+        slug=$(PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON_BIN" -c 'import sys; from llm_loop_fix.moe import model_slug_for_repo; print(model_slug_for_repo(sys.argv[1]))' "$MODEL_REPO")
+        local base_out=${BASE_MODEL_DIR:-$RUN_DIR/models/${slug}_base}
+        local stage_receipt="$RUN_DIR/model_stage_receipt.json"
+        local -a st_args=(
+            stage-model
+            --repo "$MODEL_REPO"
+            --output-dir "$base_out"
+            --receipt-out "$stage_receipt"
+        )
+        if [[ -n "$MODEL_REVISION" && "${MODEL_REVISION,,}" != "auto" ]]; then
+            st_args+=(--revision "$MODEL_REVISION")
+        fi
+        printf '[Native] Staging HuggingFace model %s -> %s\n' "$MODEL_REPO" "$base_out"
+        run_cli "${st_args[@]}" >/dev/null
+        stage_mirror
+        printf '[Native] Model staging verified -> %s\n' "$stage_receipt"
+    fi
 }
 
 resolve_tensor_parallel_size() {
@@ -806,7 +868,8 @@ discovery_splits_match() {
         "$splits_dir" "$clean_dir" \
         "$DIAG_COUNT" "$DEV_COUNT" "$CONF_COUNT" "$SAMPLES_PER_ITEM" "$SEED" \
         "$EFFECTIVE_BACKEND" "$EFFECTIVE_BACKEND_VERSION" "$EFFECTIVE_DTYPE" \
-        "$EFFECTIVE_MAX_NEW" "$EFFECTIVE_MAX_LEN" "$EXCLUDE_RUN_MANIFESTS" "$CLEAN_PROFILE" <<'PY'
+        "$EFFECTIVE_MAX_NEW" "$EFFECTIVE_MAX_LEN" "$EXCLUDE_RUN_MANIFESTS" "$CLEAN_PROFILE" \
+        "$EFFECTIVE_MODEL_REPO" "$EFFECTIVE_MODEL_REVISION" <<'PY'
 import hashlib
 import json
 from pathlib import Path
@@ -830,7 +893,9 @@ from llm_loop_fix.records import EvaluationRunIdentity
     max_len_raw,
     exclude_raw,
     clean_profile,
-) = sys.argv[1:15]
+    model_repo,
+    model_revision,
+) = sys.argv[1:17]
 try:
     splits_dir = Path(splits_dir_raw)
     clean_dir = Path(clean_dir_raw)
@@ -885,7 +950,9 @@ try:
             raise SystemExit(1)
         p = ident.profile
         if (
-            p.backend != backend
+            p.model_repo != model_repo
+            or p.model_revision != model_revision
+            or p.backend != backend
             or p.backend_version != backend_version
             or p.dtype != dtype
             or p.max_new_tokens != int(max_new_raw)
@@ -917,7 +984,9 @@ try:
     expected_clean_thinking = clean_profile != "v2_greedy_nothink"
     expected_clean_temp = 0.0 if clean_profile == "v2_greedy_nothink" else 0.6
     if (
-        cp.backend != backend
+        cp.model_repo != model_repo
+        or cp.model_revision != model_revision
+        or cp.backend != backend
         or cp.backend_version != backend_version
         or cp.dtype != dtype
         or cp.max_new_tokens != expected_clean_max_new
@@ -1120,6 +1189,7 @@ stage_discovery() {
     printf '[Native] export-gsm8k (split=train, source_mode=%s) -> %s\n' "$GSM8K_SOURCE_MODE" "$gsm_jsonl"
     run_cli "${exp_args[@]}" >/dev/null
 
+    resolve_model_identity
     if discovery_splits_match "$splits_dir" "$clean_dir"; then
         printf '[Native] Reusing existing frozen discovery splits and clean corpus manifests: %s\n' "$splits_dir"
     else
@@ -1131,6 +1201,9 @@ stage_discovery() {
             --input-jsonl "$gsm_jsonl"
             --output-dir "$splits_dir"
             --tokenizer "$BASE_MODEL_DIR"
+            --model-repo "$EFFECTIVE_MODEL_REPO"
+            --model-revision "$EFFECTIVE_MODEL_REVISION"
+            --expected-eos-token-ids "$EFFECTIVE_EOS_IDS"
             --diagnostic-count "$DIAG_COUNT"
             --development-count "$DEV_COUNT"
             --confirmation-count "$CONF_COUNT"
@@ -1162,6 +1235,9 @@ stage_discovery() {
             --builtin-mit-corpus
             --output-dir "$clean_dir"
             --tokenizer "$BASE_MODEL_DIR"
+            --model-repo "$EFFECTIVE_MODEL_REPO"
+            --model-revision "$EFFECTIVE_MODEL_REVISION"
+            --expected-eos-token-ids "$EFFECTIVE_EOS_IDS"
             --quarantined-run-manifest "$splits_dir/diagnostic/run.json"
             --quarantined-run-manifest "$splits_dir/development/run.json"
             --quarantined-run-manifest "$splits_dir/confirmation/run.json"
@@ -1173,12 +1249,12 @@ stage_discovery() {
             --clean-profile "$CLEAN_PROFILE"
             --git-commit "$git_commit"
         )
-        if [[ "$ALLOW_UNPINNED_CHAT_TEMPLATE" == "1" ]]; then
+        if [[ "$EFFECTIVE_ALLOW_UNPINNED_CHAT_TEMPLATE" == "1" ]]; then
             prep_args+=(--allow-unpinned-chat-template)
             clean_args+=(--allow-unpinned-chat-template)
         fi
-        printf '[Native] prepare-gsm8k (mode=train-splits, diag=%s, dev=%s, conf=%s, backend=%s@%s)\n' \
-            "$DIAG_COUNT" "$DEV_COUNT" "$CONF_COUNT" "$EFFECTIVE_BACKEND" "$EFFECTIVE_BACKEND_VERSION"
+        printf '[Native] prepare-gsm8k (model=%s, mode=train-splits, diag=%s, dev=%s, conf=%s, backend=%s@%s)\n' \
+            "$EFFECTIVE_MODEL_REPO" "$DIAG_COUNT" "$DEV_COUNT" "$CONF_COUNT" "$EFFECTIVE_BACKEND" "$EFFECTIVE_BACKEND_VERSION"
         HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${prep_args[@]}" >/dev/null
         printf '[Native] prepare-clean-corpus (profile=%s) -> %s\n' "$CLEAN_PROFILE" "$clean_dir"
         HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${clean_args[@]}" >/dev/null
@@ -1677,6 +1753,8 @@ PY
             local -a exp_args=(
                 export-validated
                 --base-model-dir "$BASE_MODEL_DIR"
+                --base-model-repo "$EFFECTIVE_MODEL_REPO"
+                --base-model-revision "$EFFECTIVE_MODEL_REVISION"
                 --trial-dir "$winner_ckpt"
                 --selection-artifact "$sel_json"
                 --confirmation-report "$conf_json"

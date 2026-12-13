@@ -11,17 +11,21 @@ import pytest
 from llm_loop_fix.cloud import diagnose_environment
 from llm_loop_fix.export import write_safetensors_pure
 from llm_loop_fix.moe import (
+    MODEL_PRESETS,
     TARGET_FAMILIES,
     classify_residual_writer,
+    detect_local_checkpoint_eos_token_ids,
     extract_routed_expert_index,
     inspect_moe_checkpoint_layout,
     is_checkpoint_mlp_writer_tensor,
     is_routed_expert_module,
     is_shared_expert_module,
+    model_slug_for_repo,
     module_matches_target_family,
     target_family_includes_routed_experts,
 )
 from llm_loop_fix.runner import _audit_checkpoint_tensors
+from llm_loop_fix.staging import stage_hf_model
 
 
 def test_moe_writer_classification_and_target_family_filters():
@@ -201,6 +205,96 @@ def test_moe_loop_record_fixture_validates_in_pure_python():
     assert len(rec.health.repetition.spans) == 1
     assert rec.health.repetition.spans[0].start == 4
     assert rec.health.repetition.spans[0].end == 10
+
+
+def test_model_presets_eos_detection_and_generic_stage_hf_model(tmp_path: Path):
+    # 1. Curated presets and backwards-compatible slugs
+    assert "Qwen/Qwen3.5-0.8B" in MODEL_PRESETS
+    assert "Qwen/Qwen3.5-35B-A3B" in MODEL_PRESETS
+    assert "Qwen/Qwen4-35B-A3B" in MODEL_PRESETS
+    assert model_slug_for_repo("Qwen/Qwen3.5-0.8B") == "qwen35_0.8b"
+    assert model_slug_for_repo("Qwen/Qwen4-35B-A3B") == "qwen4_35b_a3b"
+    assert model_slug_for_repo("custom-org/My-Model-14B") == "my-model-14b"
+
+    # 2. Pure-Python EOS auto-detection from config/tokenizer JSON
+    q3_dir = tmp_path / "qwen3_tok"
+    q3_dir.mkdir()
+    (q3_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_moe", "eos_token_id": 151645}), encoding="utf-8")
+    (q3_dir / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "eos_token": "<|im_end|>",
+                "added_tokens_decoder": {
+                    "151643": {"content": "<|endoftext|>"},
+                    "151645": {"content": "<|im_end|>"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert detect_local_checkpoint_eos_token_ids(q3_dir) == (151645, 151643)
+
+    # 3. Generic stage_hf_model: downloads once, records exact SHA + MoE layout + EOS, reuses on 2nd call!
+    out_dir = tmp_path / "qwen4_35b_a3b_base"
+    receipt_path = tmp_path / "model_stage_receipt.json"
+    fetch_calls: list[tuple[str, str]] = []
+    pinned_sha = "1" * 40
+
+    def _fake_fetch(repo: str, rev: str, dest: Path) -> None:
+        fetch_calls.append((repo, rev))
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "qwen4_moe",
+                    "text_config": {
+                        "model_type": "qwen4_moe_text",
+                        "num_experts": 256,
+                        "num_experts_per_tok": 8,
+                        "eos_token_id": [248046, 248044],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (dest / "tokenizer_config.json").write_text(json.dumps({"eos_token": "<|im_end|>"}), encoding="utf-8")
+        write_safetensors_pure(
+            dest / "model-00001-of-00001.safetensors",
+            {
+                "model.language_model.layers.0.linear_attn.out_proj.weight": ("BF16", [8, 8], b"\x00\x3f" * 64),
+                "model.language_model.layers.0.mlp.shared_expert.down_proj.weight": ("BF16", [8, 4], b"\x00\x3f" * 32),
+                "model.language_model.layers.0.mlp.experts.down_proj": ("BF16", [4, 8, 4], b"\x00\x3f" * 128),
+            },
+        )
+
+    rec1 = stage_hf_model(
+        repo_id="Qwen/Qwen4-35B-A3B",
+        output_dir=out_dir,
+        receipt_path=receipt_path,
+        resolve_revision_fn=lambda repo, rev: pinned_sha,
+        fetch_model_fn=_fake_fetch,
+    )
+    assert len(fetch_calls) == 1
+    assert rec1.reused is False
+    assert rec1.resolved_revision == pinned_sha
+    assert rec1.model_type == "qwen4_moe"
+    assert rec1.eos_token_ids == (248046, 248044)
+    assert rec1.moe_layout["is_moe"] is True
+    assert rec1.moe_layout["num_experts"] == 256
+    assert rec1.moe_layout["has_shared_expert"] is True
+    assert receipt_path.is_file()
+
+    # Second call reuses existing staged directory without re-downloading!
+    rec2 = stage_hf_model(
+        repo_id="Qwen/Qwen4-35B-A3B",
+        output_dir=out_dir,
+        receipt_path=receipt_path,
+        resolve_revision_fn=lambda repo, rev: (_ for _ in ()).throw(AssertionError("should not re-resolve")),
+        fetch_model_fn=lambda repo, rev, dest: (_ for _ in ()).throw(AssertionError("should not re-fetch")),
+    )
+    assert rec2.reused is True
+    assert rec2.resolved_revision == pinned_sha
+    assert rec2.shard_count == 1
 
 
 def test_torch_synthetic_qwen35_moe_2d_shared_expert_and_unfused_routed_experts():

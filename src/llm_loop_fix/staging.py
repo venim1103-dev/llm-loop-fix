@@ -505,3 +505,164 @@ def stage_wp01_checkpoints(
     if receipt_path is not None:
         _write_atomic_bytes(Path(receipt_path), (receipt.to_json() + "\n").encode("utf-8"))
     return receipt
+
+
+def _default_resolve_hf_revision(repo_id: str, revision: str | None) -> str:
+    """Resolve a HuggingFace repo/branch/commit reference to an exact 40-char lowercase commit SHA."""
+    if revision is not None and len(revision) == 40 and all(ch in "0123456789abcdef" for ch in revision):
+        return revision
+    from huggingface_hub import HfApi  # type: ignore[import-not-found]
+
+    api = HfApi()
+    ref = revision if (revision and revision.strip() and revision.strip().lower() != "auto") else "main"
+    info = api.model_info(repo_id=repo_id, revision=ref)
+    sha = getattr(info, "sha", None)
+    if type(sha) is not str or len(sha) != 40 or any(ch not in "0123456789abcdef" for ch in sha):
+        raise ValueError(f"Could not resolve 40-char HuggingFace commit SHA for {repo_id}@{ref!r} (got {sha!r})")
+    return sha
+
+
+@dataclass(frozen=True)
+class ModelStageReceipt:
+    """Provenance receipt for a staged HuggingFace base model checkpoint (dense or MoE)."""
+
+    output_dir: str
+    repo_id: str
+    requested_revision: str | None
+    resolved_revision: str
+    model_type: str | None
+    shard_filenames: tuple[str, ...]
+    shard_count: int
+    total_shard_bytes: int
+    tensor_count: int
+    mtp_tensor_count: int
+    eos_token_ids: tuple[int, ...]
+    moe_layout: dict[str, Any]
+    config_sha256: str
+    reused: bool
+    schema_version: int = field(default=1, init=False)
+    record_type: str = field(default="model_stage_receipt", init=False)
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["shard_filenames"] = list(self.shard_filenames)
+        payload["eos_token_ids"] = list(self.eos_token_ids)
+        return payload
+
+    @property
+    def sha256(self) -> str:
+        encoded = json.dumps(
+            self.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    def to_json(self) -> str:
+        payload = dict(self.to_dict())
+        payload["receipt_sha256"] = self.sha256
+        return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def stage_hf_model(
+    *,
+    repo_id: str,
+    output_dir: str | Path,
+    revision: str | None = None,
+    receipt_path: str | Path | None = None,
+    resolve_revision_fn: Callable[[str, str | None], str] | None = None,
+    fetch_model_fn: Callable[[str, str, Path], None] | None = None,
+) -> ModelStageReceipt:
+    """Download/reuse any HuggingFace model checkpoint at a resolved 40-char commit SHA and audit its layout."""
+    from .moe import MODEL_PRESETS, detect_local_checkpoint_eos_token_ids, inspect_moe_checkpoint_layout
+    from .runner import inspect_safetensors_checkpoint
+
+    if type(repo_id) is not str or not repo_id.strip() or "/" not in repo_id:
+        raise ValueError(f"repo_id must be a HuggingFace 'owner/name' repository ID (got {repo_id!r})")
+    clean_repo = repo_id.strip()
+
+    out_dir = Path(output_dir)
+    if out_dir.is_symlink():
+        raise ValueError(f"output_dir must not be a symlink: {out_dir}")
+
+    req_rev = revision.strip() if isinstance(revision, str) and revision.strip() else None
+    if req_rev is None and clean_repo in MODEL_PRESETS and MODEL_PRESETS[clean_repo].pinned_revision is not None:
+        req_rev = MODEL_PRESETS[clean_repo].pinned_revision
+
+    resolver = _default_resolve_hf_revision if resolve_revision_fn is None else resolve_revision_fn
+    fetcher = _default_fetch_base_checkpoint if fetch_model_fn is None else fetch_model_fn
+
+    # Reuse if an existing verified staging receipt matches this exact repo & requested/resolved revision
+    reused = False
+    rpath = Path(receipt_path) if receipt_path is not None else (out_dir / "model_stage_receipt.json")
+    existing_receipt: dict[str, Any] | None = None
+    if rpath.is_file() and not rpath.is_symlink():
+        try:
+            loaded = json.loads(rpath.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and loaded.get("record_type") == "model_stage_receipt":
+                existing_receipt = loaded
+        except (OSError, UnicodeError, ValueError):
+            existing_receipt = None
+
+    resolved_rev: str | None = None
+    if (
+        existing_receipt is not None
+        and existing_receipt.get("repo_id") == clean_repo
+        and (req_rev is None or req_rev.lower() == "auto" or existing_receipt.get("resolved_revision") == req_rev)
+        and out_dir.is_dir()
+        and (out_dir / "config.json").is_file()
+    ):
+        cand_shards = sorted(p for p in out_dir.iterdir() if p.is_file() and not p.is_symlink() and p.suffix == ".safetensors")
+        if (
+            cand_shards
+            and [p.name for p in cand_shards] == existing_receipt.get("shard_filenames")
+            and sum(p.stat().st_size for p in cand_shards) == existing_receipt.get("total_shard_bytes")
+            and type(existing_receipt.get("resolved_revision")) is str
+            and len(existing_receipt["resolved_revision"]) == 40
+        ):
+            resolved_rev = existing_receipt["resolved_revision"]
+            reused = True
+
+    if not reused:
+        resolved_rev = resolver(clean_repo, req_rev)
+        _validate_commit(resolved_rev, "resolved_revision")
+        fetcher(clean_repo, resolved_rev, out_dir)
+
+    assert resolved_rev is not None
+    cfg_path = out_dir / "config.json"
+    if not cfg_path.is_file() or cfg_path.is_symlink():
+        raise ValueError(f"Staged model directory missing regular config.json: {out_dir}")
+    cfg_bytes = cfg_path.read_bytes()
+    cfg_sha256 = hashlib.sha256(cfg_bytes).hexdigest()
+    cfg_obj = json.loads(cfg_bytes.decode("utf-8"))
+    model_type = str(cfg_obj.get("model_type")) if isinstance(cfg_obj, dict) and cfg_obj.get("model_type") else None
+
+    shard_paths = sorted(p for p in out_dir.iterdir() if p.is_file() and not p.is_symlink() and p.suffix == ".safetensors")
+    if not shard_paths:
+        raise ValueError(f"Staged model directory contains no .safetensors files: {out_dir}")
+
+    tensors = inspect_safetensors_checkpoint(out_dir)
+    mtp_count = sum(1 for k in tensors if k.startswith("mtp."))
+    moe_layout = inspect_moe_checkpoint_layout(tensors, cfg_obj if isinstance(cfg_obj, dict) else None)
+    try:
+        eos_ids = detect_local_checkpoint_eos_token_ids(out_dir)
+    except ValueError:
+        eos_ids = ()
+
+    receipt = ModelStageReceipt(
+        output_dir=str(out_dir),
+        repo_id=clean_repo,
+        requested_revision=req_rev,
+        resolved_revision=resolved_rev,
+        model_type=model_type,
+        shard_filenames=tuple(p.name for p in shard_paths),
+        shard_count=len(shard_paths),
+        total_shard_bytes=sum(p.stat().st_size for p in shard_paths),
+        tensor_count=len(tensors),
+        mtp_tensor_count=mtp_count,
+        eos_token_ids=eos_ids,
+        moe_layout=moe_layout,
+        config_sha256=cfg_sha256,
+        reused=reused,
+    )
+    if receipt_path is not None:
+        _write_atomic_bytes(Path(receipt_path), (receipt.to_json() + "\n").encode("utf-8"))
+    return receipt

@@ -21,11 +21,14 @@ from .cloud import (
 from .detector import TokenTailSpec, diagnose_generation_batch
 from .evaluation import grade_and_observe_batch
 from .export import apply_validated_patch, export_validated_repair
+from .moe import detect_local_checkpoint_eos_token_ids
 from .records import (
     BatchLimits,
     EvaluationRunIdentity,
     GenerationRecord,
     SOURCE_CHAT_TEMPLATE_SHA256,
+    SOURCE_MODEL_REPO,
+    SOURCE_MODEL_REVISION,
     _reject_constant,
     _unique_object,
     load_generation_records_jsonl,
@@ -72,7 +75,7 @@ from .selection import (
     evaluate_confirmation_gate,
     select_development_candidate,
 )
-from .staging import stage_wp01_checkpoints
+from .staging import stage_hf_model, stage_wp01_checkpoints
 
 _MAX_PROFILE_MANIFEST_BYTES = 64 * 1048576
 
@@ -133,6 +136,14 @@ def _parse_eos_ids(raw: str) -> tuple[int, ...]:
     if any(value < 0 for value in values) or len(set(values)) != len(values):
         raise ValueError("Expected unique nonnegative integer EOS token IDs")
     return values
+
+
+def _resolve_eos_ids(raw: str, checkpoint_dir: str | None) -> tuple[int, ...]:
+    if raw.strip().lower() == "auto":
+        if not checkpoint_dir:
+            raise ValueError("--expected-eos-token-ids=auto requires a local checkpoint/tokenizer directory")
+        return detect_local_checkpoint_eos_token_ids(checkpoint_dir)
+    return _parse_eos_ids(raw)
 
 
 def _write_json_atomic(path: str, text: str) -> None:
@@ -311,6 +322,8 @@ def main() -> None:
         default="source_reproduction",
         help="Evaluation track for pilot mode (default: source_reproduction; use validated_repair for exploratory/CPU profiles)",
     )
+    prep.add_argument("--model-repo", default=SOURCE_MODEL_REPO, help="HuggingFace model repo ID recorded in frozen run profile")
+    prep.add_argument("--model-revision", default=SOURCE_MODEL_REVISION, help="40-char HuggingFace commit SHA recorded in frozen run profile")
     prep.add_argument("--dependency-lock-sha256", default="0" * 64)
     prep.add_argument("--git-commit", default="0" * 40)
     prep.add_argument("--expected-chat-template-sha256", default=SOURCE_CHAT_TEMPLATE_SHA256)
@@ -318,6 +331,7 @@ def main() -> None:
     prep.add_argument(
         "--expected-eos-token-ids",
         default=",".join(str(token) for token in QWEN35_EXPECTED_EOS_TOKEN_IDS),
+        help="Comma-separated expected EOS token IDs or 'auto' to detect from --tokenizer",
     )
     prep.add_argument("--quarantined-prompt-sha256", action="append", default=[])
     prep.add_argument("--quarantined-normalized-prompt-sha256", action="append", default=[])
@@ -403,6 +417,8 @@ def main() -> None:
     clean_prep.add_argument("--source-revision", help="Optional 40-char lowercase hex revision for --input-jsonl")
     clean_prep.add_argument("--license-id", default="MIT")
     clean_prep.add_argument("--tokenizer", required=True, help="Local pinned tokenizer directory")
+    clean_prep.add_argument("--model-repo", default=SOURCE_MODEL_REPO, help="HuggingFace model repo ID recorded in frozen run profile")
+    clean_prep.add_argument("--model-revision", default=SOURCE_MODEL_REVISION, help="40-char HuggingFace commit SHA recorded in frozen run profile")
     clean_prep.add_argument("--item-count", type=int, help="Optional subset count (omit for all items)")
     clean_prep.add_argument("--seed", type=int, default=0)
     clean_prep.add_argument("--samples-per-item", type=int, default=1)
@@ -424,6 +440,7 @@ def main() -> None:
     clean_prep.add_argument(
         "--expected-eos-token-ids",
         default=",".join(str(token) for token in QWEN35_EXPECTED_EOS_TOKEN_IDS),
+        help="Comma-separated expected EOS token IDs or 'auto' to detect from --tokenizer",
     )
     clean_prep.add_argument("--quarantined-run-manifest", action="append", default=[])
     clean_prep.add_argument("--quarantined-prompt-sha256", action="append", default=[])
@@ -806,6 +823,15 @@ def main() -> None:
     st_wp01.add_argument("--receipt-out", help="Optional atomic JSON output path for Wp01StageReceipt")
     st_wp01.add_argument("--base-only", action="store_true", help="Stage and SHA-256 verify only the pinned base checkpoint")
 
+    st_mod = subparsers.add_parser(
+        "stage-model",
+        help="Download/reuse any HuggingFace model checkpoint at a resolved 40-char commit SHA and inspect its dense/MoE layout",
+    )
+    st_mod.add_argument("--repo", required=True, help="HuggingFace model repo ID (e.g. Qwen/Qwen3.5-35B-A3B, Qwen/Qwen4-35B-A3B)")
+    st_mod.add_argument("--revision", help="Optional branch/tag or 40-char commit SHA (default: preset pin or resolved main SHA)")
+    st_mod.add_argument("--output-dir", required=True, help="Destination local directory for immutable base checkpoint")
+    st_mod.add_argument("--receipt-out", help="Optional atomic JSON output path for ModelStageReceipt")
+
     ren_rep = subparsers.add_parser(
         "render-report",
         help="Render a self-contained offline HTML + Markdown paired comparison dashboard from graded records",
@@ -875,7 +901,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.command == "admit-runtime":
         try:
-            eos_ids = _parse_eos_ids(args.expected_eos_token_ids)
+            eos_ids = _resolve_eos_ids(args.expected_eos_token_ids, args.checkpoint)
             chat_sha = None if args.allow_unpinned_chat_template else args.expected_chat_template_sha256
             receipt = admit_ngc_runtime(
                 args.checkpoint,
@@ -956,9 +982,11 @@ def main() -> None:
 
     if args.command == "prepare-gsm8k":
         try:
-            eos_ids = _parse_eos_ids(args.expected_eos_token_ids)
+            eos_ids = _resolve_eos_ids(args.expected_eos_token_ids, args.tokenizer)
             common_kwargs = dict(
                 tokenizer_path=args.tokenizer,
+                model_repo=args.model_repo,
+                model_revision=args.model_revision,
                 seed=args.seed,
                 samples_per_item=args.samples_per_item,
                 backend=args.backend,
@@ -1002,7 +1030,7 @@ def main() -> None:
 
     if args.command == "prepare-clean-corpus":
         try:
-            eos_ids = _parse_eos_ids(args.expected_eos_token_ids)
+            eos_ids = _resolve_eos_ids(args.expected_eos_token_ids, args.tokenizer)
             receipt = prepare_clean_corpus(
                 args.output_dir,
                 use_builtin_mit_corpus=args.builtin_mit_corpus,
@@ -1011,6 +1039,8 @@ def main() -> None:
                 source_revision=args.source_revision,
                 license_id=args.license_id,
                 tokenizer_path=args.tokenizer,
+                model_repo=args.model_repo,
+                model_revision=args.model_revision,
                 item_count=args.item_count,
                 seed=args.seed,
                 samples_per_item=args.samples_per_item,
@@ -1602,6 +1632,19 @@ def main() -> None:
                 artifacts_dir=args.artifacts_dir,
                 receipt_path=args.receipt_out,
                 stage_replay=not args.base_only,
+            )
+            print(receipt.to_json())
+        except (OSError, UnicodeError, ValueError, RuntimeError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "stage-model":
+        try:
+            receipt = stage_hf_model(
+                repo_id=args.repo,
+                output_dir=args.output_dir,
+                revision=args.revision,
+                receipt_path=args.receipt_out,
             )
             print(receipt.to_json())
         except (OSError, UnicodeError, ValueError, RuntimeError, RecursionError, ImportError) as error:

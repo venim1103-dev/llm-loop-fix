@@ -342,6 +342,8 @@ def _vllm_runtime_kwargs(
 
 def _is_multimodal_checkpoint(checkpoint_path: Path) -> bool:
     """Return True when a local checkpoint config.json declares a vision/multimodal model."""
+    from .moe import QWEN_VLM_MODEL_TYPES
+
     config_path = checkpoint_path / "config.json" if checkpoint_path.is_dir() else None
     if config_path is None or not config_path.is_file() or config_path.is_symlink():
         return False
@@ -352,6 +354,8 @@ def _is_multimodal_checkpoint(checkpoint_path: Path) -> bool:
     if not isinstance(cfg, dict):
         return False
     if isinstance(cfg.get("vision_config"), dict):
+        return True
+    if str(cfg.get("model_type", "")) in QWEN_VLM_MODEL_TYPES:
         return True
     archs = cfg.get("architectures")
     if isinstance(archs, list) and any(
@@ -924,9 +928,15 @@ def load_local_transformers_model(
     try:
         model = AutoModelForCausalLM.from_pretrained(os.fspath(model_path), **load_kwargs)
     except ValueError:
-        from transformers import AutoModelForImageTextToText
+        try:
+            from transformers import AutoModelForImageTextToText
 
-        model = AutoModelForImageTextToText.from_pretrained(os.fspath(model_path), **load_kwargs)
+            model = AutoModelForImageTextToText.from_pretrained(os.fspath(model_path), **load_kwargs)
+        except (ImportError, ValueError):
+            auto_mm = getattr(_transformers, "AutoModelForMultimodalLM", None)
+            if auto_mm is None:
+                raise
+            model = auto_mm.from_pretrained(os.fspath(model_path), **load_kwargs)
     if device_map is None:
         model.to(resolved_device)
     model.eval()
