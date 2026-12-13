@@ -54,6 +54,7 @@ from .pilot import (
 from .prepare import CLEAN_CORPUS_PROFILES, prepare_clean_corpus, prepare_gsm8k_pilot, prepare_gsm8k_train_splits
 from .report import build_paired_comparison_report
 from .runner import (
+    EarlyStopLoopConfig,
     QWEN35_EXPECTED_EOS_TOKEN_IDS,
     QWEN35_EXPECTED_MTP_TENSOR_COUNT,
     QWEN35_EXPECTED_TARGET_DTYPE,
@@ -264,6 +265,16 @@ def main() -> None:
         default="auto",
         help="Execution device when the frozen profile uses backend='transformers' (default: auto)",
     )
+    gen.add_argument(
+        "--early-stop-loop",
+        action="store_true",
+        help="Abort individual rollouts locked in exact periodic loops (diagnostic/development splits only; refused on confirmation/clean)",
+    )
+    gen.add_argument("--early-stop-max-period", type=int, default=256)
+    gen.add_argument("--early-stop-min-repeats", type=int, default=6)
+    gen.add_argument("--early-stop-min-loop-tokens", type=int, default=1024)
+    gen.add_argument("--early-stop-tail-window", type=int, default=2048)
+    gen.add_argument("--early-stop-check-interval", type=int, default=256)
 
     prep = subparsers.add_parser(
         "prepare-gsm8k",
@@ -886,6 +897,17 @@ def main() -> None:
                 identity,
                 limits=limits,
             )
+            early_stop_cfg = (
+                EarlyStopLoopConfig(
+                    max_period=args.early_stop_max_period,
+                    min_repeats=args.early_stop_min_repeats,
+                    min_loop_tokens=args.early_stop_min_loop_tokens,
+                    tail_window=args.early_stop_tail_window,
+                    check_interval=args.early_stop_check_interval,
+                )
+                if args.early_stop_loop
+                else None
+            )
             summary = run_resumable_generation(
                 identity,
                 candidate_id=args.candidate_id,
@@ -899,6 +921,7 @@ def main() -> None:
                 gpu_memory_utilization=args.gpu_memory_utilization,
                 enforce_eager=args.enforce_eager,
                 device=args.device,
+                early_stop_loop=early_stop_cfg,
             )
             print(json.dumps(summary.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
         except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:

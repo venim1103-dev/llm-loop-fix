@@ -54,6 +54,7 @@ ALLOW_UNAVAILABLE_TAIL_HEALTH=${ALLOW_UNAVAILABLE_TAIL_HEALTH:-1}
 ALLOW_JSONL_SHRINK=${ALLOW_JSONL_SHRINK:-0}
 EXPORT_VALIDATED_PATCH=${EXPORT_VALIDATED_PATCH:-1}
 EXPORT_VALIDATED_CHECKPOINT=${EXPORT_VALIDATED_CHECKPOINT:-0}
+EARLY_STOP_LOOP=${EARLY_STOP_LOOP:-0}
 
 usage() {
     local code=${1:-2}
@@ -97,6 +98,7 @@ Environment variables:
   ALLOW_JSONL_SHRINK        1 to force mirror .jsonl copies to overwrite larger local .jsonl files on hydrate (default: 0)
   EXPORT_VALIDATED_PATCH    1 (default) to auto-export compact WP09 patch on confirmed WP07 pass (mirrored to Drive)
   EXPORT_VALIDATED_CHECKPOINT  1 to also export full WP08 validated checkpoint directory locally (default: 0)
+  EARLY_STOP_LOOP           1 to abort rollouts locked in exact periodic loops during diag/dev ONLY (default: 0; never used on confirmation/clean)
 EOF
     exit "$code"
 }
@@ -552,6 +554,7 @@ generate_and_grade() {
     local model_dir=$5
     local candidate_id=$6
     local out_dir=$7
+    local allow_early_stop=${8:-0}
 
     mkdir -p "$out_dir"
     local raw_jsonl="$out_dir/${candidate_id}.jsonl"
@@ -580,8 +583,13 @@ generate_and_grade() {
                 gen_args+=(--enforce-eager)
             fi
         fi
-        printf '[Native] generate-records backend=%s device=%s candidate=%s\n' \
-            "$EFFECTIVE_BACKEND" "$EFFECTIVE_DEVICE" "$candidate_id"
+        local early_stop_flag=0
+        if [[ "$allow_early_stop" == "1" && "$EARLY_STOP_LOOP" == "1" ]]; then
+            gen_args+=(--early-stop-loop)
+            early_stop_flag=1
+        fi
+        printf '[Native] generate-records backend=%s device=%s candidate=%s early_stop_loop=%s\n' \
+            "$EFFECTIVE_BACKEND" "$EFFECTIVE_DEVICE" "$candidate_id" "$early_stop_flag"
         HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${gen_args[@]}" >/dev/null
         rm -f "$graded_jsonl" "$summary_json"
         stage_mirror
@@ -1130,7 +1138,7 @@ stage_discovery() {
     clean_sha=$(read_json_field "$clean_rec" "artifact.run_sha256")
     clean_prompts_sha=$(read_json_field "$clean_rec" "artifact.prompts_sha256")
 
-    generate_and_grade "$splits_dir/diagnostic/run.json" "$diag_sha" "$splits_dir/diagnostic/prompts.json" "$diag_prompts_sha" "$BASE_MODEL_DIR" "base" "$diag_dir"
+    generate_and_grade "$splits_dir/diagnostic/run.json" "$diag_sha" "$splits_dir/diagnostic/prompts.json" "$diag_prompts_sha" "$BASE_MODEL_DIR" "base" "$diag_dir" "1"
 
     local trial_rec="$trial_dir/trial_candidates_receipt.json"
     local loc_args=(
@@ -1186,7 +1194,7 @@ stage_discovery() {
         return 0
     fi
 
-    generate_and_grade "$splits_dir/development/run.json" "$dev_sha" "$splits_dir/development/prompts.json" "$dev_prompts_sha" "$BASE_MODEL_DIR" "base" "$dev_dir"
+    generate_and_grade "$splits_dir/development/run.json" "$dev_sha" "$splits_dir/development/prompts.json" "$dev_prompts_sha" "$BASE_MODEL_DIR" "base" "$dev_dir" "1"
     if [[ "$MEASURE_PPL" == "1" ]] && ! perplexity_cache_matches "$ppl_dir/base.perplexity.json" "$clean_sha"; then
         HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli measure-perplexity \
             --run-manifest "$clean_dir/run.json" \
@@ -1223,7 +1231,7 @@ stage_discovery() {
                 rematerialized_shards=1
             fi
         fi
-        generate_and_grade "$splits_dir/development/run.json" "$dev_sha" "$splits_dir/development/prompts.json" "$dev_prompts_sha" "$ckpt_dir" "$cand_id" "$dev_dir"
+        generate_and_grade "$splits_dir/development/run.json" "$dev_sha" "$splits_dir/development/prompts.json" "$dev_prompts_sha" "$ckpt_dir" "$cand_id" "$dev_dir" "1"
         if [[ "$MEASURE_PPL" == "1" ]] && ! perplexity_cache_matches "$ppl_dir/${cand_id}.perplexity.json" "$clean_sha"; then
             HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli measure-perplexity \
                 --run-manifest "$clean_dir/run.json" \
@@ -1374,7 +1382,7 @@ PY
                 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${loc_args[@]}" --rematerialize-missing-shards >/dev/null
                 rematerialized_shards=1
             fi
-            generate_and_grade "$splits_dir/development/run.json" "$dev_sha" "$splits_dir/development/prompts.json" "$dev_prompts_sha" "$ckpt_dir" "$cand_id" "$dev_dir"
+            generate_and_grade "$splits_dir/development/run.json" "$dev_sha" "$splits_dir/development/prompts.json" "$dev_prompts_sha" "$ckpt_dir" "$cand_id" "$dev_dir" "1"
             if [[ "$MEASURE_PPL" == "1" ]] && ! perplexity_cache_matches "$ppl_dir/${cand_id}.perplexity.json" "$clean_sha"; then
                 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli measure-perplexity \
                     --run-manifest "$clean_dir/run.json" \

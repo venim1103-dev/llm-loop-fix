@@ -485,6 +485,66 @@ def admit_ngc_runtime(
 
 
 @dataclass(frozen=True)
+class EarlyStopLoopConfig:
+    """Configuration for streaming loop-abort early stopping (diagnostic/development splits only).
+
+    Aborts an individual rollout once its trailing tokens are locked in an exact
+    periodic cycle of period <= ``max_period`` repeating at least ``min_repeats``
+    times and spanning at least ``min_loop_tokens`` consecutive tokens.
+    """
+
+    max_period: int = 256
+    min_repeats: int = 6
+    min_loop_tokens: int = 1024
+    tail_window: int = 2048
+    check_interval: int = 256
+
+    def __post_init__(self) -> None:
+        for name in ("max_period", "min_repeats", "min_loop_tokens", "tail_window", "check_interval"):
+            val = getattr(self, name)
+            if type(val) is not int or val < 1:
+                raise ValueError(f"EarlyStopLoopConfig.{name} must be a positive integer")
+        if self.min_repeats < 3:
+            raise ValueError("EarlyStopLoopConfig.min_repeats must be at least 3")
+        if self.min_loop_tokens > self.tail_window:
+            raise ValueError("EarlyStopLoopConfig.min_loop_tokens must not exceed tail_window")
+        if self.max_period * self.min_repeats > self.tail_window * 2:
+            raise ValueError("EarlyStopLoopConfig.max_period * min_repeats exceeds 2 * tail_window")
+
+    def to_dict(self) -> dict[str, int]:
+        return asdict(self)
+
+
+def detect_early_stop_loop(
+    token_ids: Sequence[int],
+    config: EarlyStopLoopConfig | None = None,
+) -> tuple[bool, int, int, int]:
+    """Detect whether the suffix of ``token_ids`` is locked in an exact periodic loop.
+
+    Returns ``(is_loop, period, repeats, covered_tokens)``.
+    """
+    cfg = EarlyStopLoopConfig() if config is None else config
+    n = len(token_ids)
+    if n < cfg.min_loop_tokens:
+        return False, 0, 0, 0
+    tail = token_ids[n - min(n, cfg.tail_window):]
+    m = len(tail)
+    max_p = min(cfg.max_period, m // cfg.min_repeats)
+    for period in range(1, max_p + 1):
+        match_len = 0
+        for idx in range(m - 1, period - 1, -1):
+            if tail[idx] == tail[idx - period]:
+                match_len += 1
+            else:
+                break
+        covered = match_len + period
+        repeats = covered // period
+        if repeats >= cfg.min_repeats and covered >= cfg.min_loop_tokens:
+            return True, period, repeats, covered
+    return False, 0, 0, 0
+
+
+@dataclass(frozen=True)
 class ResumableGenerationSummary:
     """Compact summary emitted after resumable generation completes."""
 
@@ -502,6 +562,7 @@ class ResumableGenerationSummary:
     elapsed_seconds: float
     tokens_per_second: float | None
     peak_vram_bytes: int | None
+    early_stop_loop_aborts: int = 0
     schema_version: int = field(default=1, init=False)
     record_type: str = field(default="resumable_generation_summary", init=False)
 
@@ -515,6 +576,109 @@ class _BoundVllmOutput:
     prompt_token_ids: tuple[int, ...]
     outputs: Sequence[Any]
     finished: bool
+    early_stop_aborts: int = 0
+
+
+def _add_vllm_engine_request(engine: Any, sub_id: str, prompt_dict: dict[str, Any], params: Any) -> None:
+    import inspect
+
+    sig = inspect.signature(engine.add_request)
+    param_names = list(sig.parameters)
+    if "inputs" in param_names:
+        engine.add_request(sub_id, inputs=prompt_dict, params=params)
+    elif "prompt" in param_names:
+        engine.add_request(sub_id, prompt=prompt_dict, params=params)
+    else:
+        engine.add_request(sub_id, prompt_dict, params)
+
+
+def _run_vllm_chunk_with_early_stop(
+    engine: Any,
+    sampling_params_cls: Any,
+    requests: tuple[tuple[EvaluationItem, str, tuple[int, ...]], ...],
+    sampling_kwargs: dict[str, Any],
+    config: EarlyStopLoopConfig,
+) -> tuple[_BoundVllmOutput, ...]:
+    """Stream a chunk through vLLM's LLMEngine and abort individual samples locked in loops."""
+    n_samples = int(sampling_kwargs.get("n", 1))
+    base_seed = sampling_kwargs.get("seed")
+    sub_meta: dict[str, tuple[int, int]] = {}
+    prompt_by_idx: dict[int, tuple[int, ...]] = {}
+    req_id_by_idx: dict[int, str] = {}
+
+    for req_idx, (_, request_id, prompt_ids) in enumerate(requests):
+        prompt_by_idx[req_idx] = tuple(prompt_ids)
+        req_id_by_idx[req_idx] = request_id
+        for sample_idx in range(n_samples):
+            sub_id = f"{request_id}::s{sample_idx}"
+            sub_meta[sub_id] = (req_idx, sample_idx)
+            single_kwargs = dict(sampling_kwargs)
+            single_kwargs["n"] = 1
+            if base_seed is not None and not isinstance(base_seed, bool):
+                single_kwargs["seed"] = (int(base_seed) + sample_idx) & 0x7FFFFFFF
+            params = sampling_params_cls(**single_kwargs)
+            _add_vllm_engine_request(engine, sub_id, {"prompt_token_ids": list(prompt_ids)}, params)
+
+    finished_completions: dict[tuple[int, int], _BoundTransformersCompletion] = {}
+    aborted_per_req: dict[int, int] = {idx: 0 for idx in range(len(requests))}
+    aborted_ids: set[str] = set()
+    last_checked: dict[str, int] = {}
+
+    while engine.has_unfinished_requests():
+        step_outputs = engine.step()
+        to_abort: list[str] = []
+        for out in step_outputs:
+            sub_id = out.request_id
+            if sub_id not in sub_meta or sub_id in aborted_ids:
+                continue
+            req_idx, sample_idx = sub_meta[sub_id]
+            comp = out.outputs[0]
+            toks = tuple(int(t) for t in comp.token_ids)
+            if out.finished:
+                finished_completions[(req_idx, sample_idx)] = _BoundTransformersCompletion(
+                    index=sample_idx,
+                    token_ids=toks,
+                    text=comp.text,
+                    finish_reason=comp.finish_reason,
+                    stop_reason=getattr(comp, "stop_reason", None),
+                )
+                continue
+            prev_len = last_checked.get(sub_id, 0)
+            if len(toks) >= config.min_loop_tokens and (len(toks) - prev_len) >= config.check_interval:
+                last_checked[sub_id] = len(toks)
+                is_loop, _period, _reps, _cov = detect_early_stop_loop(toks, config)
+                if is_loop:
+                    aborted_ids.add(sub_id)
+                    to_abort.append(sub_id)
+                    aborted_per_req[req_idx] += 1
+                    finished_completions[(req_idx, sample_idx)] = _BoundTransformersCompletion(
+                        index=sample_idx,
+                        token_ids=toks,
+                        text=comp.text,
+                        finish_reason="length",
+                        stop_reason=None,
+                    )
+        if to_abort:
+            engine.abort_request(to_abort)
+
+    bound: list[_BoundVllmOutput] = []
+    for req_idx in range(len(requests)):
+        completions: list[_BoundTransformersCompletion] = []
+        for sample_idx in range(n_samples):
+            comp = finished_completions.get((req_idx, sample_idx))
+            if comp is None:
+                raise ValueError(f"vLLM streaming early-stop missing completion for {req_id_by_idx[req_idx]} sample {sample_idx}")
+            completions.append(comp)
+        bound.append(
+            _BoundVllmOutput(
+                request_id=req_id_by_idx[req_idx],
+                prompt_token_ids=prompt_by_idx[req_idx],
+                outputs=tuple(completions),
+                finished=True,
+                early_stop_aborts=aborted_per_req[req_idx],
+            )
+        )
+    return tuple(bound)
 
 
 def _build_default_vllm_batch_fn(
@@ -523,6 +687,7 @@ def _build_default_vllm_batch_fn(
     *,
     gpu_memory_utilization: float | None = None,
     enforce_eager: bool = False,
+    early_stop_loop: EarlyStopLoopConfig | None = None,
 ) -> Callable[[tuple[tuple[EvaluationItem, str, tuple[int, ...]], ...], dict[str, Any]], Sequence[VllmRequestOutput]]:
     from vllm import LLM, SamplingParams
 
@@ -541,10 +706,25 @@ def _build_default_vllm_batch_fn(
         llm_kwargs["enforce_eager"] = True
     llm = LLM(**llm_kwargs)
 
+    engine = getattr(llm, "llm_engine", None)
+    can_stream_abort = (
+        early_stop_loop is not None
+        and engine is not None
+        and all(hasattr(engine, attr) for attr in ("add_request", "step", "abort_request", "has_unfinished_requests"))
+    )
+
     def generate_chunk(
         requests: tuple[tuple[EvaluationItem, str, tuple[int, ...]], ...],
         sampling_kwargs: dict[str, Any],
     ) -> tuple[_BoundVllmOutput, ...]:
+        if can_stream_abort and early_stop_loop is not None:
+            return _run_vllm_chunk_with_early_stop(
+                engine,
+                SamplingParams,
+                requests,
+                sampling_kwargs,
+                early_stop_loop,
+            )
         params = SamplingParams(**sampling_kwargs)
         prompts = [{"prompt_token_ids": list(prompt_ids)} for _, _, prompt_ids in requests]
         raw_outputs = llm.generate(prompts=prompts, sampling_params=params)
@@ -616,6 +796,7 @@ def _build_default_transformers_batch_fn(
     run_identity: EvaluationRunIdentity,
     *,
     device: str = "auto",
+    early_stop_loop: EarlyStopLoopConfig | None = None,
 ) -> Callable[[tuple[tuple[EvaluationItem, str, tuple[int, ...]], ...], dict[str, Any]], Sequence[VllmRequestOutput]]:
     import torch
     from transformers import AutoTokenizer
@@ -649,6 +830,14 @@ def _build_default_transformers_batch_fn(
         pad_token_id = profile.eos_token_ids[0]
     eos_set = set(profile.eos_token_ids)
 
+    stopping_criteria_base: Any = None
+    stopping_criteria_list_cls: Any = None
+    if early_stop_loop is not None:
+        from transformers import StoppingCriteria, StoppingCriteriaList
+
+        stopping_criteria_base = StoppingCriteria
+        stopping_criteria_list_cls = StoppingCriteriaList
+
     def generate_chunk(
         requests: tuple[tuple[EvaluationItem, str, tuple[int, ...]], ...],
         sampling_kwargs: dict[str, Any],
@@ -663,6 +852,7 @@ def _build_default_transformers_batch_fn(
             input_ids = torch.tensor([list(prompt_ids)], dtype=torch.long, device=resolved_device)
             attention_mask = torch.ones_like(input_ids)
             completions: list[_BoundTransformersCompletion] = []
+            req_aborts = 0
             for sample_idx in range(n_samples):
                 sample_seed = (base_seed + sample_idx) & 0x7FFFFFFF
                 torch.manual_seed(sample_seed)
@@ -680,13 +870,37 @@ def _build_default_transformers_batch_fn(
                     gen_kwargs["temperature"] = float(sampling_kwargs["temperature"])
                     gen_kwargs["top_p"] = float(sampling_kwargs["top_p"])
                     gen_kwargs["top_k"] = int(sampling_kwargs["top_k"])
+                aborted_flag = [False]
+                if early_stop_loop is not None and stopping_criteria_base is not None:
+                    prompt_len = len(prompt_ids)
+                    cfg = early_stop_loop
+
+                    class _LoopAbortCriteria(stopping_criteria_base):  # type: ignore[valid-type,misc]
+                        def __init__(self) -> None:
+                            self._last_checked = 0
+
+                        def __call__(self, cur_ids: Any, scores: Any, **kwargs: Any) -> bool:
+                            gen_len = int(cur_ids.shape[1]) - prompt_len
+                            if gen_len >= cfg.min_loop_tokens and (gen_len - self._last_checked) >= cfg.check_interval:
+                                self._last_checked = gen_len
+                                toks = cur_ids[0, prompt_len:].tolist()
+                                if detect_early_stop_loop(toks, cfg)[0]:
+                                    aborted_flag[0] = True
+                                    return True
+                            return False
+
+                    gen_kwargs["stopping_criteria"] = stopping_criteria_list_cls([_LoopAbortCriteria()])
                 with torch.no_grad():
                     out_tensor = model.generate(**gen_kwargs)
                 gen_slice = out_tensor[0, len(prompt_ids):].tolist()
                 gen_tokens = tuple(int(tok) for tok in gen_slice)
-                if gen_tokens and gen_tokens[-1] in eos_set:
+                if aborted_flag[0]:
+                    req_aborts += 1
+                    finish_reason = "length"
+                    stop_reason: int | str | None = None
+                elif gen_tokens and gen_tokens[-1] in eos_set:
                     finish_reason = "stop"
-                    stop_reason: int | str | None = gen_tokens[-1]
+                    stop_reason = gen_tokens[-1]
                 else:
                     finish_reason = "length"
                     stop_reason = None
@@ -706,6 +920,7 @@ def _build_default_transformers_batch_fn(
                     prompt_token_ids=tuple(prompt_ids),
                     outputs=tuple(completions),
                     finished=True,
+                    early_stop_aborts=req_aborts,
                 )
             )
         return tuple(bound)
@@ -794,6 +1009,7 @@ def run_resumable_generation(
     gpu_memory_utilization: float | None = None,
     enforce_eager: bool = False,
     device: str = "auto",
+    early_stop_loop: EarlyStopLoopConfig | None = None,
     generate_batch_fn: Callable[
         [tuple[tuple[EvaluationItem, str, tuple[int, ...]], ...], dict[str, Any]],
         Sequence[VllmRequestOutput],
@@ -810,6 +1026,14 @@ def run_resumable_generation(
         raise ValueError("chunk_size must be an integer between 1 and 256")
     if device not in ("auto", "cpu", "cuda"):
         raise ValueError("device must be one of 'auto', 'cpu', or 'cuda'")
+    if early_stop_loop is not None:
+        if type(early_stop_loop) is not EarlyStopLoopConfig:
+            raise ValueError("early_stop_loop must be an EarlyStopLoopConfig instance or None")
+        forbidden_roles = sorted({item.role for item in run_identity.dataset.items if item.role not in ("diagnostic", "development")})
+        if forbidden_roles:
+            raise ValueError(
+                f"Early-stop loop abort is permitted only on diagnostic/development splits, not {forbidden_roles}"
+            )
     _validate_vllm_runtime_options(gpu_memory_utilization, enforce_eager)
     effective_limits = BatchLimits.for_run(run_identity) if limits is None else limits
     if type(effective_limits) is not BatchLimits:
@@ -850,6 +1074,7 @@ def run_resumable_generation(
     started = time.monotonic()
     newly_generated_items = 0
     newly_generated_tokens = 0
+    early_stop_aborts = 0
     peak_vram_seen: int | None = None
 
     def sample_peak_vram() -> int | None:
@@ -877,6 +1102,8 @@ def run_resumable_generation(
             "newly_generated_items": newly_generated_items,
             "total_records": total_records,
             "cap_hits": cap_hits,
+            "early_stop_loop_aborts": early_stop_aborts,
+            "early_stop_loop_config": early_stop_loop.to_dict() if early_stop_loop is not None else None,
             "total_prompt_tokens": total_prompt_tokens,
             "total_generated_tokens": total_generated_tokens,
             "elapsed_seconds": round(elapsed, 6),
@@ -896,12 +1123,14 @@ def run_resumable_generation(
                     run_identity,
                     gpu_memory_utilization=gpu_memory_utilization,
                     enforce_eager=enforce_eager,
+                    early_stop_loop=early_stop_loop,
                 )
             else:
                 batch_fn = _build_default_transformers_batch_fn(
                     Path(model_path),
                     run_identity,
                     device=device,
+                    early_stop_loop=early_stop_loop,
                 )
         else:
             batch_fn = generate_batch_fn
@@ -922,6 +1151,7 @@ def run_resumable_generation(
             chunk_lines: list[bytes] = []
             chunk_records: list[GenerationRecord] = []
             for (item, request_id, prompt_ids), output in zip(requests, outputs):
+                early_stop_aborts += int(getattr(output, "early_stop_aborts", 0))
                 thinking_open = contexts[item.item_id][1]
                 records = record_fn(
                     item,
@@ -987,4 +1217,5 @@ def run_resumable_generation(
         elapsed_seconds=round(elapsed, 6),
         tokens_per_second=round(tps, 4) if tps is not None else None,
         peak_vram_bytes=sample_peak_vram(),
+        early_stop_loop_aborts=early_stop_aborts,
     )

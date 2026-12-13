@@ -98,6 +98,12 @@ def _probe_vllm_torch_mismatch(vllm_ver: str | None, torch_ver: str | None) -> s
 def _default_env_probe() -> dict[str, Any]:
     env = dict(_default_runtime_env())
     env["math_verify"] = _probe_optional_dist("math-verify")
+    env["causal_conv1d"] = _probe_optional_dist("causal-conv1d") or _probe_optional_dist("causal_conv1d")
+    env["flash_linear_attention"] = (
+        _probe_optional_dist("flash-linear-attention")
+        or _probe_optional_dist("flash_linear_attention")
+        or _probe_optional_dist("fla")
+    )
     env["in_colab"] = bool("COLAB_RELEASE_TAG" in os.environ or Path("/content").is_dir())
     env["vllm_torch_mismatch"] = _probe_vllm_torch_mismatch(env.get("vllm"), env.get("torch"))
     return env
@@ -173,6 +179,8 @@ def diagnose_environment(
         "safetensors": probe.get("safetensors"),
         "vllm": probe.get("vllm"),
         "math_verify": probe.get("math_verify"),
+        "causal_conv1d": probe.get("causal_conv1d"),
+        "flash_linear_attention": probe.get("flash_linear_attention"),
     }
     in_colab = bool(probe.get("in_colab", False))
     cuda_available = bool(probe.get("cuda_available", False))
@@ -395,6 +403,7 @@ def format_doctor_report(report: EnvironmentDoctorReport) -> str:
         f"Runtime        : Python {report.python_version} | Colab={report.in_colab}",
         f"GPU / CUDA     : available={report.cuda_available} | device={report.device_name or 'none'} | capability={cap_str} | VRAM={vram_str}",
         f"Packages       : torch={report.packages.get('torch')} | transformers={report.packages.get('transformers')} | vllm={report.packages.get('vllm')} | math-verify={report.packages.get('math_verify')}",
+        f"Fast Kernels   : causal_conv1d={report.packages.get('causal_conv1d')} | flash_linear_attention={report.packages.get('flash_linear_attention')}",
         f"Disk Headroom  : {report.disk_free_gib:.2f} GiB free at {report.output_dir} (min {report.min_free_gib:.2f} GiB -> {'OK' if report.disk_ok else 'LOW'})",
     ]
     if report.drive_dir is not None:

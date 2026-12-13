@@ -84,9 +84,11 @@ if TYPE_CHECKING:
         prepare_gsm8k_train_splits,
     )
     from .runner import (
+        EarlyStopLoopConfig,
         ResumableGenerationSummary,
         RuntimeAdmissionReceipt,
         admit_ngc_runtime,
+        detect_early_stop_loop,
         run_resumable_generation,
     )
     from .selection import (
@@ -169,9 +171,11 @@ __all__ = [
     "BatchLimits",
     "iter_generation_records_jsonl",
     "load_generation_records_jsonl",
+    "EarlyStopLoopConfig",
     "RuntimeAdmissionReceipt",
     "ResumableGenerationSummary",
     "admit_ngc_runtime",
+    "detect_early_stop_loop",
     "run_resumable_generation",
     "PreparedRunArtifact",
     "PreparedPilotReceipt",
@@ -293,9 +297,11 @@ _EXPORT_MODULES = {
     "BatchLimits": "records",
     "iter_generation_records_jsonl": "records",
     "load_generation_records_jsonl": "records",
+    "EarlyStopLoopConfig": "runner",
     "RuntimeAdmissionReceipt": "runner",
     "ResumableGenerationSummary": "runner",
     "admit_ngc_runtime": "runner",
+    "detect_early_stop_loop": "runner",
     "run_resumable_generation": "runner",
     "PreparedRunArtifact": "prepare",
     "PreparedPilotReceipt": "prepare",
