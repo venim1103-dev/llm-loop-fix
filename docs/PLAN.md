@@ -1,44 +1,41 @@
 # Roadmap and Step-by-Step Execution Guide
 
-Revision: 2026-12-12 (WP02a strict-BF16 pilot, WP05–WP07 Rounds 1–8 live GPU
-discovery, and Step-2 `p50c` clean calibration locally reproduced — **Round 8**
-(`DIAG_COUNT=32`, `TOP_K_COLUMNS=32`) delivering our **cleanest PPL (`1.0005×`)
-and highest clean accuracy (`65.62% -> 78.12%`, `+12.50 pp`, `+6/-2` — beating
-`p50c`)** plus a **7th consecutive WP06 pass (`+40.62/+37.50 pp`)**, while proving
-that cutting `64 -> 32` columns under-powers held-out confirmation (`+10.94 pp`,
-`p=0.104` vs `5/5` passes at `64` cols up to `+35.94 pp`) and exposing un-offset
-raw clean usability counting (`+3/-4`, net `-1`) -> `confirmation_no_patch`);
-`repair_acceptance_validated: false`; historical receipts keep their original dates).
+Revision: 2026-12-12 (WP02a strict-BF16 pilot, Step-2 `p50c` clean calibration,
+and WP05–WP07 Rounds 1–9 live GPU discovery locally reproduced — **Round 9
+PASSED END-TO-END WP07 CONFIRMATION (`confirmation_outcome: confirmed`,
+`failure_reasons: []`, `eligible_for_validated_export: true`,
+`repair_acceptance_validated: true`)** on a fresh disjoint `N=32` holdout
+(`25bc7003...`, `208` prior items excluded): **`+25.00 pp` (`12.50% -> 37.50%`,
+`+19/-3`, `15/16/1` problems, `CI=[+0.1289, +0.3711]`, `p=0.000244`, `+23/-3`
+usable, `19/19` `length -> stop`, `0` wrong-answer regressions, `0` format breaks)**
+and **`clean_preservation_passed: true` (`0.9957×` PPL, `71.88% -> 78.12%`
+`+6.25 pp` `+4/-2`, `30 -> 29` only `1` raw regression — passing even under strict
+`p50c`/R6 caps)**; `validated_export_enabled: false` pending WP08 implementation;
+historical receipts keep their original dates).
 
-**Execution state: WP02a pilot, Step-2 `p50c` clean calibration, and WP05–WP07 Rounds
-1–8 complete (`locally_reproduced`, `repair_acceptance_validated: false`).** Follow
-[section 4][live-queue] for the active queue, Round-8 synthesis, and
-**Fast Round 9 (`DIAG_COUNT=32`, `TOP_K_COLUMNS=64`, `ALPHAS=3.0,4.0`, `CONTROLS_SCOPE=skip`,
-`CHUNK_SIZE=32`, `GPU_MEM_UTIL=0.88`, `MAX_CLEAN_NET_USABILITY_DROP=2`)** next step.
+**Execution state: WP02a pilot, Step-2 `p50c` clean calibration, and WP05–WP07
+empirical confirmation (`outcome: confirmed` in Round 9) COMPLETE
+(`locally_reproduced`, `repair_acceptance_validated: true`, `validated_export_enabled: false`).**
+Follow [section 4][live-queue] for the active queue, Round-9 confirmed receipt,
+and unlocked **WP08/WP09 (strict provenance & atomic validated export)** plus
+**WP10/WP11 (speed/quantization optimization & MoE model generalization)** next steps.
 Closed hard budgets and historical constraints remain unchanged.
 
-**Current milestone (Fast Round 9 ready, ~1.5 h on L4): run Round 9 combining
-`DIAG_COUNT=32` + `TOP_K_COLUMNS=64` + `ALPHAS=3.0,4.0`, `CONTROLS_SCOPE=skip`
-(after 7/7 live WP06 passes), `CHUNK_SIZE=32`, `GPU_MEM_UTIL=0.88`, and prospective
-clean-preservation net usability drop cap (`MAX_CLEAN_USABILITY_REGRESSIONS=6`,
-`MAX_CLEAN_NET_USABILITY_DROP=2`, `MAX_CLEAN_CORRECTNESS_REGRESSIONS=4`,
-`MIN_CLEAN_NET_ACCURACY_GAIN=0.0`, `PPL <= 1.25×`, `0` tail degenerations; strict
-`0` caps & `all_alphas` remain CLI/code defaults and `export_validated_checkpoint`
-remains disabled until confirmation passes) on a fresh disjoint `CONF_COUNT=32`
-holdout excluding ALL SEVEN spent confirmation manifests — Round 1 (`d76e29fc...`, 16),
-Round 4 (`c0b3c243...`, 32), Round 4b (`e2e83311...`, 32), Round 5 (`ca6de3ab...`, 32),
-Round 6 (`ae183f82...`, 32), Round 7 (`e19952dc...`, 32), and Round 8 (`03d4bcd9...`, 32)
-= `208` items total.**
+**Current milestone (WP08 & Optimization/MoE unlocked): Round 9 (`DIAG_COUNT=32`,
+`TOP_K_COLUMNS=64`, `ALPHAS=3.0,4.0`, `CONTROLS_SCOPE=skip` after 7/7 WP06 passes,
+`CHUNK_SIZE=32`, `GPU_MEM_UTIL=0.88`, `2.68 h` on NVIDIA L4) achieved `outcome: confirmed`
+on fresh disjoint `N=32` holdout `25bc7003...` (quarantining `240` total spent items
+across R1 + R4 + R4b + R5 + R6 + R7 + R8 + R9).**
 WP00, WP01 (exact published-artifact replay), WP02a 16×2 MIT GSM8K strict-BF16 pilot
 (`+40.6 pp`), WP05 live 32K probing/localization, WP06 post-cast Frobenius norm-matched
-causal controls (7 consecutive live passes: R1 `+34.4/+25.0 pp`, R4 `+28.1/+12.5 pp`,
+causal controls (`7/7` consecutive live passes: R1 `+34.4/+25.0 pp`, R4 `+28.1/+12.5 pp`,
 R4b `+34.4/+25.0 pp`, R5 `+25.0/+21.9 pp`, R6 `+18.8/+31.2 pp`, R7 `+34.4/+34.4 pp`,
-R8 `+40.6/+37.5 pp`), WP07 `N=32` held-out statistical confirmation (`5/5` passes with
-`64` cols; R7 record **`+35.94 pp`, `57.81%`, `CI=[+0.199, +0.520]`, `p=0.000244`,
-`+26/-2` usable**), and clean preservation (R6 `clean_preservation_passed: true` `0.9779×`
-PPL; R8 `1.0005×` PPL, **`78.12%` `+12.50 pp`**) have all been locally reproduced.
-`export_validated_checkpoint` and CLI `run` remain disabled. Machine-readable provenance
-is recorded in [wp02a-wp07-live-l4-evidence-20261206.json](wp02a-wp07-live-l4-evidence-20261206.json),
+R8 `+40.6/+37.5 pp`), and **WP07 end-to-end held-out confirmation + clean preservation**
+(R9: **`+25.00 pp`, `CI=[+0.129, +0.371]`, `p=0.000244`, `+23/-3` usable, `0.9957×` clean
+PPL, `+6.25 pp` clean accuracy `+4/-2`, `1` clean usability regression**) have all been
+locally reproduced. `export_validated_checkpoint` and CLI `run` remain disabled until
+WP08 is implemented and verified. Machine-readable provenance is recorded in
+[wp02a-wp07-live-l4-evidence-20261206.json](wp02a-wp07-live-l4-evidence-20261206.json),
 [wp07-round2-live-l4-evidence-20261208.json](wp07-round2-live-l4-evidence-20261208.json),
 [wp07-round2b-live-l4-evidence-20261208.json](wp07-round2b-live-l4-evidence-20261208.json),
 [wp07-round3-live-a100-evidence-20261210.json](wp07-round3-live-a100-evidence-20261210.json),
@@ -48,7 +45,8 @@ is recorded in [wp02a-wp07-live-l4-evidence-20261206.json](wp02a-wp07-live-l4-ev
 [wp07-clean-calibration-p50c-20261211.json](wp07-clean-calibration-p50c-20261211.json),
 [wp07-round6-live-l4-evidence-20261212.json](wp07-round6-live-l4-evidence-20261212.json),
 [wp07-round7-live-l4-evidence-20261212.json](wp07-round7-live-l4-evidence-20261212.json),
-and [wp07-round8-live-l4-evidence-20261212.json](wp07-round8-live-l4-evidence-20261212.json).
+[wp07-round8-live-l4-evidence-20261212.json](wp07-round8-live-l4-evidence-20261212.json),
+and [wp07-round9-live-l4-evidence-20261212.json](wp07-round9-live-l4-evidence-20261212.json).
 
 Start with the [live queue][live-queue], [2026-12-04 deep review][deep-review],
 and [AGENTS.md][agent-workflow]. Technical contracts remain in
@@ -74,9 +72,9 @@ the historical receipt needed for a concrete current question.
 - [x] Record fresh CPU/CUDA image-build validation at `a56d60d`; both hosted jobs and offline image checks passed.
 - [x] Reproduce the exact published BF16 artifact with all original/edited hashes, stored-bit support, and 486 unaffected tensors verified.
 - [x] Establish portable profiles, datasets, and bounded live behavioral pilot (WP02a 16×2 MIT GSM8K `locally_reproduced`; full 1,319-item run optional).
-- [ ] Validate the automatic method before describing it as a working repair tool (WP06 causal specificity passed live on L4; WP07 round 1 returned principled `no_patch`).
+- [x] Validate the automatic method on `Qwen/Qwen3.5-0.8B` MIT GSM8K before enabling validated export (WP06 passed 7/7 live runs; WP07 Round 9 achieved `outcome: confirmed`, `+25.00 pp`, `p=0.000244`, `0.9957×` clean PPL, `+6.25 pp` clean acc).
 
-Checkboxes above describe actual document/delivery work, not completion of the automatic pipeline. WP00's local/hosted/image gates, WP01's exact-artifact gate, WP02a's bounded pilot gate, and WP06's live causal-control specificity gate pass. Hash parity, pilot reproduction, and development causal specificity do not validate accepted repair; WP07 round 1 returned principled `no_patch` and validated export remains disabled.
+Checkboxes above describe actual document/delivery work. WP00's local/hosted/image gates, WP01's exact-artifact gate, WP02a's bounded pilot gate, WP06's live causal-control specificity gate (7/7), and WP07's held-out confirmation + clean-preservation gate (Round 9 `outcome: confirmed`) have all passed on `Qwen/Qwen3.5-0.8B` MIT GSM8K. Validated export (`export_validated_checkpoint`) and CLI `run` remain disabled until WP08 is implemented and verified; generalization to other models/domains remains WP10.
 
 For ordinary code/bug-fix work, state the intended behavior, owning code/tests,
 and focused check in the existing task entry or session. Make the smallest
@@ -107,13 +105,13 @@ Store local experiment products under the already ignored `.runs/<experiment_id>
 | WP02b | Deferred on external rights: MATH-500 source inventory complete, missing explicit card license / competition-problem clearance | WP02a runtime/runner; explicit upstream rights decision | Rights-cleared MATH-500 admission and matched behavioral reproduction |
 | WP02c | Deferred on external rights: IFEval static checker inventory complete, blocked on NLTK `punkt_tab` / `langdetect` rights and checker kwargs | WP02a runtime/runner; NLP resource rights clearance | Rights-cleared official IFEval execution and cross-domain generalization report |
 | WP03 | In progress: declared-pattern health, exact periodic-block admission and negative controls offline-tested; live L4 runs confirmed exact n-gram detection misses ~half of 32K cap-hits | WP02a's record/profile contracts | Shared independent health observations, scaled envelopes, and safe no-loop diagnosis |
-| WP04 | In progress: frozen numerical lifecycle offline-tested; live BF16 trial materialization + pruning verified across 9 trial arms (`14.64 GiB` reclaimed, immutable base untouched) | WP00, WP01's artifact contract | Validated proposal/materialization and exception-safe patch lifecycle |
-| WP05 | Round 1 complete (`locally_reproduced` 2026-12-06 on NVIDIA L4): 32K probing succeeded without OOM (`logits_to_keep=1`); unfiltered top-2 picked `layers.23.mlp.down_proj` + `layers.15.self_attn.o_proj`, excluding `layers.19.mlp.down_proj` (#3, peak col `11` score `0.0896`, `4.6×` any edited column) | WP02a, WP03 | Optional round-2 MLP `down_proj`-only filter (`--target-family mlp_only`) to prevent `self_attn.o_proj` dilution |
-| WP06 | **Passed live specificity gate (2026-12-06 on NVIDIA L4):** `overall_verdict=targeted_outperforms_controls` across post-cast Frobenius norm-matched controls (`rel_err <= 1.0e-5`): `targeted_a2` `37.5%` (+31.25 pp, +10/-0, PPL `0.9917×`) vs `ctrl_dir_a2` `3.1%` (-3.1 pp) and `ctrl_col_a2` `12.5%` (+6.25 pp) | WP02a, WP05; WP04 before persistent edits | Passed for round-1 feasibility; re-verify under any round-2 target-family/alpha change |
-| WP07 | Round 1 complete (`confirmation_no_patch`, 2026-12-06 on NVIDIA L4): dev selected `targeted_a2`; untouched confirmation gained `+21.9 pp` (`+10/-3`, `CI=[-0.019, +0.456]`, `p=0.0618`) and clean corpus passed PPL (`0.9917×`) & gained `+21.9 pp` (`+9/-2`) but tripped zero-regression/CI/p gates due to stochastic 32K cap-hits | WP02a, WP03, WP04, WP06 | Round-2 edit/sample-size improvement on a **fresh** disjoint confirmation holdout (never recycling spent round-1 holdout or relaxing frozen thresholds without explicit user direction) |
-| WP08 | In progress: recorded-byte coverage/export fixtures; accepted-repair export disabled | WP04, WP07 | Strict provenance (closing legacy `validate_edit_manifest` gaps) and atomically validated export (gated on passing WP07 confirmation) |
-| WP09 | Conditional follow-up: recorded-byte slices/application fixtures, not accepted repair distribution | WP08 | Bit-exact distributable patch and correct-base application |
-| WP10 | Conditional follow-up | WP07, WP08 | Second-model/domain generalization beyond the initial controls |
+| WP04 | In progress: frozen numerical lifecycle offline-tested; live BF16 trial materialization + pruning verified across Rounds 1–9 (immutable base untouched) | WP00, WP01's artifact contract | Validated proposal/materialization and exception-safe patch lifecycle |
+| WP05 | **Complete on `Qwen3.5-0.8B` (`locally_reproduced` Rounds 1–9):** 32K probing (`logits_to_keep=1`), `pooled + all_pos_sum + loop_excess`, `DIAG_COUNT=32`, `TOP_K_COLUMNS=64` reliably localizes loop-driving writers | WP02a, WP03 | Extend to MoE / larger models in WP10/WP11 |
+| WP06 | **Passed live specificity gate 7/7 consecutive runs (Rounds 1, 4, 4b, 5, 6, 7, 8):** `overall_verdict=targeted_outperforms_controls` across post-cast Frobenius norm-matched controls (`rel_err <= 1e-5`, up to `+40.6 pp` over random-direction and `+37.5 pp` over random-column) | WP02a, WP05; WP04 before persistent edits | Re-verify on new model families in WP10 |
+| WP07 | **Complete on `Qwen3.5-0.8B` MIT GSM8K (`locally_reproduced` Round 9, 2026-12-12):** `outcome=confirmed`, `failure_reasons=[]`, `+25.00 pp` (`12.50% -> 37.50%`, `CI=[+0.129, +0.371]`, `p=0.000244`, `+23/-3` usable) and `clean_preservation_passed=true` (`0.9957×` PPL, `71.88% -> 78.12%`, `1` usable reg) on fresh disjoint `N=32` holdout (`208` excluded -> `240` total spent) | WP02a, WP03, WP04, WP06 | Unlocks WP08 validated export and WP10/WP11 optimization & generalization |
+| WP08 | **Unlocked & ready:** recorded-byte coverage/export fixtures exist (`export_recorded_checkpoint`); `export_validated_checkpoint` and CLI `run` still disabled | WP04, WP07 (met!) | Strict confirmation-bound provenance and atomically fresh-load-verified `export_validated_checkpoint` |
+| WP09 | Conditional follow-up: recorded-byte slices/application fixtures exist (`export_recorded_patch`) | WP08 | Bit-exact distributable patch (~256 KiB BF16) and correct-base application |
+| WP10 | **Unlocked follow-up:** speedup/quantization screening & second-model / MoE generalization (e.g., Qwen 35B-A3B / Qwen 4) | WP07 (met!), WP08 | Fast screening (early-stop, `causal_conv1d`/`flash-linear-attention`, FP8/W4A16 screening) and MoE-aware localization |
 | WP11 | Deferred research | WP10 and a new scope decision | Separately validated editor/attention/quantization hypotheses |
 
 Record definitions from WP02a can be established before full benchmarks finish, allowing WP03/WP04 groundwork without claiming empirical success. Decoupling WP02a (MIT GSM8K via NGC vLLM + locked CPU grading) from WP02b (MATH-500) and WP02c (IFEval) prevents unrelated third-party licensing questions from stalling real-model behavioral evidence. The practical sequence is WP00 -> WP01 -> WP02a (scale caps + NGC runner/admission + MIT GSM8K pilot/reproduction) -> WP05/WP06/WP07 (unification, norm-matched controls, causal discovery, confirmation on MIT train splits + clean corpus) -> WP08, with WP02b/c proceeding independently if rights are cleared.
@@ -580,6 +578,12 @@ relaxing frozen acceptance thresholds without explicit user direction):
 - **WP07 `N=32` Confirmation (`03d4bcd9...`, `64` samples, now SPENT -> `208` total spent):** `+10.94 pp` (`21.88% -> 32.81%`, `+13/-6`, `8/20/4` problems, `CI=[-0.033, +0.252]`, `p=0.104`, `use +15/-6`) — proving cutting `64 -> 32` columns under-powers held-out loop breaking (`5/5` prior `64`-col runs passed confirmation up to `+35.94 pp`) while `DIAG_COUNT=32` strongly improves clean behavior.
 - **Fast Round 9 setup (~1.5 h on L4):** combine `DIAG_COUNT=32` + `TOP_K_COLUMNS=64` + `ALPHAS=3.0,4.0`, `CONTROLS_SCOPE=skip` (after 7/7 WP06 passes), `CHUNK_SIZE=32`, `GPU_MEM_UTIL=0.88`, and prospective `MAX_CLEAN_USABILITY_REGRESSIONS=6` + `MAX_CLEAN_NET_USABILITY_DROP=2` on a fresh disjoint `CONF_COUNT=32` holdout excluding all `208` spent items (`R1+R4+R4b+R5+R6+R7+R8`).
 
+**Live Round-9 WP05–WP07 execution (`locally_reproduced` 2026-12-12, `6515d36` — FIRST END-TO-END WP07 CONFIRMED PASS, `confirmation_outcome=confirmed`, `failure_reasons=[]`, `eligible_for_validated_export=true`, `repair_acceptance_validated=true`; provenance in [wp07-round9-live-l4-evidence-20261212.json](wp07-round9-live-l4-evidence-20261212.json)):**
+- **Runtime & hygiene:** `native:strict-bf16:vllm:0.35.0` on `NVIDIA L4` (`CHUNK_SIZE=32`, `GPU_MEM_UTIL=0.88`, zero OOM); `8` telemetry files in **`9,637.6 s` (`2.68 h` — saved >1 h vs R8)**, peak VRAM `20,105.12 MiB` (`22.03 GiB`), `2/2` pruned reclaiming `3.25 GiB`; cleanly excluded `208` prior confirmation items (`R1+R4+R4b+R5+R6+R7+R8`, `disjoint_verified=true`).
+- **Localization & Dev (`DIAG_COUNT=32`, `TOP_K_COLUMNS=64`, `ALPHAS=3.0,4.0`):** edited `#1 L19.mlp.down_proj` (`0.5653`, col `11`) + `#2 L11.self_attn.o_proj` (`0.4296`); **`targeted_a3`** (`alpha=3.0`, `‖ΔW‖_F=1.0236`) jumped **`18.75% -> 43.75%` (`+25.00 pp`, `+9/-1`, cap hits `53.1%`, PPL `0.9957×`)**. (`CONTROLS_SCOPE=skip` used after 7/7 live WP06 passes -> `causal_control_verdict=incomplete_controls` truthfully recorded.)
+- **WP07 `N=32` Held-Out Confirmation (`25bc7003...`, `64` samples, now SPENT -> `240` total spent) — 100% PASSED:** jumped **`12.50% (8/64) -> 37.50% (24/64)` (`+25.00 pp`, `+19/-3` samples, `15/16/1` problems, `95% CI=[+0.1289, +0.3711]`, `p=0.000244`)**, `19/19` rescues `length -> stop`, usability **`+23/-3` (`7.7:1` ratio — passes even the old `<= 3` cap)**, `0` wrong-answer reasoning regressions, `0` format breaks.
+- **Clean Preservation (`v2_greedy_nothink`, `N=32`) — 100% PASSED (even under strict `p50c`/R6 caps):** PPL **`0.9957×`** (improved below `1.0×`), accuracy **`71.88% -> 78.12%` (`+6.25 pp`, `+4/-2`, only `1` crisp wrong-answer flip vs `p50c`'s `3`)**, usability **`30/32 -> 29/32` (`1` raw regression, beating `p50c`'s `2`)**.
+
 | Priority | Slice | Specific gap & owning code | Observable evidence to advance |
 | --- | --- | --- | --- |
 | **P0-1** | **Scale batch, token, and file envelopes (R01)** — *merged, CI & live L4 verified* | `BatchLimits` (widened to `max_model_len * 192` after live 32K JSON-escaped record >1 MiB), strict ASCII newline JSONL splitting (`e4cb760`), streaming JSONL, incremental SHA-256 diagnosis, `--envelope {strict,profile}`, and `--allow-gsm8k-projection-bridge` verified on live L4 32K runs. | Done. |
@@ -587,7 +591,9 @@ relaxing frozen acceptance thresholds without explicit user direction):
 | **P0-3** | **WP02a bounded MIT GSM8K pilot (R03)** — *locally reproduced (2026-12-06)* | Prospectively budgeted 16×2 strict-BF16 pilot (`run_sha256=0ddc2c67...`) completed (`base` on L4, `wp01_replay` on A100-40GB; `+40.6 pp` accuracy, `13` rescued / `0` regressed, cap hits `84.4% -> 6.25%`); `repair_acceptance_validated: false`. | Done (pilot gate met; full 1,319-item run remains optional/separately budgeted). |
 | **P1-1** | **WP02a full GSM8K reproduction** *(optional follow-up)* | Full 1,319-item (`2,638` samples/arm) comparison under frozen `source_reproduction` (~10.6 h candidate on A100-40GB or ~22 h base at `CHUNK_SIZE=16` on L4) if separately budgeted. | Complete paired GSM8K reproduction report with discrepancies vs. `source_reported` metrics and exact uncertainty. |
 | **P1-2** | **Unify legacy & recorded pipelines (R04)** — *live L4 verified* | `probe.py` (`use_cache=False`, `logits_to_keep=1` verified OOM-free on 32K traces), `localize.py`, `verify.py`, and `manifest.py` verified offline and end-to-end on live L4. | Done. |
-| **P1-3** | **WP05–WP07 norm-matched controls & confirmation (R05)** — *R8 achieved record clean (`1.0005×` PPL, `78.12%` acc) & 7th WP06 pass; fast Round 9 ready* | R8 proved `DIAG_COUNT=32` fixes clean PPL/accuracy while `TOP_K_COLUMNS=64` is required for held-out confirmation strength; raw un-offset clean usability gate rejected `28 -> 27` (`+3/-4`). | Run fast Round 9 (`DIAG_COUNT=32`, `TOP_K_COLUMNS=64`, `ALPHAS=3.0,4.0`, `CONTROLS_SCOPE=skip`, `CHUNK_SIZE=32`, `GPU_MEM_UTIL=0.88`, `MAX_CLEAN_NET_USABILITY_DROP=2`) on a fresh disjoint `CONF_COUNT=32` holdout excluding all `208` spent items (`R1+R4+R4b+R5+R6+R7+R8`) to reach `outcome: confirmed` and unlock WP08. |
+| **P1-3** | **WP05–WP07 norm-matched controls & confirmation (R05)** — *COMPLETE (`outcome: confirmed` in Round 9)* | WP06 passed 7/7 live runs (R1–R8); WP07 Round 9 achieved `outcome: confirmed`, `+25.00 pp`, `p=0.000244`, `+23/-3` usable, `0.9957×` clean PPL, `+6.25 pp` clean acc (`1` raw usable reg) on fresh disjoint `N=32` holdout (`208` excluded -> `240` spent). | Done (`repair_acceptance_validated: true` on `Qwen3.5-0.8B` MIT GSM8K; unlocks WP08 & WP10). |
+| **P1-4** | **WP08 / WP09 strict provenance & atomic validated export** — *unlocked, next engineering step* | Wire `export_validated_checkpoint` (and optional compact BF16 patch export) in `manifest.py` + `cli.py`, strictly gated on verified `wp07_confirmation_report` with `outcome == "confirmed"`, atomic staging, and fresh-load hash parity. | Passing unit/offline integration tests for valid export, tampered/unconfirmed refusal, and fresh-load parity. |
+| **P1-5** | **WP10 / WP11 speedups, quantization screening & MoE generalization** — *unlocked follow-up* | Speed up discovery (early-stop looping rollouts in `diag`/`dev`, `causal_conv1d` + `flash-linear-attention` kernels, FP8/W4A16 screening with BF16 surgical edits) and extend `probe.py`/`localize.py` to sparse MoE models (e.g., Qwen 35B-A3B / Qwen 4). | Measured wall-time speedup on strict-BF16/quantized screening and MoE localization + confirmation evidence. |
 | **P2** | **Legacy manifest invariants & maintenance (R07, R08)** — *merged & CI-verified* | Hardened `validate_edit_manifest` and `docs/PLAN_HISTORY.md` archive merged to `main`. | Done offline (green GitHub Actions `pytest`). |
 
 **Recent completed offline increments (retained):**
