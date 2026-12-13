@@ -60,6 +60,7 @@ VLLM_KV_CACHE_DTYPE=${VLLM_KV_CACHE_DTYPE:-auto}
 QUANTIZE_SCOPE=${QUANTIZE_SCOPE:-screen_only}
 TENSOR_PARALLEL_SIZE=${TENSOR_PARALLEL_SIZE:-1}
 MTP_SPECULATIVE_TOKENS=${MTP_SPECULATIVE_TOKENS:-0}
+PROBE_DEVICE_MAP=${PROBE_DEVICE_MAP:-}
 
 usage() {
     local code=${1:-2}
@@ -79,7 +80,7 @@ Environment variables:
   ITEM_COUNT                Pilot item count (default: 16)
   DIAG_COUNT / DEV_COUNT / CONF_COUNT  Discovery train-split sizes (default: 16/16/16)
   SAMPLES_PER_ITEM          Samples per problem (default: 2)
-  TARGET_FAMILY             Residual-writer family filter: all (default) | mlp_only | attn_only
+  TARGET_FAMILY             Residual-writer family filter: all (default, always-active dense/shared/attn) | mlp_only | attn_only | shared_mlp_only | routed_experts_only | all_with_experts
   MATRIX_SCORE              Matrix ranking rule: all_pos_sum (default) | top_k_sum
   COLUMN_SCORE              Column attribution rule: contrastive_delta (default) | loop_excess
   CONTRASTIVE_MODE          Contrastive probing mode: pooled (default) | paired_onset
@@ -109,6 +110,7 @@ Environment variables:
   QUANTIZE_SCOPE            screen_only (default: diag/dev only; confirmation stays strict BF16) | all_discovery (also confirmation/clean for 35B+ models)
   TENSOR_PARALLEL_SIZE      vLLM tensor parallel degree: 1 (default), 2..16 (e.g. 2 for dual RTX 3090 NVLink), or auto (uses detected gpu_count)
   MTP_SPECULATIVE_TOKENS    Optional native Qwen3.5 MTP speculative tokens for discovery: 0 (default off) or 1..8 (best for 27B/35B at low batch)
+  PROBE_DEVICE_MAP          Optional HuggingFace device_map for localize-candidates / measure-perplexity (e.g. "auto" for 35B+ MoE on 2x3090/CPU offload)
 EOF
     exit "$code"
 }
@@ -122,9 +124,9 @@ case "$MODE" in
 esac
 
 case "$TARGET_FAMILY" in
-    all|mlp_only|attn_only) ;;
+    all|mlp_only|attn_only|shared_mlp_only|routed_experts_only|all_with_experts) ;;
     *)
-        printf 'ERROR: TARGET_FAMILY must be all, mlp_only, or attn_only (got %s)\n' "$TARGET_FAMILY" >&2
+        printf 'ERROR: TARGET_FAMILY must be all, mlp_only, attn_only, shared_mlp_only, routed_experts_only, or all_with_experts (got %s)\n' "$TARGET_FAMILY" >&2
         exit 2
         ;;
 esac
@@ -1262,6 +1264,9 @@ stage_discovery() {
         --device "$EFFECTIVE_DEVICE"
         --dev-generations-dir "$dev_dir"
     )
+    if [[ -n "$PROBE_DEVICE_MAP" ]]; then
+        loc_args+=(--device-map "$PROBE_DEVICE_MAP")
+    fi
     if [[ "$EXCLUDE_CAP_HIT_CLEAN" == "1" ]]; then
         loc_args+=(--exclude-cap-hit-clean)
     fi

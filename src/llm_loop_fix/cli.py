@@ -462,6 +462,10 @@ def main() -> None:
     ppl.add_argument("--model", required=True, help="Local checkpoint directory (loaded with trust_remote_code=False, torch_dtype=auto)")
     ppl.add_argument("--envelope", choices=("strict", "profile"), default="profile")
     ppl.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    ppl.add_argument(
+        "--device-map",
+        help="Optional HuggingFace device_map (e.g. 'auto' for multi-GPU / CPU-offloaded 35B+ MoE checkpoints)",
+    )
     ppl.add_argument("--output-json", help="Optional atomic JSON output path for the CleanPerplexityReceipt")
 
     loc_cand = subparsers.add_parser(
@@ -484,7 +488,7 @@ def main() -> None:
         "--target-family",
         choices=DISCOVERY_TARGET_FAMILIES,
         default="all",
-        help="Residual-writer matrix family filter (all, mlp_only, or attn_only; default: all)",
+        help="Residual-writer matrix family filter (all, mlp_only, attn_only, shared_mlp_only, routed_experts_only, or all_with_experts; default: all)",
     )
     loc_cand.add_argument(
         "--matrix-score",
@@ -522,6 +526,10 @@ def main() -> None:
     loc_cand.add_argument("--balance-by", choices=("item", "sample"), default="item")
     loc_cand.add_argument("--envelope", choices=("strict", "profile"), default="profile")
     loc_cand.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    loc_cand.add_argument(
+        "--device-map",
+        help="Optional HuggingFace device_map (e.g. 'auto' for multi-GPU / CPU-offloaded 35B+ MoE checkpoints)",
+    )
     loc_cand.add_argument("--dev-generations-dir", default=".runs/wp07/dev")
     loc_cand.add_argument(
         "--rematerialize-missing-shards",
@@ -1190,6 +1198,7 @@ def main() -> None:
                 model_target,
                 torch_dtype="auto",
                 device=args.device,
+                device_map=args.device_map,
             )
             receipt = measure_recorded_clean_perplexity(
                 model,
@@ -1232,6 +1241,7 @@ def main() -> None:
                 model_target,
                 torch_dtype="auto",
                 device=args.device,
+                device_map=args.device_map,
             )
             receipt = build_trial_candidate_grid(
                 model,

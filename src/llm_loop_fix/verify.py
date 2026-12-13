@@ -1538,16 +1538,31 @@ def build_trial_candidate_grid(
             max_reduction_elements=max(262144, total_tokens * 1024 * 1024),
         )
     )
+    from .moe import module_matches_target_family, target_family_includes_routed_experts
+    from .probe import find_output_projections
+
+    include_routed = target_family_includes_routed_experts(target_family)
+    matching_projections = tuple(
+        name
+        for name in find_output_projections(
+            model, allow_fallback=False, include_routed_experts=include_routed
+        )
+        if module_matches_target_family(name, target_family)
+    )
+    if not matching_projections:
+        return _emit_abstained("no_matching_target_family_modules")
     activations = collect_recorded_contrastive_activations(
         model,
         tuple(observed_records),
         convention=position_convention,
+        target_projections=matching_projections,
         capture_budget=effective_probe_budget,
         include_post_recovery_clean=include_post_recovery_clean,
         balance_by=balance_by,
         exclude_cap_hit_from_clean=exclude_cap_hit_from_clean,
         contrastive_mode=contrastive_mode,
         onset_window=onset_window,
+        include_routed_experts=include_routed,
     )
     if not activations.residual_clean_sum or not activations.residual_loop_sum:
         return _emit_abstained("insufficient_contrastive_spans")

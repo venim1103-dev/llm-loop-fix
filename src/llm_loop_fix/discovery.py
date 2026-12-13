@@ -29,6 +29,7 @@ from .records import (
     load_generation_records_jsonl,
     pair_generation_records,
 )
+from .moe import TARGET_FAMILIES as DISCOVERY_TARGET_FAMILIES, TargetFamily
 from .runner import _validate_vllm_runtime_options
 from .selection import _summarize_paired_batch
 
@@ -38,7 +39,6 @@ CLEANUP_POLICIES = (
     "prune_after_select",
     "keep_all",
 )
-DISCOVERY_TARGET_FAMILIES = ("all", "mlp_only", "attn_only")
 DISCOVERY_MATRIX_SCORES = ("all_pos_sum", "top_k_sum")
 DISCOVERY_COLUMN_SCORES = ("contrastive_delta", "loop_excess")
 DISCOVERY_CONTRASTIVE_MODES = ("pooled", "paired_onset")
@@ -102,7 +102,7 @@ class DiscoveryBudgetContract:
     max_wall_minutes_per_arm: int
     max_disk_gib: float
     retention_dir: str
-    target_family: Literal["all", "mlp_only", "attn_only"] = "all"
+    target_family: TargetFamily = "all"
     matrix_score_mode: Literal["all_pos_sum", "top_k_sum"] = "all_pos_sum"
     column_score_mode: Literal["contrastive_delta", "loop_excess"] = "contrastive_delta"
     contrastive_mode: Literal["pooled", "paired_onset"] = "pooled"
@@ -140,7 +140,7 @@ def write_wp07_budget_contract(
     alphas: Sequence[float] = (0.5, 1.0, 2.0),
     top_k_matrices: int = 2,
     top_k_columns: int = 64,
-    target_family: Literal["all", "mlp_only", "attn_only"] = "all",
+    target_family: TargetFamily = "all",
     matrix_score_mode: Literal["all_pos_sum", "top_k_sum"] = "all_pos_sum",
     column_score_mode: Literal["contrastive_delta", "loop_excess"] = "contrastive_delta",
     contrastive_mode: Literal["pooled", "paired_onset"] = "pooled",

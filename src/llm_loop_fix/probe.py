@@ -7,10 +7,17 @@ import torch
 import torch.nn as nn
 
 from .detector import LoopAnalysis, detect_loop_onset
+from .moe import (
+    OUTPUT_PROJECTION_SUFFIXES,
+    QWEN_TEXT_MODEL_TYPES,
+    QWEN_VLM_MODEL_TYPES,
+    extract_routed_expert_index,
+    is_routed_expert_module,
+)
 from .records import GenerationRecord
 
 
-_QWEN_TEXT_MODEL_TYPES = frozenset({"qwen3_5", "qwen3_5_text", "qwen2", "qwen3"})
+_QWEN_TEXT_MODEL_TYPES = QWEN_TEXT_MODEL_TYPES
 
 
 @dataclass(frozen=True)
@@ -52,6 +59,9 @@ class TrajectoryActivations:
     module_input_clean_sum: Dict[str, torch.Tensor] = field(default_factory=dict)
     module_input_loop_count: Dict[str, int] = field(default_factory=dict)
     module_input_clean_count: Dict[str, int] = field(default_factory=dict)
+    # Optional sparse MoE routing token counts per routed expert module
+    expert_routing_loop_count: Dict[str, int] = field(default_factory=dict)
+    expert_routing_clean_count: Dict[str, int] = field(default_factory=dict)
     position_convention: Optional[Literal["observed_token", "predictive_next_token"]] = None
 
 
@@ -75,11 +85,17 @@ def inspect_qwen_text_adapter(
     model: nn.Module,
     *,
     position_convention: Literal["observed_token", "predictive_next_token"] = "observed_token",
-    target_suffixes: Tuple[str, ...] = ("down_proj", "o_proj", "c_proj", "out_proj"),
+    target_suffixes: Tuple[str, ...] = OUTPUT_PROJECTION_SUFFIXES,
+    include_routed_experts: bool = False,
+    allow_multi_device: bool = False,
 ) -> QwenTextAdapter:
-    """Validate an explicit Qwen text stack and return its canonical module/shape contract."""
+    """Validate an explicit Qwen text stack (dense or MoE) and return its canonical module/shape contract."""
     if type(position_convention) is not str or position_convention not in ("observed_token", "predictive_next_token"):
         raise ValueError("Qwen text adapter requires an explicit supported position convention")
+    if type(include_routed_experts) is not bool:
+        raise ValueError("include_routed_experts must be a boolean")
+    if type(allow_multi_device) is not bool:
+        raise ValueError("allow_multi_device must be a boolean")
     model_type = getattr(getattr(model, "config", None), "model_type", None)
     if type(model_type) is not str or model_type not in _QWEN_TEXT_MODEL_TYPES:
         raise ValueError("Qwen text adapter requires an explicit supported Qwen config.model_type")
@@ -89,10 +105,18 @@ def inspect_qwen_text_adapter(
     canonical_modules = {id(module): name for name, module in model.named_modules()}
     layer_names = [canonical_modules[id(layer)] for layer in layers]
     layer_prefix = layer_names[0].rsplit(".", 1)[0] if "." in layer_names[0] else ""
-    allowed_prefixes = ("model.language_model.layers", "language_model.layers") if model_type == "qwen3_5" else ("model.layers", "layers")
+    allowed_prefixes = (
+        ("model.language_model.layers", "language_model.layers")
+        if model_type in QWEN_VLM_MODEL_TYPES
+        else ("model.layers", "layers")
+    )
     if layer_prefix not in allowed_prefixes or layer_names != [f"{layer_prefix}.{index}" for index in range(len(layers))]:
         raise ValueError("Qwen adapter requires registered canonical text layer paths")
-    projections = find_output_projections(model, target_suffixes=target_suffixes)
+    projections = find_output_projections(
+        model,
+        target_suffixes=target_suffixes,
+        include_routed_experts=include_routed_experts,
+    )
     if not projections:
         raise ValueError("Qwen text adapter requires at least one residual-writing output projection")
     hidden_size: Optional[int] = None
@@ -113,7 +137,10 @@ def inspect_qwen_text_adapter(
         if device_str is None:
             device_str = mod_device
         elif mod_device != device_str:
-            raise ValueError("Qwen text adapter projections span inconsistent devices")
+            if allow_multi_device:
+                device_str = "multi_device"
+            else:
+                raise ValueError("Qwen text adapter projections span inconsistent devices")
         projection_shapes[name] = (out_features, in_features)
         projection_layers[name] = layer_idx
         weight_dtypes[name] = str(weight.dtype)
@@ -154,7 +181,7 @@ def generated_span_activation_bounds(
 
 
 def find_transformer_layers(model: nn.Module, *, allow_fallback: bool = True) -> List[nn.Module]:
-    """Locate the sequential list of transformer decoder blocks across common architectures."""
+    """Locate the sequential list of transformer decoder blocks across common dense and MoE architectures."""
     if type(allow_fallback) is not bool:
         raise ValueError("allow_fallback must be a boolean")
     paths = [
@@ -167,10 +194,18 @@ def find_transformer_layers(model: nn.Module, *, allow_fallback: bool = True) ->
         "blocks",
     ]
     model_type = getattr(getattr(model, "config", None), "model_type", None)
-    declared_qwen = type(model_type) is str and model_type in ("qwen3_5", "qwen3_5_text")
-    if declared_qwen:
-        paths = (["model.language_model.layers", "language_model.layers"]
-                 if model_type == "qwen3_5" else ["model.layers", "layers"])
+    declared_qwen_vlm = type(model_type) is str and model_type in QWEN_VLM_MODEL_TYPES
+    declared_qwen_strict_text = type(model_type) is str and model_type in (
+        "qwen3_5_text",
+        "qwen3_5_moe_text",
+        "qwen4_text",
+        "qwen4_moe_text",
+    )
+    declared_qwen = declared_qwen_vlm or declared_qwen_strict_text
+    if declared_qwen_vlm:
+        paths = ["model.language_model.layers", "language_model.layers"]
+    elif declared_qwen_strict_text:
+        paths = ["model.layers", "layers"]
     for path in paths:
         curr = model
         found = True
@@ -199,11 +234,20 @@ def find_transformer_layers(model: nn.Module, *, allow_fallback: bool = True) ->
 
 def find_output_projections(
     model: nn.Module,
-    target_suffixes: Tuple[str, ...] = ("down_proj", "o_proj", "c_proj", "out_proj"),
+    target_suffixes: Tuple[str, ...] = OUTPUT_PROJECTION_SUFFIXES,
     *,
     allow_fallback: bool = True,
+    include_routed_experts: bool = False,
 ) -> Dict[str, Tuple[int, nn.Linear]]:
-    """Return mapping of `module_name -> (layer_idx, nn.Linear)` for residual-writing matrices."""
+    """Return mapping of `module_name -> (layer_idx, nn.Linear)` for residual-writing matrices.
+
+    By default (`include_routed_experts=False`), returns always-active residual writers
+    (dense MLPs, MoE `shared_expert.down_proj`, `self_attn.o_proj`, `linear_attn.out_proj`).
+    Set `include_routed_experts=True` to additionally include unfused sparse routed experts
+    such as `mlp.experts.<e>.down_proj` or `block_sparse_moe.experts.<e>.w2`.
+    """
+    if type(include_routed_experts) is not bool:
+        raise ValueError("include_routed_experts must be a boolean")
     layers = find_transformer_layers(model, allow_fallback=allow_fallback)
     canonical_names = {id(module): name for name, module in model.named_modules()}
 
@@ -214,6 +258,8 @@ def find_output_projections(
                 sub_name.endswith(sfx) for sfx in target_suffixes
             ):
                 full_name = canonical_names[id(sub_mod)]
+                if not include_routed_experts and is_routed_expert_module(full_name):
+                    continue
                 results[full_name] = (layer_idx, sub_mod)
     return results
 
@@ -256,6 +302,129 @@ def _explicit_analysis_slices(
         convention=convention,
     )
     return slice(c_start, c_end), None
+
+
+def _normalize_single_sequence_activation(hidden: Any, expected_sequence_tokens: int) -> torch.Tensor:
+    """Normalize a batch-1 activation tensor to 2D `[seq_len, d]`.
+
+    Accepts standard 3D `[1, seq_len, d]` activations as well as 2D flattened
+    `[seq_len, d]` activations emitted inside MoE blocks such as
+    `Qwen3_5MoeSparseMoeBlock.shared_expert`.
+    """
+    if not isinstance(hidden, torch.Tensor):
+        raise ValueError("Probe capture budget requires full single-sequence activation shapes")
+    if hidden.ndim == 3 and hidden.shape[0] == 1 and hidden.shape[1] == expected_sequence_tokens and hidden.shape[2] > 0:
+        return hidden.detach()[0]
+    if hidden.ndim == 2 and hidden.shape[0] == expected_sequence_tokens and hidden.shape[1] > 0:
+        return hidden.detach()
+    raise ValueError("Probe capture budget requires full single-sequence activation shapes")
+
+
+def _find_moe_router_modules(
+    model: nn.Module,
+    selected_layers: Sequence[Tuple[int, nn.Module]],
+) -> Dict[int, Tuple[nn.Module, int, bool]]:
+    """Locate per-layer MoE router modules (`mlp.gate`, `block_sparse_moe.gate`, etc.).
+
+    Returns ``layer_idx -> (router_module, top_k, norm_topk_prob)``.
+    """
+    cfg = getattr(model, "config", None)
+    text_cfg = getattr(cfg, "text_config", None) if cfg is not None else None
+    cfg_top_k = (
+        getattr(text_cfg, "num_experts_per_tok", None)
+        or getattr(cfg, "num_experts_per_tok", None)
+        or getattr(text_cfg, "top_k", None)
+        or getattr(cfg, "top_k", None)
+        or 2
+    )
+    cfg_norm = bool(
+        getattr(text_cfg, "norm_topk_prob", getattr(cfg, "norm_topk_prob", False))
+    )
+    routers: Dict[int, Tuple[nn.Module, int, bool]] = {}
+    for layer_idx, layer in selected_layers:
+        for block_attr in ("mlp", "block_sparse_moe", "feed_forward", "moe"):
+            block = getattr(layer, block_attr, None)
+            if block is None or not isinstance(block, nn.Module):
+                continue
+            gate = getattr(block, "gate", None) or getattr(block, "router", None)
+            if gate is not None and isinstance(gate, nn.Module):
+                top_k = int(getattr(block, "top_k", getattr(gate, "top_k", cfg_top_k)) or cfg_top_k)
+                norm_topk = bool(getattr(block, "norm_topk_prob", getattr(gate, "norm_topk_prob", cfg_norm)))
+                routers[layer_idx] = (gate, max(1, top_k), norm_topk)
+                break
+    return routers
+
+
+def _extract_routing_map(
+    router_out: Any,
+    expected_sequence_tokens: int,
+    top_k: int,
+    norm_topk_prob: bool,
+) -> Dict[int, Tuple[torch.Tensor, torch.Tensor]]:
+    """Convert MoE router output into `expert_idx -> (token_indices_1d, routing_weights_1d)` on CPU."""
+    routing_weights: Optional[torch.Tensor] = None
+    selected_experts: Optional[torch.Tensor] = None
+
+    if isinstance(router_out, tuple) and len(router_out) >= 3:
+        # HuggingFace Qwen3_5MoeTopKRouter returns (router_logits, routing_weights, selected_experts)
+        cand_w = router_out[1]
+        cand_e = router_out[2]
+        if isinstance(cand_w, torch.Tensor) and isinstance(cand_e, torch.Tensor):
+            routing_weights = cand_w.detach().float().cpu()
+            selected_experts = cand_e.detach().long().cpu()
+    if routing_weights is None or selected_experts is None:
+        logits = router_out[0] if isinstance(router_out, tuple) else router_out
+        if not isinstance(logits, torch.Tensor):
+            return {}
+        logits_2d = logits.detach().float().cpu()
+        if logits_2d.ndim == 3 and logits_2d.shape[0] == 1:
+            logits_2d = logits_2d[0]
+        if logits_2d.ndim != 2 or logits_2d.shape[0] != expected_sequence_tokens or logits_2d.shape[1] == 0:
+            return {}
+        probs = torch.softmax(logits_2d, dim=-1)
+        k = min(max(1, int(top_k)), int(probs.shape[1]))
+        routing_weights, selected_experts = torch.topk(probs, k=k, dim=-1)
+        if norm_topk_prob:
+            denom = routing_weights.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+            routing_weights = routing_weights / denom
+    else:
+        if routing_weights.ndim == 3 and routing_weights.shape[0] == 1:
+            routing_weights = routing_weights[0]
+        if selected_experts.ndim == 3 and selected_experts.shape[0] == 1:
+            selected_experts = selected_experts[0]
+        if (
+            routing_weights.ndim != 2
+            or selected_experts.ndim != 2
+            or routing_weights.shape != selected_experts.shape
+            or routing_weights.shape[0] != expected_sequence_tokens
+        ):
+            return {}
+
+    per_expert: Dict[int, Tuple[List[int], List[float]]] = {}
+    sel_list = selected_experts.tolist()
+    wt_list = routing_weights.tolist()
+    for tok_pos, (experts_row, weights_row) in enumerate(zip(sel_list, wt_list)):
+        for exp_id, weight_val in zip(experts_row, weights_row):
+            bucket = per_expert.setdefault(int(exp_id), ([], []))
+            bucket[0].append(tok_pos)
+            bucket[1].append(float(weight_val))
+    return {
+        exp_id: (
+            torch.tensor(tok_idxs, dtype=torch.long),
+            torch.tensor(wts, dtype=torch.float32),
+        )
+        for exp_id, (tok_idxs, wts) in per_expert.items()
+    }
+
+
+def _build_span_mask(spans: Tuple[slice, ...], seq_len: int) -> Tuple[torch.Tensor, int]:
+    mask = torch.zeros(seq_len, dtype=torch.bool)
+    count = 0
+    for span in spans:
+        if span.stop > span.start:
+            mask[span] = True
+            count += span.stop - span.start
+    return mask, count
 
 
 def _probe_forward_kwargs(model: nn.Module) -> Dict[str, Any]:
@@ -355,12 +524,13 @@ def collect_contrastive_activations(
 
     def summarize_spans(hidden: torch.Tensor) -> Dict[str, Tuple[torch.Tensor, int]]:
         nonlocal summary_elements, reduction_elements
-        if capture_budget is not None and (not isinstance(hidden, torch.Tensor) or hidden.ndim != 3
-                                           or hidden.shape[0] != 1 or hidden.shape[1] != expected_sequence_tokens
-                                           or hidden.shape[2] == 0):
-            raise ValueError("Probe capture budget requires full single-sequence activation shapes")
+        if capture_budget is not None:
+            values = _normalize_single_sequence_activation(hidden, expected_sequence_tokens)
+        elif isinstance(hidden, torch.Tensor) and hidden.ndim == 2:
+            values = hidden.detach()
+        else:
+            values = hidden.detach()[0]
         summary = {}
-        values = hidden.detach()[0]
         for label, span in (("clean", clean_slice), ("loop", loop_slice)):
             if span is not None and span.stop > span.start:
                 vectors = values[span]
@@ -490,6 +660,7 @@ def collect_recorded_contrastive_activations(
     exclude_cap_hit_from_clean: bool = False,
     contrastive_mode: ContrastiveMode = "pooled",
     onset_window: int = 512,
+    include_routed_experts: bool = False,
 ) -> TrajectoryActivations:
     """Reduce declared recorded spans; optional work bounds do not authenticate a run.
 
@@ -508,6 +679,9 @@ def collect_recorded_contrastive_activations(
     (productive pre-onset) against `[onset, onset + w)` (post-onset loop) where
     `w = min(onset_window, onset, first_span_len)`, cancelling problem-content and
     sequence-position drift by construction and truncating the forward pass at `onset + w`.
+    When `include_routed_experts=True` (or when `target_projections` names routed experts),
+    hooks per-layer MoE routers alongside unfused routed experts and accumulates exact
+    routing-frequency-weighted expected activations `E[g_{t,e} * x_{t,e}]`.
     """
     if type(convention) is not str or convention not in ("observed_token", "predictive_next_token"):
         raise ValueError("Recorded probe requires an explicit supported position convention")
@@ -517,6 +691,8 @@ def collect_recorded_contrastive_activations(
         raise ValueError("Recorded probe include_post_recovery_clean flag must be boolean")
     if type(exclude_cap_hit_from_clean) is not bool:
         raise ValueError("Recorded probe exclude_cap_hit_from_clean flag must be boolean")
+    if type(include_routed_experts) is not bool:
+        raise ValueError("Recorded probe include_routed_experts flag must be boolean")
     if type(balance_by) is not str or balance_by not in ("item", "sample"):
         raise ValueError("Recorded probe balance_by must be 'item' or 'sample'")
     if type(contrastive_mode) is not str or contrastive_mode not in CONTRASTIVE_MODES:
@@ -663,8 +839,15 @@ def collect_recorded_contrastive_activations(
             loop_slices = ()
         prepared_items.append((record.key.item_id, record.prompt_token_ids + record.generated_token_ids, clean_slices, loop_slices))
 
+    effective_include_routed = include_routed_experts or (
+        target_projections is not None and any(is_routed_expert_module(name) for name in target_projections)
+    )
     all_layers = find_transformer_layers(model, allow_fallback=False)
-    all_projs = find_output_projections(model, allow_fallback=False)
+    all_projs = find_output_projections(
+        model,
+        allow_fallback=False,
+        include_routed_experts=effective_include_routed,
+    )
     if target_layers is not None:
         if any(idx >= len(all_layers) for idx in target_layers):
             raise ValueError("Recorded probe target_layers index is out of range")
@@ -675,17 +858,29 @@ def collect_recorded_contrastive_activations(
         missing = [name for name in target_projections if name not in all_projs]
         if missing:
             raise ValueError(f"Recorded probe target_projections not found: {missing[0]}")
-        selected_projs = [(name, all_projs[name][1]) for name in target_projections]
+        selected_projs = [(name, all_projs[name][0], all_projs[name][1]) for name in target_projections]
     else:
-        selected_projs = [(name, mod) for name, (_idx, mod) in all_projs.items()]
+        selected_projs = [(name, idx, mod) for name, (idx, mod) in all_projs.items()]
+
+    routed_projs: Dict[str, Tuple[int, Optional[int], nn.Linear]] = {
+        name: (layer_idx, extract_routed_expert_index(name), mod)
+        for name, layer_idx, mod in selected_projs
+        if is_routed_expert_module(name)
+    }
+    moe_routers = _find_moe_router_modules(model, selected_layers) if routed_projs else {}
 
     model.eval()
     stats = TrajectoryActivations(position_convention=convention)
     current_layer_outputs: Dict[int, Dict[str, Tuple[torch.Tensor, int]]] = {}
     current_proj_inputs: Dict[str, Dict[str, Tuple[torch.Tensor, int]]] = {}
+    current_layer_routing: Dict[int, Dict[int, Tuple[torch.Tensor, torch.Tensor]]] = {}
     hooks = []
     active_cleans: Tuple[slice, ...] = ()
     active_loops: Tuple[slice, ...] = ()
+    active_clean_mask: Optional[torch.Tensor] = None
+    active_loop_mask: Optional[torch.Tensor] = None
+    active_clean_count = 0
+    active_loop_count = 0
     expected_sequence_tokens = 0
     summary_elements = 0
     reduction_elements = 0
@@ -697,16 +892,8 @@ def collect_recorded_contrastive_activations(
 
     def summarize_spans(hidden: torch.Tensor) -> Dict[str, Tuple[torch.Tensor, int]]:
         nonlocal summary_elements, reduction_elements
-        if (
-            not isinstance(hidden, torch.Tensor)
-            or hidden.ndim != 3
-            or hidden.shape[0] != 1
-            or hidden.shape[1] != expected_sequence_tokens
-            or hidden.shape[2] == 0
-        ):
-            raise ValueError("Probe capture budget requires full single-sequence activation shapes")
+        values = _normalize_single_sequence_activation(hidden, expected_sequence_tokens)
         summary: Dict[str, Tuple[torch.Tensor, int]] = {}
-        values = hidden.detach()[0]
         for label, spans in (("clean", active_cleans), ("loop", active_loops)):
             spans = tuple(span for span in spans if span.stop > span.start)
             if spans:
@@ -725,6 +912,69 @@ def collect_recorded_contrastive_activations(
                 summary[label] = (reduced.cpu(), count)
         return summary
 
+    def summarize_routed_expert_spans(
+        name: str,
+        layer_idx: int,
+        exp_idx: Optional[int],
+        hidden: torch.Tensor,
+    ) -> Dict[str, Tuple[torch.Tensor, int]]:
+        nonlocal summary_elements, reduction_elements
+        if not isinstance(hidden, torch.Tensor):
+            raise ValueError(f"Routed expert hook requires Tensor input for {name}")
+        routing_for_layer = current_layer_routing.get(layer_idx)
+        routing_entry = routing_for_layer.get(exp_idx) if (routing_for_layer is not None and exp_idx is not None) else None
+
+        # Full-sequence input (either dense-dispatched expert or batch-1 3D/2D tensor)
+        is_full_seq = (
+            (hidden.ndim == 3 and hidden.shape[0] == 1 and hidden.shape[1] == expected_sequence_tokens)
+            or (hidden.ndim == 2 and hidden.shape[0] == expected_sequence_tokens)
+        )
+        if routing_entry is None:
+            if is_full_seq:
+                return summarize_spans(hidden)
+            return {}
+
+        tok_idxs, weights = routing_entry
+        if is_full_seq and int(tok_idxs.numel()) != expected_sequence_tokens:
+            values = _normalize_single_sequence_activation(hidden, expected_sequence_tokens)
+            routed_vals = values[tok_idxs.to(values.device)].float().cpu()
+        elif hidden.ndim == 2 and int(hidden.shape[0]) == int(tok_idxs.numel()) and hidden.shape[1] > 0:
+            routed_vals = hidden.detach().float().cpu()
+        elif is_full_seq and int(tok_idxs.numel()) == expected_sequence_tokens:
+            values = _normalize_single_sequence_activation(hidden, expected_sequence_tokens)
+            routed_vals = values[tok_idxs.to(values.device)].float().cpu()
+        else:
+            return {}
+
+        d_in = int(routed_vals.shape[1])
+        summary: Dict[str, Tuple[torch.Tensor, int]] = {}
+        for label, span_mask, total_count in (
+            ("clean", active_clean_mask, active_clean_count),
+            ("loop", active_loop_mask, active_loop_count),
+        ):
+            if total_count <= 0 or span_mask is None:
+                continue
+            in_span = span_mask[tok_idxs]
+            matched_rows = int(in_span.sum().item())
+            if capture_budget is not None:
+                summary_elements += d_in
+                reduction_elements += matched_rows * d_in
+                if (
+                    summary_elements > capture_budget.max_summary_elements
+                    or reduction_elements > capture_budget.max_reduction_elements
+                ):
+                    raise ValueError("Probe capture budget cumulative hook-work limit exceeded")
+            if matched_rows > 0:
+                weighted_sum = (routed_vals[in_span] * weights[in_span].unsqueeze(-1)).sum(dim=0)
+            else:
+                weighted_sum = torch.zeros(d_in, dtype=torch.float32)
+            summary[label] = (weighted_sum, total_count)
+            if label == "clean":
+                stats.expert_routing_clean_count[name] = stats.expert_routing_clean_count.get(name, 0) + matched_rows
+            else:
+                stats.expert_routing_loop_count[name] = stats.expert_routing_loop_count.get(name, 0) + matched_rows
+        return summary
+
     def make_layer_hook(idx: int):
         def hook(_mod, _inp, out):
             hidden = out[0] if isinstance(out, tuple) else out
@@ -732,10 +982,22 @@ def collect_recorded_contrastive_activations(
 
         return hook
 
-    def make_proj_hook(name: str):
+    def make_router_hook(idx: int, top_k: int, norm_topk: bool):
+        def hook(_mod, _inp, out):
+            current_layer_routing[idx] = _extract_routing_map(out, expected_sequence_tokens, top_k, norm_topk)
+
+        return hook
+
+    def make_proj_hook(name: str, layer_idx: int):
+        is_routed = name in routed_projs
+        exp_idx = routed_projs[name][1] if is_routed else None
+
         def hook(_mod, inp, _out):
             x = inp[0] if isinstance(inp, tuple) else inp
-            current_proj_inputs[name] = summarize_spans(x)
+            if is_routed:
+                current_proj_inputs[name] = summarize_routed_expert_spans(name, layer_idx, exp_idx, x)
+            else:
+                current_proj_inputs[name] = summarize_spans(x)
 
         return hook
 
@@ -750,8 +1012,10 @@ def collect_recorded_contrastive_activations(
     try:
         for idx, layer in selected_layers:
             hooks.append(layer.register_forward_hook(make_layer_hook(idx)))
-        for name, mod in selected_projs:
-            hooks.append(mod.register_forward_hook(make_proj_hook(name)))
+        for idx, (router_mod, top_k, norm_topk) in moe_routers.items():
+            hooks.append(router_mod.register_forward_hook(make_router_hook(idx, top_k, norm_topk)))
+        for name, layer_idx, mod in selected_projs:
+            hooks.append(mod.register_forward_hook(make_proj_hook(name, layer_idx)))
 
         device = next(model.parameters()).device
         fwd_kwargs = _probe_forward_kwargs(model)
@@ -759,13 +1023,33 @@ def collect_recorded_contrastive_activations(
         for item_id, token_ids, clean_slices, loop_slices in prepared_items:
             current_layer_outputs.clear()
             current_proj_inputs.clear()
+            current_layer_routing.clear()
             active_cleans = clean_slices
             active_loops = loop_slices
             expected_sequence_tokens = len(token_ids)
+            if routed_projs:
+                active_clean_mask, active_clean_count = _build_span_mask(clean_slices, expected_sequence_tokens)
+                active_loop_mask, active_loop_count = _build_span_mask(loop_slices, expected_sequence_tokens)
+            else:
+                active_clean_mask = None
+                active_loop_mask = None
+                active_clean_count = 0
+                active_loop_count = 0
             seq_tensor = torch.tensor(token_ids, dtype=torch.int64)
             model(seq_tensor.unsqueeze(0).to(device), **fwd_kwargs)
             if device.type == "cuda":
                 torch.cuda.empty_cache()
+            # Ensure unrouted sparse experts still contribute zero to the unbiased expected residual denominator
+            if routed_projs:
+                for name, (_lidx, _eidx, mod) in routed_projs.items():
+                    if name not in current_proj_inputs:
+                        zero_summary: Dict[str, Tuple[torch.Tensor, int]] = {}
+                        if active_clean_count > 0:
+                            zero_summary["clean"] = (torch.zeros(mod.in_features, dtype=torch.float32), active_clean_count)
+                        if active_loop_count > 0:
+                            zero_summary["loop"] = (torch.zeros(mod.in_features, dtype=torch.float32), active_loop_count)
+                        if zero_summary:
+                            current_proj_inputs[name] = zero_summary
             if loop_slices:
                 stats.num_looping_prompts += 1
             else:

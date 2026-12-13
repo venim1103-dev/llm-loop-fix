@@ -8,14 +8,20 @@ from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Sequence
 import torch
 import torch.nn as nn
 
+from .moe import (
+    TARGET_FAMILIES,
+    TargetFamily,
+    classify_residual_writer,
+    is_routed_expert_module,
+    module_matches_target_family,
+    target_family_includes_routed_experts,
+)
 from .probe import TrajectoryActivations, find_output_projections
 
 if TYPE_CHECKING:
     from .patch import PatchProposal
 
 
-TARGET_FAMILIES: tuple[str, ...] = ("all", "mlp_only", "attn_only")
-TargetFamily = Literal["all", "mlp_only", "attn_only"]
 MATRIX_SCORE_MODES: tuple[str, ...] = ("all_pos_sum", "top_k_sum")
 MatrixScoreMode = Literal["all_pos_sum", "top_k_sum"]
 COLUMN_SCORE_MODES: tuple[str, ...] = ("contrastive_delta", "loop_excess")
@@ -24,28 +30,7 @@ ColumnScoreMode = Literal["contrastive_delta", "loop_excess"]
 
 def _module_matches_target_family(module_name: str, target_family: str) -> bool:
     """Return True iff `module_name` belongs to the requested residual-writer family."""
-    if type(target_family) is not str or target_family not in TARGET_FAMILIES:
-        raise ValueError(f"target_family must be one of {TARGET_FAMILIES}")
-    if target_family == "all":
-        return True
-    parts = [part.lower() for part in module_name.split(".") if part]
-    if not parts:
-        return False
-    leaf = parts[-1]
-    parents = parts[:-1]
-    is_attn_parent = any("attn" in p or "attention" in p for p in parents)
-    is_mlp_parent = any(
-        token in p for p in parents for token in ("mlp", "ffn", "feed_forward")
-    )
-    if target_family == "mlp_only":
-        if leaf == "down_proj":
-            return True
-        return leaf == "c_proj" and is_mlp_parent and not is_attn_parent
-    if target_family == "attn_only":
-        if leaf in ("o_proj", "out_proj"):
-            return True
-        return leaf == "c_proj" and is_attn_parent
-    return False
+    return module_matches_target_family(module_name, target_family)
 
 
 @dataclass
@@ -62,6 +47,7 @@ class CulpritMatrix:
     top_column_scores: List[float]
     positive_column_count: int = 0
     total_column_count: int = 0
+    writer_family: str = "other"
 
 
 @dataclass
@@ -92,6 +78,7 @@ class LocalizationReport:
             "top_culprits": [
                 {
                     "module_name": c.module_name,
+                    "writer_family": c.writer_family,
                     "layer_idx": c.layer_idx,
                     "shape": c.shape,
                     "combined_score": round(c.combined_score, 5),
@@ -244,9 +231,10 @@ def localize_loop_culprits(
             column_score_mode=column_score_mode,
         )
 
+    include_routed = target_family_includes_routed_experts(target_family)
     proj_modules = {
         name: entry
-        for name, entry in find_output_projections(model).items()
+        for name, entry in find_output_projections(model, include_routed_experts=include_routed).items()
         if _module_matches_target_family(name, target_family)
     }
     if not proj_modules:
@@ -287,6 +275,9 @@ def localize_loop_culprits(
                 name not in activations.module_input_loop_sum
                 or name not in activations.module_input_clean_sum
             ):
+                if is_routed_expert_module(name):
+                    # Sparse routed expert never activated across diagnostic sequences -> zero contribution
+                    continue
                 raise ValueError(
                     f"Missing module input activations for signed writer attribution: {name}"
                 )
@@ -346,6 +337,7 @@ def localize_loop_culprits(
                 top_column_scores=[float(v) for v in top_vals.tolist()],
                 positive_column_count=pos_count,
                 total_column_count=int(col_contributions.numel()),
+                writer_family=classify_residual_writer(name),
             )
         )
 

@@ -141,11 +141,13 @@ def _audit_checkpoint_tensors(
     expected_mtp_count: int,
     expected_target_dtype: str,
 ) -> tuple[dict[str, Any], list[str]]:
+    from .moe import inspect_moe_checkpoint_layout, is_checkpoint_mlp_writer_tensor
+
     reasons: list[str] = []
     if not isinstance(tensors, dict) or not tensors:
         return {"tensor_count": 0, "mtp_tensor_count": 0, "target_dtypes": []}, ["checkpoint_empty_or_invalid"]
     mtp_tensors = sorted(name for name in tensors if name.startswith("mtp."))
-    down_proj_tensors = sorted(name for name in tensors if name.endswith("down_proj.weight"))
+    down_proj_tensors = sorted(name for name in tensors if is_checkpoint_mlp_writer_tensor(name))
     target_dtypes = sorted({_normalize_dtype_label(str(tensors[name]["dtype"])) for name in down_proj_tensors})
     normalized_expected = _normalize_dtype_label(expected_target_dtype)
     if len(mtp_tensors) != expected_mtp_count:
@@ -159,6 +161,7 @@ def _audit_checkpoint_tensors(
         "mtp_tensor_count": len(mtp_tensors),
         "down_proj_count": len(down_proj_tensors),
         "target_dtypes": target_dtypes,
+        "moe_layout": inspect_moe_checkpoint_layout(tensors),
     }
     return summary, reasons
 
