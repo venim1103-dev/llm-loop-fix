@@ -77,7 +77,7 @@ Environment variables:
   PYTHON_BIN                Active Python interpreter (default: python3)
   RUN_DIR                   Fast local SSD output directory (default: .runs/native)
   DRIVE_DIR                 Optional Google Drive mirror directory for auto-hydrate/auto-mirror
-  MODEL_REPO                HuggingFace model repo ID (default: Qwen/Qwen3.5-0.8B; e.g. Qwen/Qwen3.5-35B-A3B, Qwen/Qwen4-35B-A3B)
+  MODEL_REPO                HuggingFace model repo ID (default: Qwen/Qwen3.5-0.8B; e.g. Qwen/Qwen3.8-27B, Qwen/Qwen3.6-35B-A3B, Qwen/Qwen4-35B-A3B)
   MODEL_REVISION            Optional 40-char HF commit SHA (default: preset pin or resolved from model_stage_receipt.json)
   EXPECTED_EOS_TOKEN_IDS    Comma-separated EOS token IDs or auto (default: auto)
   BASE_MODEL_DIR            Local base checkpoint directory (required for pilot/discovery)

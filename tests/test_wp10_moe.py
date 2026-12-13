@@ -210,9 +210,12 @@ def test_moe_loop_record_fixture_validates_in_pure_python():
 def test_model_presets_eos_detection_and_generic_stage_hf_model(tmp_path: Path):
     # 1. Curated presets and backwards-compatible slugs
     assert "Qwen/Qwen3.5-0.8B" in MODEL_PRESETS
-    assert "Qwen/Qwen3.5-35B-A3B" in MODEL_PRESETS
+    assert "Qwen/Qwen3.5-2B" in MODEL_PRESETS
+    assert "Qwen/Qwen3.8-27B" in MODEL_PRESETS
+    assert "Qwen/Qwen3.6-35B-A3B" in MODEL_PRESETS
     assert "Qwen/Qwen4-35B-A3B" in MODEL_PRESETS
     assert model_slug_for_repo("Qwen/Qwen3.5-0.8B") == "qwen35_0.8b"
+    assert model_slug_for_repo("Qwen/Qwen3.8-27B") == "qwen38_27b"
     assert model_slug_for_repo("Qwen/Qwen4-35B-A3B") == "qwen4_35b_a3b"
     assert model_slug_for_repo("custom-org/My-Model-14B") == "my-model-14b"
 

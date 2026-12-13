@@ -827,7 +827,7 @@ def main() -> None:
         "stage-model",
         help="Download/reuse any HuggingFace model checkpoint at a resolved 40-char commit SHA and inspect its dense/MoE layout",
     )
-    st_mod.add_argument("--repo", required=True, help="HuggingFace model repo ID (e.g. Qwen/Qwen3.5-35B-A3B, Qwen/Qwen4-35B-A3B)")
+    st_mod.add_argument("--repo", required=True, help="HuggingFace model repo ID (e.g. Qwen/Qwen3.8-27B, Qwen/Qwen3.6-35B-A3B, Qwen/Qwen4-35B-A3B)")
     st_mod.add_argument("--revision", help="Optional branch/tag or 40-char commit SHA (default: preset pin or resolved main SHA)")
     st_mod.add_argument("--output-dir", required=True, help="Destination local directory for immutable base checkpoint")
     st_mod.add_argument("--receipt-out", help="Optional atomic JSON output path for ModelStageReceipt")
