@@ -869,7 +869,7 @@ discovery_splits_match() {
         "$DIAG_COUNT" "$DEV_COUNT" "$CONF_COUNT" "$SAMPLES_PER_ITEM" "$SEED" \
         "$EFFECTIVE_BACKEND" "$EFFECTIVE_BACKEND_VERSION" "$EFFECTIVE_DTYPE" \
         "$EFFECTIVE_MAX_NEW" "$EFFECTIVE_MAX_LEN" "$EXCLUDE_RUN_MANIFESTS" "$CLEAN_PROFILE" \
-        "$EFFECTIVE_MODEL_REPO" "$EFFECTIVE_MODEL_REVISION" <<'PY'
+        "${EFFECTIVE_MODEL_REPO:-}" "${EFFECTIVE_MODEL_REVISION:-}" <<'PY'
 import hashlib
 import json
 from pathlib import Path
@@ -950,8 +950,8 @@ try:
             raise SystemExit(1)
         p = ident.profile
         if (
-            p.model_repo != model_repo
-            or p.model_revision != model_revision
+            (model_repo and p.model_repo != model_repo)
+            or (model_revision and p.model_revision != model_revision)
             or p.backend != backend
             or p.backend_version != backend_version
             or p.dtype != dtype
@@ -984,8 +984,8 @@ try:
     expected_clean_thinking = clean_profile != "v2_greedy_nothink"
     expected_clean_temp = 0.0 if clean_profile == "v2_greedy_nothink" else 0.6
     if (
-        cp.model_repo != model_repo
-        or cp.model_revision != model_revision
+        (model_repo and cp.model_repo != model_repo)
+        or (model_revision and cp.model_revision != model_revision)
         or cp.backend != backend
         or cp.backend_version != backend_version
         or cp.dtype != dtype
