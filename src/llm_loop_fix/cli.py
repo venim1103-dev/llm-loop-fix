@@ -20,6 +20,7 @@ from .cloud import (
 )
 from .detector import TokenTailSpec, diagnose_generation_batch
 from .evaluation import grade_and_observe_batch
+from .export import apply_validated_patch, export_validated_repair
 from .records import (
     BatchLimits,
     EvaluationRunIdentity,
@@ -799,6 +800,32 @@ def main() -> None:
     ren_rep.add_argument("--envelope", choices=("strict", "profile"), default="profile")
     ren_rep.add_argument("--max-trace-chars", type=int, default=8000)
 
+    exp_val = subparsers.add_parser(
+        "export-validated",
+        help="WP08/WP09 strict confirmation-bound atomic export of validated checkpoint and/or compact exact patch",
+    )
+    exp_val.add_argument("--base-model-dir", required=True, help="Immutable base checkpoint directory")
+    exp_val.add_argument("--trial-dir", required=True, help="Winning candidate trial directory containing trial_manifest.json and shards")
+    exp_val.add_argument("--selection-artifact", required=True, help="Frozen WP07 selection_artifact.json")
+    exp_val.add_argument("--confirmation-report", required=True, help="Confirmed WP07 confirmation_report.json (outcome=confirmed)")
+    exp_val.add_argument("--expected-confirmation-report-sha256", help="Optional pinned report_sha256 of confirmation_report.json")
+    exp_val.add_argument("--output-dir", help="Destination directory for full WP08 validated checkpoint (must not exist)")
+    exp_val.add_argument("--patch-output-dir", help="Destination directory for compact WP09 exact patch (must not exist)")
+    exp_val.add_argument("--base-model-repo", default="Qwen/Qwen3.5-0.8B")
+    exp_val.add_argument("--base-model-revision", default="2fc06364715b967f1860aea9cf38778875588b17")
+    exp_val.add_argument("--base-model-license", default="Apache-2.0")
+    exp_val.add_argument("--patch-license", default="MIT")
+    exp_val.add_argument("--attribution", default="llm-loop-fix validated weight-space repair")
+
+    app_pat = subparsers.add_parser(
+        "apply-validated-patch",
+        help="WP09 reconstruct bit-exact validated checkpoint from an immutable base checkpoint + compact exact patch",
+    )
+    app_pat.add_argument("--base-model-dir", required=True, help="Immutable base checkpoint directory")
+    app_pat.add_argument("--patch-dir", required=True, help="WP09 validated patch directory containing validated_patch_manifest.json")
+    app_pat.add_argument("--output-dir", required=True, help="Destination directory for reconstructed checkpoint (must not exist)")
+    app_pat.add_argument("--expected-patch-manifest-file-sha256", help="Optional SHA-256 of validated_patch_manifest.json file")
+
     for cmd in ("diagnose", "run"):
         sub = subparsers.add_parser(cmd)
         sub.add_argument("--model", required=True, help="Hugging Face model ID or path")
@@ -1553,6 +1580,40 @@ def main() -> None:
                 max_trace_chars=args.max_trace_chars,
             )
             print(receipt.to_json())
+        except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "export-validated":
+        try:
+            payload = export_validated_repair(
+                base_model_dir=args.base_model_dir,
+                trial_dir=args.trial_dir,
+                selection_artifact_path=args.selection_artifact,
+                confirmation_report_path=args.confirmation_report,
+                output_dir=args.output_dir,
+                patch_output_dir=args.patch_output_dir,
+                expected_confirmation_report_sha256=args.expected_confirmation_report_sha256,
+                base_model_repo=args.base_model_repo,
+                base_model_revision=args.base_model_revision,
+                base_model_license=args.base_model_license,
+                patch_license=args.patch_license,
+                attribution=args.attribution,
+            )
+            print(json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "apply-validated-patch":
+        try:
+            receipt = apply_validated_patch(
+                base_model_dir=args.base_model_dir,
+                patch_dir=args.patch_dir,
+                output_dir=args.output_dir,
+                expected_patch_manifest_file_sha256=args.expected_patch_manifest_file_sha256,
+            )
+            print(json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False))
         except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
             parser.error(str(error))
         return

@@ -4,7 +4,7 @@ from importlib import import_module as _import_module
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from . import cloud as cloud, detector as detector, discovery as discovery, evaluation as evaluation, localize as localize, manifest as manifest, patch as patch, pilot as pilot, prepare as prepare, probe as probe, records as records, report as report, runner as runner, selection as selection, staging as staging, verify as verify
+    from . import cloud as cloud, detector as detector, discovery as discovery, evaluation as evaluation, export as export, localize as localize, manifest as manifest, patch as patch, pilot as pilot, prepare as prepare, probe as probe, records as records, report as report, runner as runner, selection as selection, staging as staging, verify as verify
     from .cloud import (
         DOCTOR_MODES,
         READINESS_TIERS,
@@ -25,6 +25,17 @@ if TYPE_CHECKING:
         write_wp07_budget_contract,
     )
     from .evaluation import grade_and_observe_batch, summarize_graded_batch
+    from .export import (
+        VALIDATED_EXPORT_SCHEMA,
+        VALIDATED_PATCH_SCHEMA,
+        apply_validated_patch,
+        audit_safetensors_pure,
+        export_validated_repair,
+        validate_validated_export_manifest,
+        validate_validated_patch_manifest,
+        validate_wp07_confirmation_report,
+        write_safetensors_pure,
+    )
     from .localize import (
         CulpritMatrix,
         LocalizationReport,
@@ -233,6 +244,15 @@ __all__ = [
     "stage_wp01_checkpoints",
     "PairedReportReceipt",
     "build_paired_comparison_report",
+    "VALIDATED_EXPORT_SCHEMA",
+    "VALIDATED_PATCH_SCHEMA",
+    "audit_safetensors_pure",
+    "write_safetensors_pure",
+    "validate_wp07_confirmation_report",
+    "validate_validated_export_manifest",
+    "validate_validated_patch_manifest",
+    "export_validated_repair",
+    "apply_validated_patch",
 ]
 
 _EXPORT_MODULES = {
@@ -348,6 +368,15 @@ _EXPORT_MODULES = {
     "stage_wp01_checkpoints": "staging",
     "PairedReportReceipt": "report",
     "build_paired_comparison_report": "report",
+    "VALIDATED_EXPORT_SCHEMA": "export",
+    "VALIDATED_PATCH_SCHEMA": "export",
+    "audit_safetensors_pure": "export",
+    "write_safetensors_pure": "export",
+    "validate_wp07_confirmation_report": "export",
+    "validate_validated_export_manifest": "export",
+    "validate_validated_patch_manifest": "export",
+    "export_validated_repair": "export",
+    "apply_validated_patch": "export",
 }
 _SUBMODULES = frozenset(_EXPORT_MODULES.values())
 

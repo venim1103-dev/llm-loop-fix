@@ -420,10 +420,31 @@ def validate_export_manifest(manifest: Dict[str, Any]) -> None:
     for key in required:
         if key not in manifest:
             raise ValueError(f"Export manifest missing required field: {key}")
-    if (manifest["outcome"] != "recorded_patch" or manifest["track"] != "recorded_trial"
+    if manifest["repair_acceptance_validated"] is False:
+        if (
+            manifest["outcome"] != "recorded_patch"
+            or manifest["track"] != "recorded_trial"
             or manifest["claim_scope"] != "registered_and_checkpoint_tensor_bytes_only"
-            or manifest["repair_acceptance_validated"] is not False):
-        raise ValueError("Export manifest must declare recorded-only tensor bytes, not accepted repair")
+        ):
+            raise ValueError("Export manifest must declare recorded-only tensor bytes, not accepted repair")
+    elif manifest["repair_acceptance_validated"] is True:
+        if (
+            manifest["outcome"] != "validated_patch"
+            or manifest["track"] != "validated_repair"
+            or manifest["claim_scope"] != "wp08_confirmed_repair_export"
+        ):
+            raise ValueError("Validated export manifest must declare validated_patch / validated_repair / wp08_confirmed_repair_export")
+        for vkey in (
+            "confirmation_report_sha256",
+            "selection_artifact_sha256",
+            "development_run_sha256",
+            "confirmation_run_sha256",
+        ):
+            vval = manifest.get(vkey)
+            if not isinstance(vval, str) or len(vval) != 64 or any(ch not in "0123456789abcdef" for ch in vval):
+                raise ValueError(f"Validated export manifest has invalid digest for {vkey}")
+    else:
+        raise ValueError("Export manifest repair_acceptance_validated must be a boolean")
     _validate_artifact_filenames(manifest["checkpoint_filename"])
     for digest_key in (
         "base_file_sha256",
@@ -495,6 +516,7 @@ def load_and_validate_export_manifest(path: str | Path) -> Dict[str, Any]:
     return _load_manifest(path, validate_export_manifest)
 
 
+@torch.no_grad()
 def export_validated_checkpoint(
     *,
     base_checkpoint_path: str | Path,
@@ -507,8 +529,38 @@ def export_validated_checkpoint(
     checkpoint_filename: str = "model.safetensors",
     manifest_filename: str = "export_manifest.json",
 ) -> Dict[str, Any]:
-    """Refuse repair publication until independent confirmation validation exists."""
-    raise ValueError("Validated repair confirmation and preservation validation are not implemented; export is disabled")
+    """Atomically stage and verify a validated checkpoint bound to a confirmed WP07 report."""
+    from .export import validate_wp07_confirmation_report
+
+    if not isinstance(proposal, PatchProposal):
+        raise ValueError("Validated checkpoint export requires a frozen PatchProposal")
+    if not isinstance(coverage, CheckpointCoveragePlan):
+        raise ValueError("Validated checkpoint export requires a CheckpointCoveragePlan")
+    validated_conf = validate_wp07_confirmation_report(
+        confirmation_report,
+        expected_proposal_sha256=proposal.sha256,
+    )
+    return _export_single_shard_checkpoint(
+        base_checkpoint_path=base_checkpoint_path,
+        expected_base_file_sha256=expected_base_file_sha256,
+        model=model,
+        proposal=proposal,
+        coverage=coverage,
+        output_dir=output_dir,
+        checkpoint_filename=checkpoint_filename,
+        manifest_filename=manifest_filename,
+        conf_eval_sha=validated_conf["report_sha256"],
+        manifest_header={
+            "outcome": "validated_patch",
+            "track": "validated_repair",
+            "claim_scope": "wp08_confirmed_repair_export",
+            "repair_acceptance_validated": True,
+            "confirmation_report_sha256": validated_conf["report_sha256"],
+            "selection_artifact_sha256": validated_conf["selection_artifact_sha256"],
+            "development_run_sha256": validated_conf["development_run_sha256"],
+            "confirmation_run_sha256": validated_conf["confirmation_run_sha256"],
+        },
+    )
 
 
 @torch.no_grad()
@@ -526,8 +578,6 @@ def export_recorded_checkpoint(
 ) -> Dict[str, Any]:
     """Stage an exact recorded proposal; caller confirmation claims are not repair acceptance."""
     _validate_artifact_filenames(checkpoint_filename, manifest_filename)
-    base_path = Path(base_checkpoint_path)
-    out_dir = Path(output_dir)
     if not isinstance(proposal, PatchProposal):
         raise ValueError("Checkpoint export requires a frozen PatchProposal")
     if not isinstance(coverage, CheckpointCoveragePlan):
@@ -547,6 +597,44 @@ def export_recorded_checkpoint(
     conf_eval_sha = confirmation_report.get("confirmation_evaluation_sha256")
     if type(conf_eval_sha) is not str or len(conf_eval_sha) != 64 or any(character not in "0123456789abcdef" for character in conf_eval_sha):
         raise ValueError("Confirmation report missing valid confirmation_evaluation_sha256")
+    return _export_single_shard_checkpoint(
+        base_checkpoint_path=base_checkpoint_path,
+        expected_base_file_sha256=expected_base_file_sha256,
+        model=model,
+        proposal=proposal,
+        coverage=coverage,
+        output_dir=output_dir,
+        checkpoint_filename=checkpoint_filename,
+        manifest_filename=manifest_filename,
+        conf_eval_sha=conf_eval_sha,
+        manifest_header={
+            "outcome": "recorded_patch",
+            "track": "recorded_trial",
+            "claim_scope": "registered_and_checkpoint_tensor_bytes_only",
+            "repair_acceptance_validated": False,
+        },
+    )
+
+
+@torch.no_grad()
+def _export_single_shard_checkpoint(
+    *,
+    base_checkpoint_path: str | Path,
+    expected_base_file_sha256: str,
+    model: nn.Module,
+    proposal: PatchProposal,
+    coverage: CheckpointCoveragePlan,
+    output_dir: str | Path,
+    checkpoint_filename: str,
+    manifest_filename: str,
+    conf_eval_sha: str,
+    manifest_header: Dict[str, Any],
+) -> Dict[str, Any]:
+    _validate_artifact_filenames(checkpoint_filename, manifest_filename)
+    base_path = Path(base_checkpoint_path)
+    out_dir = Path(output_dir)
+    if proposal.alpha <= 0.0 or not proposal.targets:
+        raise ValueError("Checkpoint export requires a non-zero proposal")
     if out_dir.exists() or out_dir.is_symlink():
         raise FileExistsError("Export output directory already exists; refusing overwrite")
     if not base_path.is_file():
@@ -679,10 +767,7 @@ def export_recorded_checkpoint(
 
         export_body: Dict[str, Any] = {
             "schema": CHECKPOINT_EXPORT_SCHEMA,
-            "outcome": "recorded_patch",
-            "track": "recorded_trial",
-            "claim_scope": "registered_and_checkpoint_tensor_bytes_only",
-            "repair_acceptance_validated": False,
+            **manifest_header,
             "base_file_sha256": expected_base_file_sha256,
             "output_file_sha256": fresh_audit["file_sha256"],
             "checkpoint_filename": checkpoint_filename,

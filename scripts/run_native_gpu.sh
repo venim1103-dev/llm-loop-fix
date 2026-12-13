@@ -52,6 +52,8 @@ WHITESPACE_TOKEN_IDS=${WHITESPACE_TOKEN_IDS:-}
 TAIL_MIN_RUN_TOKENS=${TAIL_MIN_RUN_TOKENS:-16}
 ALLOW_UNAVAILABLE_TAIL_HEALTH=${ALLOW_UNAVAILABLE_TAIL_HEALTH:-1}
 ALLOW_JSONL_SHRINK=${ALLOW_JSONL_SHRINK:-0}
+EXPORT_VALIDATED_PATCH=${EXPORT_VALIDATED_PATCH:-1}
+EXPORT_VALIDATED_CHECKPOINT=${EXPORT_VALIDATED_CHECKPOINT:-0}
 
 usage() {
     local code=${1:-2}
@@ -93,6 +95,8 @@ Environment variables:
   WHITESPACE_TOKEN_IDS      Optional comma-separated tokenizer whitespace token IDs to enable tail-health gating
   TAIL_MIN_RUN_TOKENS       Minimum whitespace tail run tokens when WHITESPACE_TOKEN_IDS is set (default: 16)
   ALLOW_JSONL_SHRINK        1 to force mirror .jsonl copies to overwrite larger local .jsonl files on hydrate (default: 0)
+  EXPORT_VALIDATED_PATCH    1 (default) to auto-export compact WP09 patch on confirmed WP07 pass (mirrored to Drive)
+  EXPORT_VALIDATED_CHECKPOINT  1 to also export full WP08 validated checkpoint directory locally (default: 0)
 EOF
     exit "$code"
 }
@@ -1549,6 +1553,46 @@ PY
         fi
         run_cli "${conf_args[@]}" >/dev/null
 
+        local conf_outcome conf_report_sha
+        conf_outcome=$(read_json_field "$conf_json" "outcome")
+        conf_report_sha=$(read_json_field "$conf_json" "report_sha256")
+        if [[ "$conf_outcome" == "confirmed" && ("$EXPORT_VALIDATED_PATCH" == "1" || "$EXPORT_VALIDATED_CHECKPOINT" == "1") ]]; then
+            local val_patch_dir="$RUN_DIR/validated_patch"
+            local val_ckpt_dir="$RUN_DIR/validated_checkpoint"
+            local -a exp_args=(
+                export-validated
+                --base-model-dir "$BASE_MODEL_DIR"
+                --trial-dir "$winner_ckpt"
+                --selection-artifact "$sel_json"
+                --confirmation-report "$conf_json"
+                --expected-confirmation-report-sha256 "$conf_report_sha"
+            )
+            local need_export=0
+            if [[ "$EXPORT_VALIDATED_PATCH" == "1" && ! -f "$val_patch_dir/validated_patch_manifest.json" ]]; then
+                exp_args+=(--patch-output-dir "$val_patch_dir")
+                need_export=1
+            fi
+            if [[ "$EXPORT_VALIDATED_CHECKPOINT" == "1" && ! -f "$val_ckpt_dir/validated_export_manifest.json" ]]; then
+                exp_args+=(--output-dir "$val_ckpt_dir")
+                need_export=1
+            fi
+            if [[ "$need_export" == "1" ]]; then
+                if ! trial_dir_has_shards "$winner_ckpt"; then
+                    rm -f "$winner_ckpt/pruned_receipt.json"
+                    printf '[Native] Restoring winner trial .safetensors shards for WP08/WP09 validated export -> %s\n' "$winner_ckpt"
+                    HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${loc_args[@]}" --rematerialize-missing-shards >/dev/null
+                fi
+                printf '[Native] WP07 CONFIRMED -> exporting validated repair (patch=%s, checkpoint=%s)\n' "$EXPORT_VALIDATED_PATCH" "$EXPORT_VALIDATED_CHECKPOINT"
+                run_cli "${exp_args[@]}" >/dev/null
+                if [[ -f "$val_patch_dir/validated_patch_manifest.json" ]]; then
+                    printf '[Native] WP09 compact validated patch exported -> %s\n' "$val_patch_dir"
+                fi
+                if [[ -f "$val_ckpt_dir/validated_export_manifest.json" ]]; then
+                    printf '[Native] WP08 full validated checkpoint exported -> %s\n' "$val_ckpt_dir"
+                fi
+            fi
+        fi
+
         if [[ "$CLEANUP_POLICY" != "keep_all" ]]; then
             local winner_prune_args=(
                 prune-trial-checkpoint
@@ -1942,6 +1986,8 @@ stage_status() {
         "$RUN_DIR/trial_grid/trial_candidates_receipt.json" \
         "$RUN_DIR/selection_artifact.json" \
         "$RUN_DIR/causal_controls_report.md" \
+        "$RUN_DIR/confirmation_report.json" \
+        "$RUN_DIR/validated_patch/validated_patch_manifest.json" \
         "$RUN_DIR/wp07_discovery_summary.md" \
         "$RUN_DIR/discovery_comparison_report.html"; do
         if [[ -f "$f" ]]; then

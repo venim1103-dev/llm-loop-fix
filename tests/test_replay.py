@@ -327,10 +327,10 @@ def test_replay_command_emits_byte_only_report(tmp_path):
     assert report["output_file_sha256"] == hashlib.sha256(paths[3].read_bytes()).hexdigest()
 
 
-def test_validated_checkpoint_export_refuses_unimplemented_confirmation_gate(tmp_path):
+def test_validated_checkpoint_export_refuses_unvalidated_confirmation_report(tmp_path):
     from llm_loop_fix.manifest import export_validated_checkpoint
 
-    with pytest.raises(ValueError, match="confirmation.*not implemented"):
+    with pytest.raises(ValueError, match="PatchProposal|wp07_confirmation_report"):
         export_validated_checkpoint(
             base_checkpoint_path=tmp_path / "absent.safetensors",
             expected_base_file_sha256="a" * 64,
