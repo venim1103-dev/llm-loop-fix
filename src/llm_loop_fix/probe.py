@@ -304,18 +304,24 @@ def _explicit_analysis_slices(
     return slice(c_start, c_end), None
 
 
-def _normalize_single_sequence_activation(hidden: Any, expected_sequence_tokens: int) -> torch.Tensor:
+def _normalize_single_sequence_activation(
+    hidden: Any,
+    expected_sequence_tokens: int,
+    *,
+    allow_2d: bool = False,
+) -> torch.Tensor:
     """Normalize a batch-1 activation tensor to 2D `[seq_len, d]`.
 
-    Accepts standard 3D `[1, seq_len, d]` activations as well as 2D flattened
-    `[seq_len, d]` activations emitted inside MoE blocks such as
+    Decoder layer outputs strictly require 3D `[1, seq_len, d]` (`allow_2d=False`).
+    Projection inputs (`allow_2d=True`) additionally accept 2D flattened
+    `[seq_len, d]` tensors emitted inside MoE blocks such as
     `Qwen3_5MoeSparseMoeBlock.shared_expert`.
     """
     if not isinstance(hidden, torch.Tensor):
         raise ValueError("Probe capture budget requires full single-sequence activation shapes")
     if hidden.ndim == 3 and hidden.shape[0] == 1 and hidden.shape[1] == expected_sequence_tokens and hidden.shape[2] > 0:
         return hidden.detach()[0]
-    if hidden.ndim == 2 and hidden.shape[0] == expected_sequence_tokens and hidden.shape[1] > 0:
+    if allow_2d and hidden.ndim == 2 and hidden.shape[0] == expected_sequence_tokens and hidden.shape[1] > 0:
         return hidden.detach()
     raise ValueError("Probe capture budget requires full single-sequence activation shapes")
 
@@ -522,11 +528,11 @@ def collect_contrastive_activations(
     summary_elements = 0
     reduction_elements = 0
 
-    def summarize_spans(hidden: torch.Tensor) -> Dict[str, Tuple[torch.Tensor, int]]:
+    def summarize_spans(hidden: torch.Tensor, *, allow_2d: bool = False) -> Dict[str, Tuple[torch.Tensor, int]]:
         nonlocal summary_elements, reduction_elements
         if capture_budget is not None:
-            values = _normalize_single_sequence_activation(hidden, expected_sequence_tokens)
-        elif isinstance(hidden, torch.Tensor) and hidden.ndim == 2:
+            values = _normalize_single_sequence_activation(hidden, expected_sequence_tokens, allow_2d=allow_2d)
+        elif allow_2d and isinstance(hidden, torch.Tensor) and hidden.ndim == 2:
             values = hidden.detach()
         else:
             values = hidden.detach()[0]
@@ -546,13 +552,13 @@ def collect_contrastive_activations(
     def make_layer_hook(idx: int):
         def hook(_mod, _inp, out):
             hidden = out[0] if isinstance(out, tuple) else out
-            current_layer_outputs[idx] = summarize_spans(hidden)
+            current_layer_outputs[idx] = summarize_spans(hidden, allow_2d=False)
         return hook
 
     def make_proj_hook(name: str):
         def hook(_mod, inp, _out):
             x = inp[0] if isinstance(inp, tuple) else inp
-            current_proj_inputs[name] = summarize_spans(x)
+            current_proj_inputs[name] = summarize_spans(x, allow_2d=True)
         return hook
 
     try:
@@ -890,9 +896,9 @@ def collect_recorded_contrastive_activations(
     item_proj_clean: Dict[str, Dict[str, Tuple[torch.Tensor, int]]] = {}
     item_proj_loop: Dict[str, Dict[str, Tuple[torch.Tensor, int]]] = {}
 
-    def summarize_spans(hidden: torch.Tensor) -> Dict[str, Tuple[torch.Tensor, int]]:
+    def summarize_spans(hidden: torch.Tensor, *, allow_2d: bool = False) -> Dict[str, Tuple[torch.Tensor, int]]:
         nonlocal summary_elements, reduction_elements
-        values = _normalize_single_sequence_activation(hidden, expected_sequence_tokens)
+        values = _normalize_single_sequence_activation(hidden, expected_sequence_tokens, allow_2d=allow_2d)
         summary: Dict[str, Tuple[torch.Tensor, int]] = {}
         for label, spans in (("clean", active_cleans), ("loop", active_loops)):
             spans = tuple(span for span in spans if span.stop > span.start)
@@ -931,17 +937,17 @@ def collect_recorded_contrastive_activations(
         )
         if routing_entry is None:
             if is_full_seq:
-                return summarize_spans(hidden)
+                return summarize_spans(hidden, allow_2d=True)
             return {}
 
         tok_idxs, weights = routing_entry
         if is_full_seq and int(tok_idxs.numel()) != expected_sequence_tokens:
-            values = _normalize_single_sequence_activation(hidden, expected_sequence_tokens)
+            values = _normalize_single_sequence_activation(hidden, expected_sequence_tokens, allow_2d=True)
             routed_vals = values[tok_idxs.to(values.device)].float().cpu()
         elif hidden.ndim == 2 and int(hidden.shape[0]) == int(tok_idxs.numel()) and hidden.shape[1] > 0:
             routed_vals = hidden.detach().float().cpu()
         elif is_full_seq and int(tok_idxs.numel()) == expected_sequence_tokens:
-            values = _normalize_single_sequence_activation(hidden, expected_sequence_tokens)
+            values = _normalize_single_sequence_activation(hidden, expected_sequence_tokens, allow_2d=True)
             routed_vals = values[tok_idxs.to(values.device)].float().cpu()
         else:
             return {}
@@ -978,7 +984,7 @@ def collect_recorded_contrastive_activations(
     def make_layer_hook(idx: int):
         def hook(_mod, _inp, out):
             hidden = out[0] if isinstance(out, tuple) else out
-            current_layer_outputs[idx] = summarize_spans(hidden)
+            current_layer_outputs[idx] = summarize_spans(hidden, allow_2d=False)
 
         return hook
 
@@ -997,7 +1003,7 @@ def collect_recorded_contrastive_activations(
             if is_routed:
                 current_proj_inputs[name] = summarize_routed_expert_spans(name, layer_idx, exp_idx, x)
             else:
-                current_proj_inputs[name] = summarize_spans(x)
+                current_proj_inputs[name] = summarize_spans(x, allow_2d=True)
 
         return hook
 

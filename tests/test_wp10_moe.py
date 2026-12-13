@@ -170,6 +170,39 @@ def test_moe_checkpoint_layout_audit_and_doctor_summary(tmp_path: Path):
     assert dense_layout["dense_mlp_writer_count"] == 1
 
 
+def _make_moe_loop_record():
+    from dataclasses import replace
+
+    from llm_loop_fix.detector import RepetitionSpec, observe_generation_health
+    from llm_loop_fix.records import GenerationRecord, SampleKey
+
+    raw = GenerationRecord(
+        experiment_id="exp",
+        candidate_id="base",
+        profile_id="prof",
+        key=SampleKey(item_id="i1", sample_index=0, seed=0),
+        prompt_tokens=2,
+        prompt_token_ids=(1, 2),
+        generated_token_ids=(3, 4, 5, 6, 7, 7, 7, 7, 7, 7),
+        generated_text="loop",
+        finish_reason="length",
+        thinking_open_from_prompt=False,
+    )
+    spec = RepetitionSpec(min_period=1, max_period=8, min_repeats=3, max_tokens=64)
+    health = observe_generation_health(raw, thinking_required=False, repetition_spec=spec)
+    return replace(raw, health=health)
+
+
+def test_moe_loop_record_fixture_validates_in_pure_python():
+    rec = _make_moe_loop_record()
+    assert rec.prompt_tokens == 2
+    assert rec.health is not None and rec.health.repetition is not None
+    assert rec.health.repetition.status == "complete"
+    assert len(rec.health.repetition.spans) == 1
+    assert rec.health.repetition.spans[0].start == 4
+    assert rec.health.repetition.spans[0].end == 10
+
+
 def test_torch_synthetic_qwen35_moe_2d_shared_expert_and_unfused_routed_experts():
     torch = pytest.importorskip("torch")
     nn = torch.nn
@@ -179,13 +212,6 @@ def test_torch_synthetic_qwen35_moe_2d_shared_expert_and_unfused_routed_experts(
         collect_recorded_contrastive_activations,
         find_output_projections,
         inspect_qwen_text_adapter,
-    )
-    from llm_loop_fix.records import (
-        GenerationHealth,
-        GenerationRecord,
-        RepetitionObservation,
-        RepetitionSpan,
-        SampleKey,
     )
 
     # --- Part A: Synthetic Qwen3.5-MoE VLM with 2D-flattened shared_expert.down_proj + fused 3D experts ---
@@ -249,25 +275,7 @@ def test_torch_synthetic_qwen35_moe_2d_shared_expert_and_unfused_routed_experts(
     assert "model.language_model.layers.0.mlp.shared_expert.down_proj" in adapter.projection_shapes
     assert "model.language_model.layers.0.self_attn.o_proj" in adapter.projection_shapes
 
-    rec_loop = GenerationRecord(
-        key=SampleKey(item_id="i1", sample_index=0),
-        experiment_id="exp",
-        candidate_id="base",
-        profile_id="prof",
-        prompt_token_ids=(1, 2),
-        generated_token_ids=(3, 4, 5, 6, 7, 7, 7, 7, 7, 7),
-        text="loop",
-        finish_reason="length",
-        health=GenerationHealth(
-            cap_hit=True,
-            repetition=RepetitionObservation(
-                status="complete",
-                spec_sha256="a" * 64,
-                token_count=10,
-                spans=(RepetitionSpan(start=4, end=10, ngram=1, repeats=6),),
-            ),
-        ),
-    )
+    rec_loop = _make_moe_loop_record()
     stats_vlm = collect_recorded_contrastive_activations(
         moe_vlm,
         (rec_loop,),
