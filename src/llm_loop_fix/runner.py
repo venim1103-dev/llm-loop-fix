@@ -38,6 +38,22 @@ from .records import (
 QWEN35_EXPECTED_EOS_TOKEN_IDS: tuple[int, ...] = (248046, 248044)
 QWEN35_EXPECTED_MTP_TENSOR_COUNT = 15
 QWEN35_EXPECTED_TARGET_DTYPE = "BF16"
+SUPPORTED_VLLM_QUANTIZATIONS: tuple[str, ...] = (
+    "fp8",
+    "online",
+    "bitsandbytes",
+    "awq",
+    "gptq",
+    "compressed-tensors",
+    "modelopt",
+    "fp8_marlin",
+)
+SUPPORTED_VLLM_KV_CACHE_DTYPES: tuple[str, ...] = (
+    "auto",
+    "fp8",
+    "fp8_e4m3",
+    "fp8_e5m2",
+)
 _MAX_SAFETENSORS_HEADER_BYTES = 64 * 1048576
 
 
@@ -235,6 +251,9 @@ def _default_inspect_tokenizer(checkpoint_path: Path) -> dict[str, Any]:
 def _validate_vllm_runtime_options(
     gpu_memory_utilization: float | None,
     enforce_eager: bool,
+    *,
+    quantization: str | None = None,
+    kv_cache_dtype: str = "auto",
 ) -> None:
     if type(enforce_eager) is not bool:
         raise ValueError("enforce_eager must be a boolean")
@@ -245,6 +264,29 @@ def _validate_vllm_runtime_options(
             or not (0.1 <= float(gpu_memory_utilization) <= 0.98)
         ):
             raise ValueError("gpu_memory_utilization must be a finite float between 0.1 and 0.98")
+    if quantization is not None:
+        if type(quantization) is not str or quantization not in SUPPORTED_VLLM_QUANTIZATIONS:
+            raise ValueError(
+                f"quantization must be None or one of {SUPPORTED_VLLM_QUANTIZATIONS} (got {quantization!r})"
+            )
+    if type(kv_cache_dtype) is not str or kv_cache_dtype not in SUPPORTED_VLLM_KV_CACHE_DTYPES:
+        raise ValueError(
+            f"kv_cache_dtype must be one of {SUPPORTED_VLLM_KV_CACHE_DTYPES} (got {kv_cache_dtype!r})"
+        )
+
+
+def _vllm_quantization_kwargs(
+    quantization: str | None = None,
+    kv_cache_dtype: str = "auto",
+) -> dict[str, Any]:
+    """Return validated vLLM LLM(...) kwargs for online/checkpoint quantization & KV-cache dtype."""
+    _validate_vllm_runtime_options(None, False, quantization=quantization, kv_cache_dtype=kv_cache_dtype)
+    kwargs: dict[str, Any] = {}
+    if quantization is not None:
+        kwargs["quantization"] = quantization
+    if kv_cache_dtype != "auto":
+        kwargs["kv_cache_dtype"] = kv_cache_dtype
+    return kwargs
 
 
 def _is_multimodal_checkpoint(checkpoint_path: Path) -> bool:
@@ -315,6 +357,8 @@ def _default_run_vllm_probe(
     *,
     gpu_memory_utilization: float | None = None,
     enforce_eager: bool = False,
+    quantization: str | None = None,
+    kv_cache_dtype: str = "auto",
 ) -> dict[str, Any]:
     from transformers import AutoTokenizer
     from vllm import LLM, SamplingParams
@@ -337,6 +381,7 @@ def _default_run_vllm_probe(
         "trust_remote_code": False,
     }
     llm_kwargs.update(_vllm_text_only_kwargs(checkpoint_path, LLM))
+    llm_kwargs.update(_vllm_quantization_kwargs(quantization=quantization, kv_cache_dtype=kv_cache_dtype))
     if gpu_memory_utilization is not None:
         llm_kwargs["gpu_memory_utilization"] = float(gpu_memory_utilization)
     if enforce_eager:
@@ -392,6 +437,8 @@ def admit_ngc_runtime(
     probe_max_tokens: int = 16,
     gpu_memory_utilization: float | None = None,
     enforce_eager: bool = False,
+    quantization: str | None = None,
+    kv_cache_dtype: str = "auto",
     inspect_checkpoint_fn: Callable[[Path], dict[str, dict[str, Any]]] | None = None,
     inspect_tokenizer_fn: Callable[[Path], dict[str, Any]] | None = None,
     run_probe_fn: Callable[[Path, tuple[int, ...], int], dict[str, Any]] | None = None,
@@ -406,7 +453,12 @@ def admit_ngc_runtime(
         raise ValueError("expected_mtp_count must be a nonnegative integer")
     if type(probe_max_tokens) is not int or not 1 <= probe_max_tokens <= 256:
         raise ValueError("probe_max_tokens must be an integer between 1 and 256")
-    _validate_vllm_runtime_options(gpu_memory_utilization, enforce_eager)
+    _validate_vllm_runtime_options(
+        gpu_memory_utilization,
+        enforce_eager,
+        quantization=quantization,
+        kv_cache_dtype=kv_cache_dtype,
+    )
     if expected_chat_template_sha256 is not None and (
         type(expected_chat_template_sha256) is not str
         or len(expected_chat_template_sha256) != 64
@@ -424,6 +476,8 @@ def admit_ngc_runtime(
                 max_tok,
                 gpu_memory_utilization=gpu_memory_utilization,
                 enforce_eager=enforce_eager,
+                quantization=quantization,
+                kv_cache_dtype=kv_cache_dtype,
             )
     else:
         probe_runner = run_probe_fn
@@ -563,6 +617,8 @@ class ResumableGenerationSummary:
     tokens_per_second: float | None
     peak_vram_bytes: int | None
     early_stop_loop_aborts: int = 0
+    vllm_quantization: str | None = None
+    vllm_kv_cache_dtype: str = "auto"
     schema_version: int = field(default=1, init=False)
     record_type: str = field(default="resumable_generation_summary", init=False)
 
@@ -687,6 +743,8 @@ def _build_default_vllm_batch_fn(
     *,
     gpu_memory_utilization: float | None = None,
     enforce_eager: bool = False,
+    quantization: str | None = None,
+    kv_cache_dtype: str = "auto",
     early_stop_loop: EarlyStopLoopConfig | None = None,
 ) -> Callable[[tuple[tuple[EvaluationItem, str, tuple[int, ...]], ...], dict[str, Any]], Sequence[VllmRequestOutput]]:
     from vllm import LLM, SamplingParams
@@ -700,6 +758,7 @@ def _build_default_vllm_batch_fn(
         "trust_remote_code": False,
     }
     llm_kwargs.update(_vllm_text_only_kwargs(model_path, LLM))
+    llm_kwargs.update(_vllm_quantization_kwargs(quantization=quantization, kv_cache_dtype=kv_cache_dtype))
     if gpu_memory_utilization is not None:
         llm_kwargs["gpu_memory_utilization"] = float(gpu_memory_utilization)
     if enforce_eager:
@@ -1008,6 +1067,8 @@ def run_resumable_generation(
     model_path: str | Path | None = None,
     gpu_memory_utilization: float | None = None,
     enforce_eager: bool = False,
+    quantization: str | None = None,
+    kv_cache_dtype: str = "auto",
     device: str = "auto",
     early_stop_loop: EarlyStopLoopConfig | None = None,
     generate_batch_fn: Callable[
@@ -1034,7 +1095,19 @@ def run_resumable_generation(
             raise ValueError(
                 f"Early-stop loop abort is permitted only on diagnostic/development splits, not {forbidden_roles}"
             )
-    _validate_vllm_runtime_options(gpu_memory_utilization, enforce_eager)
+    _validate_vllm_runtime_options(
+        gpu_memory_utilization,
+        enforce_eager,
+        quantization=quantization,
+        kv_cache_dtype=kv_cache_dtype,
+    )
+    if quantization is not None or kv_cache_dtype != "auto":
+        if run_identity.profile.track == "source_reproduction":
+            raise ValueError(
+                "vLLM quantization and non-auto kv_cache_dtype are forbidden on strict source_reproduction profiles"
+            )
+        if run_identity.profile.backend != "vllm":
+            raise ValueError("vLLM quantization and kv_cache_dtype require backend='vllm'")
     effective_limits = BatchLimits.for_run(run_identity) if limits is None else limits
     if type(effective_limits) is not BatchLimits:
         raise ValueError("Resumable generation limits must be a BatchLimits instance")
@@ -1104,6 +1177,8 @@ def run_resumable_generation(
             "cap_hits": cap_hits,
             "early_stop_loop_aborts": early_stop_aborts,
             "early_stop_loop_config": early_stop_loop.to_dict() if early_stop_loop is not None else None,
+            "vllm_quantization": quantization,
+            "vllm_kv_cache_dtype": kv_cache_dtype,
             "total_prompt_tokens": total_prompt_tokens,
             "total_generated_tokens": total_generated_tokens,
             "elapsed_seconds": round(elapsed, 6),
@@ -1123,6 +1198,8 @@ def run_resumable_generation(
                     run_identity,
                     gpu_memory_utilization=gpu_memory_utilization,
                     enforce_eager=enforce_eager,
+                    quantization=quantization,
+                    kv_cache_dtype=kv_cache_dtype,
                     early_stop_loop=early_stop_loop,
                 )
             else:
@@ -1218,4 +1295,6 @@ def run_resumable_generation(
         tokens_per_second=round(tps, 4) if tps is not None else None,
         peak_vram_bytes=sample_peak_vram(),
         early_stop_loop_aborts=early_stop_aborts,
+        vllm_quantization=quantization,
+        vllm_kv_cache_dtype=kv_cache_dtype,
     )

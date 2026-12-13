@@ -84,6 +84,8 @@ if TYPE_CHECKING:
         prepare_gsm8k_train_splits,
     )
     from .runner import (
+        SUPPORTED_VLLM_KV_CACHE_DTYPES,
+        SUPPORTED_VLLM_QUANTIZATIONS,
         EarlyStopLoopConfig,
         ResumableGenerationSummary,
         RuntimeAdmissionReceipt,
@@ -171,6 +173,8 @@ __all__ = [
     "BatchLimits",
     "iter_generation_records_jsonl",
     "load_generation_records_jsonl",
+    "SUPPORTED_VLLM_QUANTIZATIONS",
+    "SUPPORTED_VLLM_KV_CACHE_DTYPES",
     "EarlyStopLoopConfig",
     "RuntimeAdmissionReceipt",
     "ResumableGenerationSummary",
@@ -297,6 +301,8 @@ _EXPORT_MODULES = {
     "BatchLimits": "records",
     "iter_generation_records_jsonl": "records",
     "load_generation_records_jsonl": "records",
+    "SUPPORTED_VLLM_QUANTIZATIONS": "runner",
+    "SUPPORTED_VLLM_KV_CACHE_DTYPES": "runner",
     "EarlyStopLoopConfig": "runner",
     "RuntimeAdmissionReceipt": "runner",
     "ResumableGenerationSummary": "runner",

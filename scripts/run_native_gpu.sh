@@ -55,6 +55,9 @@ ALLOW_JSONL_SHRINK=${ALLOW_JSONL_SHRINK:-0}
 EXPORT_VALIDATED_PATCH=${EXPORT_VALIDATED_PATCH:-1}
 EXPORT_VALIDATED_CHECKPOINT=${EXPORT_VALIDATED_CHECKPOINT:-0}
 EARLY_STOP_LOOP=${EARLY_STOP_LOOP:-0}
+VLLM_QUANTIZATION=${VLLM_QUANTIZATION:-}
+VLLM_KV_CACHE_DTYPE=${VLLM_KV_CACHE_DTYPE:-auto}
+QUANTIZE_SCOPE=${QUANTIZE_SCOPE:-screen_only}
 
 usage() {
     local code=${1:-2}
@@ -99,6 +102,9 @@ Environment variables:
   EXPORT_VALIDATED_PATCH    1 (default) to auto-export compact WP09 patch on confirmed WP07 pass (mirrored to Drive)
   EXPORT_VALIDATED_CHECKPOINT  1 to also export full WP08 validated checkpoint directory locally (default: 0)
   EARLY_STOP_LOOP           1 to abort rollouts locked in exact periodic loops during diag/dev ONLY (default: 0; never used on confirmation/clean)
+  VLLM_QUANTIZATION         Optional vLLM weight quantization for discovery: "" (default BF16), auto_fp8 (FP8 on sm>=8.9 else BF16), fp8, awq, gptq, bitsandbytes, compressed-tensors, modelopt, online, fp8_marlin
+  VLLM_KV_CACHE_DTYPE       Optional vLLM KV-cache dtype for discovery: auto (default), auto_fp8, fp8, fp8_e4m3, fp8_e5m2
+  QUANTIZE_SCOPE            screen_only (default: diag/dev only; confirmation stays strict BF16) | all_discovery (also confirmation/clean for 35B+ models)
 EOF
     exit "$code"
 }
@@ -555,6 +561,7 @@ generate_and_grade() {
     local candidate_id=$6
     local out_dir=$7
     local allow_early_stop=${8:-0}
+    local allow_quant=${9:-$allow_early_stop}
 
     mkdir -p "$out_dir"
     local raw_jsonl="$out_dir/${candidate_id}.jsonl"
@@ -577,10 +584,40 @@ generate_and_grade() {
             --output-jsonl "$raw_jsonl"
             --telemetry-out "$telem_json"
         )
+        local eff_quant=""
+        local eff_kv_dtype="auto"
         if [[ "$EFFECTIVE_BACKEND" == "vllm" ]]; then
             gen_args+=(--gpu-memory-utilization "$GPU_MEM_UTIL")
             if [[ "$ENFORCE_EAGER" == "1" ]]; then
                 gen_args+=(--enforce-eager)
+            fi
+            if [[ "$allow_quant" == "1" && ( -n "$VLLM_QUANTIZATION" || "$VLLM_KV_CACHE_DTYPE" != "auto" ) ]]; then
+                local fp8_hw="False"
+                if [[ -f "$RUN_DIR/environment_doctor_receipt.json" ]]; then
+                    fp8_hw=$(read_json_field "$RUN_DIR/environment_doctor_receipt.json" "fp8_hardware_supported" 2>/dev/null || printf 'False')
+                fi
+                if [[ "$VLLM_QUANTIZATION" == "auto_fp8" ]]; then
+                    if [[ "$fp8_hw" == "True" || "$fp8_hw" == "true" ]]; then
+                        eff_quant="fp8"
+                    else
+                        printf '[Native] VLLM_QUANTIZATION=auto_fp8: GPU lacks native FP8 (fp8_hw=%s); staying on BF16.\n' "$fp8_hw"
+                    fi
+                elif [[ -n "$VLLM_QUANTIZATION" ]]; then
+                    eff_quant="$VLLM_QUANTIZATION"
+                fi
+                if [[ "$VLLM_KV_CACHE_DTYPE" == "auto_fp8" ]]; then
+                    if [[ "$fp8_hw" == "True" || "$fp8_hw" == "true" ]]; then
+                        eff_kv_dtype="fp8"
+                    fi
+                elif [[ -n "$VLLM_KV_CACHE_DTYPE" ]]; then
+                    eff_kv_dtype="$VLLM_KV_CACHE_DTYPE"
+                fi
+                if [[ -n "$eff_quant" ]]; then
+                    gen_args+=(--quantization "$eff_quant")
+                fi
+                if [[ "$eff_kv_dtype" != "auto" ]]; then
+                    gen_args+=(--kv-cache-dtype "$eff_kv_dtype")
+                fi
             fi
         fi
         local early_stop_flag=0
@@ -588,8 +625,8 @@ generate_and_grade() {
             gen_args+=(--early-stop-loop)
             early_stop_flag=1
         fi
-        printf '[Native] generate-records backend=%s device=%s candidate=%s early_stop_loop=%s\n' \
-            "$EFFECTIVE_BACKEND" "$EFFECTIVE_DEVICE" "$candidate_id" "$early_stop_flag"
+        printf '[Native] generate-records backend=%s device=%s candidate=%s early_stop_loop=%s quant=%s kv_cache=%s\n' \
+            "$EFFECTIVE_BACKEND" "$EFFECTIVE_DEVICE" "$candidate_id" "$early_stop_flag" "${eff_quant:-none}" "$eff_kv_dtype"
         HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${gen_args[@]}" >/dev/null
         rm -f "$graded_jsonl" "$summary_json"
         stage_mirror
@@ -1510,10 +1547,14 @@ PY
             printf '[Native] Restoring missing winner trial .safetensors shards for confirmation -> %s\n' "$winner_ckpt"
             HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${loc_args[@]}" --rematerialize-missing-shards >/dev/null
         fi
-        generate_and_grade "$splits_dir/confirmation/run.json" "$conf_sha" "$splits_dir/confirmation/prompts.json" "$conf_prompts_sha" "$BASE_MODEL_DIR" "base" "$conf_dir"
-        generate_and_grade "$splits_dir/confirmation/run.json" "$conf_sha" "$splits_dir/confirmation/prompts.json" "$conf_prompts_sha" "$winner_ckpt" "$winner_id" "$conf_dir"
-        generate_and_grade "$clean_dir/run.json" "$clean_sha" "$clean_dir/prompts.json" "$clean_prompts_sha" "$BASE_MODEL_DIR" "base" "$conf_clean_dir"
-        generate_and_grade "$clean_dir/run.json" "$clean_sha" "$clean_dir/prompts.json" "$clean_prompts_sha" "$winner_ckpt" "$winner_id" "$conf_clean_dir"
+        local conf_allow_quant=0
+        if [[ "$QUANTIZE_SCOPE" == "all_discovery" ]]; then
+            conf_allow_quant=1
+        fi
+        generate_and_grade "$splits_dir/confirmation/run.json" "$conf_sha" "$splits_dir/confirmation/prompts.json" "$conf_prompts_sha" "$BASE_MODEL_DIR" "base" "$conf_dir" "0" "$conf_allow_quant"
+        generate_and_grade "$splits_dir/confirmation/run.json" "$conf_sha" "$splits_dir/confirmation/prompts.json" "$conf_prompts_sha" "$winner_ckpt" "$winner_id" "$conf_dir" "0" "$conf_allow_quant"
+        generate_and_grade "$clean_dir/run.json" "$clean_sha" "$clean_dir/prompts.json" "$clean_prompts_sha" "$BASE_MODEL_DIR" "base" "$conf_clean_dir" "0" "$conf_allow_quant"
+        generate_and_grade "$clean_dir/run.json" "$clean_sha" "$clean_dir/prompts.json" "$clean_prompts_sha" "$winner_ckpt" "$winner_id" "$conf_clean_dir" "0" "$conf_allow_quant"
 
         local conf_args=(
             confirm-repair

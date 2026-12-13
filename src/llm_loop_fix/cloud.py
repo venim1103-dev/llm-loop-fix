@@ -137,6 +137,7 @@ class EnvironmentDoctorReport:
     base_model_summary: dict[str, Any] | None
     warnings: tuple[str, ...]
     remediations: tuple[str, ...]
+    fp8_hardware_supported: bool = False
     schema_version: int = field(default=1, init=False)
     record_type: str = field(default="environment_doctor_receipt", init=False)
 
@@ -195,6 +196,12 @@ def diagnose_environment(
         probe.get(
             "bf16_hardware_supported",
             cuda_available and cuda_capability is not None and cuda_capability >= (8, 0),
+        )
+    )
+    fp8_hw = bool(
+        probe.get(
+            "fp8_hardware_supported",
+            cuda_available and cuda_capability is not None and cuda_capability >= (8, 9),
         )
     )
     vram_free_b = probe.get("vram_free_bytes")
@@ -377,6 +384,7 @@ def diagnose_environment(
         base_model_summary=base_model_summary,
         warnings=tuple(warnings),
         remediations=tuple(remediations),
+        fp8_hardware_supported=fp8_hw,
     )
     if output_json_path is not None:
         _write_atomic_json(Path(output_json_path), report.to_dict())
@@ -399,7 +407,7 @@ def format_doctor_report(report: EnvironmentDoctorReport) -> str:
     lines = [
         f"=== llm-loop-fix Environment Doctor: {banner} ===",
         f"Mode Check     : required={report.required_mode} -> {'PASS' if report.mode_satisfied else 'FAIL'}",
-        f"Readiness Tier : {report.readiness_tier} (strict_bf16_parity={report.strict_bf16_parity_supported})",
+        f"Readiness Tier : {report.readiness_tier} (strict_bf16_parity={report.strict_bf16_parity_supported}, fp8_hw={report.fp8_hardware_supported})",
         f"Runtime        : Python {report.python_version} | Colab={report.in_colab}",
         f"GPU / CUDA     : available={report.cuda_available} | device={report.device_name or 'none'} | capability={cap_str} | VRAM={vram_str}",
         f"Packages       : torch={report.packages.get('torch')} | transformers={report.packages.get('transformers')} | vllm={report.packages.get('vllm')} | math-verify={report.packages.get('math_verify')}",
