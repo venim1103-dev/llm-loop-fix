@@ -244,9 +244,14 @@ def write_wp07_budget_contract(
         raise ValueError("Either ngc_image, devcontainer_json, or runtime_label must be provided")
 
     splits_rec = _read_json_object(train_splits_receipt_path)
-    if splits_rec.get("record_type") not in ("prepared_gsm8k_train_splits", "prepared_deepmath_train_splits"):
+    if splits_rec.get("record_type") not in (
+        "prepared_gsm8k_train_splits",
+        "prepared_deepmath_train_splits",
+        "prepared_polaris_train_splits",
+    ):
         raise ValueError(
-            "train_splits_receipt_path must point to a prepared_gsm8k_train_splits or prepared_deepmath_train_splits receipt"
+            "train_splits_receipt_path must point to a prepared_gsm8k_train_splits, "
+            "prepared_deepmath_train_splits, or prepared_polaris_train_splits receipt"
         )
     if splits_rec.get("disjoint_verified") is not True:
         raise ValueError("Train splits receipt must certify disjoint_verified=true")
@@ -256,14 +261,19 @@ def write_wp07_budget_contract(
         raise ValueError("clean_corpus_receipt_path must point to a prepared_clean_corpus receipt")
 
     export_rec = _read_json_object(export_receipt_path)
-    if export_rec.get("record_type") not in ("mit_gsm8k_export_receipt", "mit_deepmath_export_receipt"):
+    if export_rec.get("record_type") not in (
+        "mit_gsm8k_export_receipt",
+        "mit_deepmath_export_receipt",
+        "apache_polaris_export_receipt",
+    ):
         raise ValueError(
-            "export_receipt_path must point to a mit_gsm8k_export_receipt or mit_deepmath_export_receipt"
+            "export_receipt_path must point to a mit_gsm8k_export_receipt, "
+            "mit_deepmath_export_receipt, or apache_polaris_export_receipt"
         )
     if export_rec.get("split") != "train":
         raise ValueError("WP05-WP07 discovery splits must be built from split='train'")
-    if export_rec.get("license_id") != "MIT":
-        raise ValueError("Export receipt must declare MIT license")
+    if export_rec.get("license_id") not in ("MIT", "Apache-2.0"):
+        raise ValueError("Export receipt must declare MIT or Apache-2.0 license")
 
     train_sha = _validate_sha256(export_rec.get("output_jsonl_sha256"), "export.output_jsonl_sha256")
     export_rows = export_rec.get("row_count")

@@ -23,6 +23,9 @@ LOCAL_DEEPMATH_SOURCE=${LOCAL_DEEPMATH_SOURCE:-}
 DEEPMATH_SHARD_COUNT=${DEEPMATH_SHARD_COUNT:-1}
 DEEPMATH_MIN_DIFFICULTY=${DEEPMATH_MIN_DIFFICULTY:-5.0}
 DEEPMATH_MAX_DIFFICULTY=${DEEPMATH_MAX_DIFFICULTY:-9.5}
+LOCAL_POLARIS_SOURCE=${LOCAL_POLARIS_SOURCE:-}
+POLARIS_MIN_PASS_RATE=${POLARIS_MIN_PASS_RATE:-0}
+POLARIS_MAX_PASS_RATE=${POLARIS_MAX_PASS_RATE:-0}
 
 ITEM_COUNT=${ITEM_COUNT:-16}
 DIAG_COUNT=${DIAG_COUNT:-16}
@@ -89,11 +92,14 @@ Environment variables:
   BASE_MODEL_DIR            Local base checkpoint directory (required for pilot/discovery)
   EDITED_MODEL_DIR          Local WP01 replayed checkpoint (required for pilot)
   LOCAL_GSM8K_SOURCE        Optional pre-downloaded MIT GSM8K JSONL/Parquet file
-  DATASET_TASK              Discovery benchmark task: gsm8k (default, MIT openai/gsm8k) or deepmath (MIT zwhe99/DeepMath-103K)
+  DATASET_TASK              Discovery benchmark task: gsm8k (MIT), deepmath (MIT DeepMath-103K), or polaris (Apache-2.0 Polaris-Dataset-53K)
   LOCAL_DEEPMATH_SOURCE     Optional pre-downloaded MIT DeepMath-103K JSONL/Parquet file
   DEEPMATH_SHARD_COUNT      Number of DeepMath-103K HF parquet shards to download (1..10, default: 1)
   DEEPMATH_MIN_DIFFICULTY   Minimum DeepMath difficulty score (1.0..10.0, default: 5.0)
   DEEPMATH_MAX_DIFFICULTY   Maximum DeepMath difficulty score (1.0..10.0, default: 9.5)
+  LOCAL_POLARIS_SOURCE      Optional pre-downloaded Apache-2.0 Polaris-Dataset-53K JSONL file
+  POLARIS_MIN_PASS_RATE     Minimum Polaris pass-rate numerator (0..7 for 0/8..7/8, default: 0)
+  POLARIS_MAX_PASS_RATE     Maximum Polaris pass-rate numerator (0..7 for 0/8..7/8, default: 0 = hardest 0/8 tier)
   ITEM_COUNT                Pilot item count (default: 16)
   DIAG_COUNT / DEV_COUNT / CONF_COUNT  Discovery train-split sizes (default: 16/16/16)
   SAMPLES_PER_ITEM          Samples per problem (default: 2)
@@ -881,7 +887,8 @@ discovery_splits_match() {
         "$EFFECTIVE_BACKEND" "$EFFECTIVE_BACKEND_VERSION" "$EFFECTIVE_DTYPE" \
         "$EFFECTIVE_MAX_NEW" "$EFFECTIVE_MAX_LEN" "$EXCLUDE_RUN_MANIFESTS" "$CLEAN_PROFILE" \
         "${EFFECTIVE_MODEL_REPO:-}" "${EFFECTIVE_MODEL_REVISION:-}" \
-        "${DATASET_TASK:-gsm8k}" "${DEEPMATH_MIN_DIFFICULTY:-}" "${DEEPMATH_MAX_DIFFICULTY:-}" <<'PY'
+        "${DATASET_TASK:-gsm8k}" "${DEEPMATH_MIN_DIFFICULTY:-}" "${DEEPMATH_MAX_DIFFICULTY:-}" \
+        "${POLARIS_MIN_PASS_RATE:-}" "${POLARIS_MAX_PASS_RATE:-}" <<'PY'
 import hashlib
 import json
 from pathlib import Path
@@ -911,15 +918,19 @@ from llm_loop_fix.records import EvaluationRunIdentity
 dataset_task = (sys.argv[17] if len(sys.argv) > 17 else "gsm8k").strip() or "gsm8k"
 dm_min_raw = (sys.argv[18] if len(sys.argv) > 18 else "").strip()
 dm_max_raw = (sys.argv[19] if len(sys.argv) > 19 else "").strip()
+pol_min_raw = (sys.argv[20] if len(sys.argv) > 20 else "").strip()
+pol_max_raw = (sys.argv[21] if len(sys.argv) > 21 else "").strip()
 try:
     splits_dir = Path(splits_dir_raw)
     clean_dir = Path(clean_dir_raw)
     srec = json.loads((splits_dir / "splits_receipt.json").read_text(encoding="utf-8"))
     crec = json.loads((clean_dir / "clean_corpus_receipt.json").read_text(encoding="utf-8"))
-    expected_srec_type = (
-        "prepared_deepmath_train_splits" if dataset_task == "deepmath" else "prepared_gsm8k_train_splits"
-    )
-    if srec.get("record_type") != expected_srec_type or srec.get("disjoint_verified") is not True:
+    expected_srec_type = {
+        "gsm8k": "prepared_gsm8k_train_splits",
+        "deepmath": "prepared_deepmath_train_splits",
+        "polaris": "prepared_polaris_train_splits",
+    }.get(dataset_task)
+    if expected_srec_type is None or srec.get("record_type") != expected_srec_type or srec.get("disjoint_verified") is not True:
         raise SystemExit(1)
     if dataset_task == "deepmath":
         if dm_min_raw:
@@ -929,6 +940,15 @@ try:
         if dm_max_raw:
             rec_max = srec.get("max_difficulty")
             if rec_max is None or abs(float(rec_max) - float(dm_max_raw)) > 1e-9:
+                raise SystemExit(1)
+    elif dataset_task == "polaris":
+        if pol_min_raw:
+            rec_min = srec.get("min_pass_rate")
+            if rec_min is None or int(rec_min) != int(pol_min_raw):
+                raise SystemExit(1)
+        if pol_max_raw:
+            rec_max = srec.get("max_pass_rate")
+            if rec_max is None or int(rec_max) != int(pol_max_raw):
                 raise SystemExit(1)
     if crec.get("record_type") != "prepared_clean_corpus":
         raise SystemExit(1)
@@ -1206,8 +1226,8 @@ stage_discovery() {
     local conf_dir="$RUN_DIR/confirm"
     local conf_clean_dir="$RUN_DIR/confirm_clean"
     local ppl_dir="$RUN_DIR/perplexity"
-    if [[ "$DATASET_TASK" != "gsm8k" && "$DATASET_TASK" != "deepmath" ]]; then
-        printf '[Native] Unsupported DATASET_TASK=%s (expected gsm8k or deepmath)\n' "$DATASET_TASK" >&2
+    if [[ "$DATASET_TASK" != "gsm8k" && "$DATASET_TASK" != "deepmath" && "$DATASET_TASK" != "polaris" ]]; then
+        printf '[Native] Unsupported DATASET_TASK=%s (expected gsm8k, deepmath, or polaris)\n' "$DATASET_TASK" >&2
         exit 2
     fi
     local train_jsonl="$data_dir/gsm8k_train.jsonl"
@@ -1230,6 +1250,22 @@ stage_discovery() {
         fi
         printf '[Native] export-deepmath (shards=%s, difficulty=%s..%s) -> %s\n' \
             "$DEEPMATH_SHARD_COUNT" "$DEEPMATH_MIN_DIFFICULTY" "$DEEPMATH_MAX_DIFFICULTY" "$train_jsonl"
+        run_cli "${exp_args[@]}" >/dev/null
+    elif [[ "$DATASET_TASK" == "polaris" ]]; then
+        train_jsonl="$data_dir/polaris_train.jsonl"
+        export_rec="$data_dir/polaris_train.export_receipt.json"
+        local exp_args=(
+            export-polaris
+            --output-jsonl "$train_jsonl"
+            --min-pass-rate "$POLARIS_MIN_PASS_RATE"
+            --max-pass-rate "$POLARIS_MAX_PASS_RATE"
+            --receipt-out "$export_rec"
+        )
+        if [[ -n "$LOCAL_POLARIS_SOURCE" ]]; then
+            exp_args+=(--local-source "$LOCAL_POLARIS_SOURCE")
+        fi
+        printf '[Native] export-polaris (pass_rate=%s/8..%s/8) -> %s\n' \
+            "$POLARIS_MIN_PASS_RATE" "$POLARIS_MAX_PASS_RATE" "$train_jsonl"
         run_cli "${exp_args[@]}" >/dev/null
     else
         local exp_args=(export-gsm8k --output-jsonl "$train_jsonl" --split train --source-mode "$GSM8K_SOURCE_MODE" --receipt-out "$export_rec")
@@ -1263,6 +1299,29 @@ stage_discovery() {
                 --seed "$SEED"
                 --min-difficulty "$DEEPMATH_MIN_DIFFICULTY"
                 --max-difficulty "$DEEPMATH_MAX_DIFFICULTY"
+                --backend "$EFFECTIVE_BACKEND"
+                --backend-version "$EFFECTIVE_BACKEND_VERSION"
+                --dtype "$EFFECTIVE_DTYPE"
+                --max-new-tokens "$EFFECTIVE_MAX_NEW"
+                --max-model-len "$EFFECTIVE_MAX_LEN"
+                --git-commit "$git_commit"
+            )
+        elif [[ "$DATASET_TASK" == "polaris" ]]; then
+            prep_args=(
+                prepare-polaris
+                --input-jsonl "$train_jsonl"
+                --output-dir "$splits_dir"
+                --tokenizer "$BASE_MODEL_DIR"
+                --model-repo "$EFFECTIVE_MODEL_REPO"
+                --model-revision "$EFFECTIVE_MODEL_REVISION"
+                --expected-eos-token-ids "$EFFECTIVE_EOS_IDS"
+                --diagnostic-count "$DIAG_COUNT"
+                --development-count "$DEV_COUNT"
+                --confirmation-count "$CONF_COUNT"
+                --samples-per-item "$SAMPLES_PER_ITEM"
+                --seed "$SEED"
+                --min-pass-rate "$POLARIS_MIN_PASS_RATE"
+                --max-pass-rate "$POLARIS_MAX_PASS_RATE"
                 --backend "$EFFECTIVE_BACKEND"
                 --backend-version "$EFFECTIVE_BACKEND_VERSION"
                 --dtype "$EFFECTIVE_DTYPE"
@@ -1334,6 +1393,10 @@ stage_discovery() {
             printf '[Native] prepare-deepmath (model=%s, difficulty=%s..%s, diag=%s, dev=%s, conf=%s, backend=%s@%s)\n' \
                 "$EFFECTIVE_MODEL_REPO" "$DEEPMATH_MIN_DIFFICULTY" "$DEEPMATH_MAX_DIFFICULTY" \
                 "$DIAG_COUNT" "$DEV_COUNT" "$CONF_COUNT" "$EFFECTIVE_BACKEND" "$EFFECTIVE_BACKEND_VERSION"
+        elif [[ "$DATASET_TASK" == "polaris" ]]; then
+            printf '[Native] prepare-polaris (model=%s, pass_rate=%s/8..%s/8, diag=%s, dev=%s, conf=%s, backend=%s@%s)\n' \
+                "$EFFECTIVE_MODEL_REPO" "$POLARIS_MIN_PASS_RATE" "$POLARIS_MAX_PASS_RATE" \
+                "$DIAG_COUNT" "$DEV_COUNT" "$CONF_COUNT" "$EFFECTIVE_BACKEND" "$EFFECTIVE_BACKEND_VERSION"
         else
             printf '[Native] prepare-gsm8k (model=%s, mode=train-splits, diag=%s, dev=%s, conf=%s, backend=%s@%s)\n' \
                 "$EFFECTIVE_MODEL_REPO" "$DIAG_COUNT" "$DEV_COUNT" "$CONF_COUNT" "$EFFECTIVE_BACKEND" "$EFFECTIVE_BACKEND_VERSION"
@@ -1349,6 +1412,8 @@ stage_discovery() {
     local exp_id="wp07-gsm8k-discovery"
     if [[ "$DATASET_TASK" == "deepmath" ]]; then
         exp_id="wp07-deepmath-discovery"
+    elif [[ "$DATASET_TASK" == "polaris" ]]; then
+        exp_id="wp07-polaris-discovery"
     fi
     local bud_args=(
         write-discovery-budget

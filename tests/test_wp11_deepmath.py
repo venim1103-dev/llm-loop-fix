@@ -350,5 +350,172 @@ def test_cli_export_deepmath_and_notebook_deepmath_wiring(
     assert 'DATASET_TASK = "gsm8k"' in cell1
     assert "DEEPMATH_MIN_DIFFICULTY" in cell1
     assert "DEEPMATH_MAX_DIFFICULTY" in cell1
+    assert "POLARIS_MAX_PASS_RATE" in cell1
     assert "LOCAL_RUN_DIR must be a separate directory from LOCAL_WORKSPACE" in cell1
     assert '"DATASET_TASK": DATASET_TASK' in cell5
+    assert '"POLARIS_MAX_PASS_RATE": str(POLARIS_MAX_PASS_RATE)' in cell5
+
+
+def _write_synthetic_polaris_jsonl(path: Path, count: int = 80) -> Path:
+    lines: list[str] = []
+    tiers = ["0/8", "0/8", "0/8", "0/8", "1/8", "2/8", "5/8", "7/8"]
+    for idx in range(count):
+        row = {
+            "problem": f"Find the smallest prime dividing {idx + 5}^2 + {idx + 3}.",
+            "answer": str(idx + 5),
+            "difficulty": tiers[idx % len(tiers)],
+        }
+        lines.append(json.dumps(row, sort_keys=True))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_polaris_export_splits_budget_runner_and_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from llm_loop_fix.pilot import (
+        APACHE_POLARIS_HF_REPO,
+        APACHE_POLARIS_HF_REVISION,
+        export_apache_polaris_jsonl,
+    )
+    from llm_loop_fix.prepare import prepare_polaris_train_splits
+
+    assert APACHE_POLARIS_HF_REPO == "POLARIS-Project/Polaris-Dataset-53K"
+    with pytest.raises(ValueError, match="source_reproduction"):
+        _make_profile(track="source_reproduction", task="polaris")
+
+    prof = _make_profile(track="validated_repair", task="polaris")
+    item = EvaluationItem(
+        "polaris-train-0001",
+        "POLARIS-Project/Polaris-Dataset-53K:train",
+        APACHE_POLARIS_HF_REVISION,
+        "diagnostic",
+        "Compute 7 * 8.",
+        "56",
+        evaluator_id="math-verify",
+    )
+    run_id = EvaluationRunIdentity(DatasetManifest((item,)), prof, "e" * 40)
+    chat_in = build_run_chat_template_input(run_id, item, chat_template_sha256=SOURCE_CHAT_TEMPLATE_SHA256)
+    assert "\\boxed{}" in chat_in["conversation"][0]["content"]
+
+    raw_src = _write_synthetic_polaris_jsonl(tmp_path / "raw_polaris.jsonl", count=80)
+    out_jsonl = tmp_path / "polaris_train.jsonl"
+    rec_path = tmp_path / "polaris_train.export_receipt.json"
+
+    exp = export_apache_polaris_jsonl(
+        out_jsonl,
+        local_source=raw_src,
+        min_pass_rate=0,
+        max_pass_rate=0,
+        receipt_path=rec_path,
+    )
+    assert exp.record_type == "apache_polaris_export_receipt"
+    assert exp.license_id == "Apache-2.0"
+    assert exp.row_count == 40
+    assert exp.from_cache is False
+
+    exp_cached = export_apache_polaris_jsonl(
+        out_jsonl,
+        local_source=raw_src,
+        min_pass_rate=0,
+        max_pass_rate=0,
+        receipt_path=rec_path,
+    )
+    assert exp_cached.from_cache is True
+
+    splits_dir = tmp_path / "polaris_splits"
+    splits_rec = prepare_polaris_train_splits(
+        out_jsonl,
+        splits_dir,
+        diagnostic_count=8,
+        development_count=8,
+        confirmation_count=16,
+        samples_per_item=2,
+        seed=0,
+        min_pass_rate=0,
+        max_pass_rate=0,
+        backend="vllm",
+        backend_version="0.35.0",
+        dtype="bfloat16",
+        render_prompt_fn=_thinking_renderer,
+    )
+    assert splits_rec.record_type == "prepared_polaris_train_splits"
+    assert splits_rec.disjoint_verified is True
+    assert splits_rec.min_pass_rate == 0
+    assert splits_rec.max_pass_rate == 0
+
+    clean_dir = tmp_path / "clean_ref"
+    prepare_clean_corpus(
+        clean_dir,
+        use_builtin_mit_corpus=True,
+        item_count=4,
+        backend="vllm",
+        backend_version="0.35.0",
+        dtype="bfloat16",
+        clean_profile="v2_greedy_nothink",
+        render_prompt_fn=_nothink_renderer,
+    )
+    budget = write_wp07_budget_contract(
+        train_splits_receipt_path=splits_dir / "splits_receipt.json",
+        clean_corpus_receipt_path=clean_dir / "clean_corpus_receipt.json",
+        export_receipt_path=rec_path,
+        output_path=tmp_path / "wp07_budget.json",
+        runtime_label="native:strict-bf16:vllm:0.35.0",
+        experiment_id="wp07-polaris-discovery",
+        alphas=(2.0, 3.0),
+        clean_profile="v2_greedy_nothink",
+    )
+    assert budget.experiment_id == "wp07-polaris-discovery"
+
+    # Runner discovery_splits_match validates polaris task & pass_rate tier
+    repo_root = Path(__file__).resolve().parents[1]
+    script_text = (repo_root / "scripts" / "run_native_gpu.sh").read_text(encoding="utf-8")
+    match = re.search(r"(discovery_splits_match\(\) \{.*?\n\})", script_text, flags=re.DOTALL)
+    assert match is not None
+
+    def _run_match(task: str, min_p: str, max_p: str) -> int:
+        harness = (
+            "set -euo pipefail\n"
+            f"REPO_ROOT={json.dumps(str(repo_root))}\n"
+            f"PYTHON_BIN={json.dumps(sys.executable)}\n"
+            "DIAG_COUNT=8\nDEV_COUNT=8\nCONF_COUNT=16\nSAMPLES_PER_ITEM=2\nSEED=0\n"
+            "EFFECTIVE_BACKEND=vllm\nEFFECTIVE_BACKEND_VERSION=0.35.0\n"
+            "EFFECTIVE_DTYPE=bfloat16\nEFFECTIVE_MAX_NEW=32768\nEFFECTIVE_MAX_LEN=34816\n"
+            "EXCLUDE_RUN_MANIFESTS=\n"
+            "CLEAN_PROFILE=v2_greedy_nothink\n"
+            f"DATASET_TASK={json.dumps(task)}\n"
+            f"POLARIS_MIN_PASS_RATE={json.dumps(min_p)}\n"
+            f"POLARIS_MAX_PASS_RATE={json.dumps(max_p)}\n"
+            f"{match.group(1)}\n"
+            f"discovery_splits_match {json.dumps(str(splits_dir))} {json.dumps(str(clean_dir))}\n"
+        )
+        return subprocess.run(["bash", "-c", harness], capture_output=True, text=True, check=False).returncode
+
+    assert _run_match("polaris", "0", "0") == 0
+    assert _run_match("polaris", "0", "1") != 0
+    assert _run_match("deepmath", "0", "0") != 0
+
+    # CLI export-polaris smoke
+    cli_out = tmp_path / "cli_polaris.jsonl"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "llm-loop-fix",
+            "export-polaris",
+            "--output-jsonl",
+            str(cli_out),
+            "--local-source",
+            str(raw_src),
+            "--min-pass-rate",
+            "0",
+            "--max-pass-rate",
+            "1",
+        ],
+    )
+    cli_main()
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["record_type"] == "apache_polaris_export_receipt"
+    assert payload["row_count"] == 50

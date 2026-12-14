@@ -49,6 +49,7 @@ from .discovery import (
     write_wp07_budget_contract,
 )
 from .pilot import (
+    export_apache_polaris_jsonl,
     export_mit_deepmath_jsonl,
     export_mit_gsm8k_jsonl,
     read_pinned_ngc_image,
@@ -61,6 +62,7 @@ from .prepare import (
     prepare_deepmath_train_splits,
     prepare_gsm8k_pilot,
     prepare_gsm8k_train_splits,
+    prepare_polaris_train_splits,
 )
 from .report import build_paired_comparison_report
 from .runner import (
@@ -418,6 +420,51 @@ def main() -> None:
     prep_dm.add_argument("--quarantined-normalized-prompt-sha256", action="append", default=[])
     prep_dm.add_argument("--exclude-run-manifest", action="append", default=[])
     prep_dm.add_argument("--exclude-item-id", action="append", default=[])
+
+    exp_pol = subparsers.add_parser(
+        "export-polaris",
+        help="Export and SHA-256-verify canonical Apache-2.0 Polaris-Dataset-53K JSONL filtered by pass-rate tier",
+    )
+    exp_pol.add_argument("--output-jsonl", required=True, help="Output canonical Apache-2.0 Polaris JSONL path")
+    exp_pol.add_argument("--local-source", help="Optional pre-downloaded local .jsonl path")
+    exp_pol.add_argument("--min-pass-rate", type=int, default=0, help="Minimum pass-rate numerator (0..7 for 0/8..7/8; default 0)")
+    exp_pol.add_argument("--max-pass-rate", type=int, default=0, help="Maximum pass-rate numerator (0..7 for 0/8..7/8; default 0 = hardest 0/8 tier)")
+    exp_pol.add_argument("--receipt-out", help="Optional output path for the export provenance receipt JSON")
+
+    prep_pol = subparsers.add_parser(
+        "prepare-polaris",
+        help="Freeze deterministic disjoint Apache-2.0 Polaris-Dataset-53K train-split manifests and prompt contexts",
+    )
+    prep_pol.add_argument("--input-jsonl", required=True, help="Path to local Apache-2.0 Polaris-Dataset-53K JSONL file")
+    prep_pol.add_argument("--output-dir", required=True, help="Directory to write pinned run.json, prompts.json, and splits_receipt.json")
+    prep_pol.add_argument("--tokenizer", required=True, help="Path to local HuggingFace tokenizer/checkpoint directory")
+    prep_pol.add_argument("--diagnostic-count", type=int, default=32)
+    prep_pol.add_argument("--development-count", type=int, default=16)
+    prep_pol.add_argument("--confirmation-count", type=int, default=32)
+    prep_pol.add_argument("--samples-per-item", type=int, default=2)
+    prep_pol.add_argument("--seed", type=int, default=0)
+    prep_pol.add_argument("--min-pass-rate", type=int, help="Optional minimum pass-rate numerator filter (0..7)")
+    prep_pol.add_argument("--max-pass-rate", type=int, help="Optional maximum pass-rate numerator filter (0..7)")
+    prep_pol.add_argument("--backend", choices=("vllm", "transformers"), default="vllm")
+    prep_pol.add_argument("--backend-version", default="0.20.1+7124b12a.nv26.5.50625635")
+    prep_pol.add_argument("--dtype", default="bfloat16")
+    prep_pol.add_argument("--max-new-tokens", type=int, default=32768)
+    prep_pol.add_argument("--max-model-len", type=int, default=34816)
+    prep_pol.add_argument("--model-repo", default=SOURCE_MODEL_REPO)
+    prep_pol.add_argument("--model-revision", default=SOURCE_MODEL_REVISION)
+    prep_pol.add_argument("--dependency-lock-sha256", default="0" * 64)
+    prep_pol.add_argument("--git-commit", default="0" * 40)
+    prep_pol.add_argument("--expected-chat-template-sha256", default=SOURCE_CHAT_TEMPLATE_SHA256)
+    prep_pol.add_argument("--allow-unpinned-chat-template", action="store_true")
+    prep_pol.add_argument(
+        "--expected-eos-token-ids",
+        default="auto",
+        help="Comma-separated expected EOS token IDs or 'auto' to detect from --tokenizer",
+    )
+    prep_pol.add_argument("--quarantined-prompt-sha256", action="append", default=[])
+    prep_pol.add_argument("--quarantined-normalized-prompt-sha256", action="append", default=[])
+    prep_pol.add_argument("--exclude-run-manifest", action="append", default=[])
+    prep_pol.add_argument("--exclude-item-id", action="append", default=[])
 
     bud = subparsers.add_parser(
         "write-pilot-budget",
@@ -1220,6 +1267,56 @@ def main() -> None:
                 samples_per_item=args.samples_per_item,
                 min_difficulty=args.min_difficulty,
                 max_difficulty=args.max_difficulty,
+                backend=args.backend,
+                backend_version=args.backend_version,
+                dtype=args.dtype,
+                max_new_tokens=args.max_new_tokens,
+                max_model_len=args.max_model_len,
+                dependency_lock_sha256=args.dependency_lock_sha256,
+                git_commit=args.git_commit,
+                chat_template_sha256=args.expected_chat_template_sha256,
+                allow_unpinned_chat_template=args.allow_unpinned_chat_template,
+                eos_token_ids=eos_ids,
+                quarantined_prompt_sha256=tuple(args.quarantined_prompt_sha256),
+                quarantined_normalized_prompt_sha256=tuple(args.quarantined_normalized_prompt_sha256),
+                excluded_run_manifests=tuple(args.exclude_run_manifest),
+                excluded_item_ids=tuple(args.exclude_item_id),
+            )
+            print(json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "export-polaris":
+        try:
+            receipt = export_apache_polaris_jsonl(
+                args.output_jsonl,
+                local_source=args.local_source,
+                min_pass_rate=args.min_pass_rate,
+                max_pass_rate=args.max_pass_rate,
+                receipt_path=args.receipt_out,
+            )
+            print(json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "prepare-polaris":
+        try:
+            eos_ids = _resolve_eos_ids(args.expected_eos_token_ids, args.tokenizer)
+            receipt = prepare_polaris_train_splits(
+                args.input_jsonl,
+                args.output_dir,
+                diagnostic_count=args.diagnostic_count,
+                development_count=args.development_count,
+                confirmation_count=args.confirmation_count,
+                tokenizer_path=args.tokenizer,
+                model_repo=args.model_repo,
+                model_revision=args.model_revision,
+                seed=args.seed,
+                samples_per_item=args.samples_per_item,
+                min_pass_rate=args.min_pass_rate,
+                max_pass_rate=args.max_pass_rate,
                 backend=args.backend,
                 backend_version=args.backend_version,
                 dtype=args.dtype,

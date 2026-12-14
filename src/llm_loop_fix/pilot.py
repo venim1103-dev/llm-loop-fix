@@ -38,7 +38,11 @@ DEFAULT_FULL_GSM8K_TEST_ITEMS = 1319
 MIT_DEEPMATH_HF_REPO = "zwhe99/DeepMath-103K"
 MIT_DEEPMATH_HF_REVISION = "d5c865cdfbd4244cfeeec669bc7c7173a552a8f8"
 MIT_DEEPMATH_TOTAL_SHARDS = 10
+APACHE_POLARIS_HF_REPO = "POLARIS-Project/Polaris-Dataset-53K"
+APACHE_POLARIS_HF_REVISION = "296f8e34132e63f4a1d70e0dcc8bddebb43f03e4"
+APACHE_POLARIS_FILENAME = "polaris-data-53K.jsonl"
 _MAX_EXPORT_BYTES = 32 * 1048576
+_MAX_POLARIS_EXPORT_BYTES = 64 * 1048576
 _MAX_JSON_RECEIPT_BYTES = 16 * 1048576
 _NGC_IMAGE_RE = re.compile(r"^nvcr\.io/nvidia/vllm@sha256:[0-9a-f]{64}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -647,6 +651,218 @@ def export_mit_deepmath_jsonl(
         shard_count=shard_count,
         min_difficulty=min_d,
         max_difficulty=max_d,
+        row_count=len(cleaned),
+        source_sha256=source_sha,
+        output_jsonl=str(out_path),
+        output_jsonl_sha256=out_sha,
+        from_cache=False,
+    )
+    _write_atomic_bytes(rec_path, _canonical_json_bytes(receipt.to_dict()))
+    return receipt
+
+
+def parse_polaris_pass_numerator(raw: Any) -> int | None:
+    """Parse Polaris difficulty string like '0/8'..'7/8' (or int 0..7) to integer numerator."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int) and 0 <= raw <= 8:
+        return raw
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if "/" in cleaned:
+            num_s, den_s = cleaned.split("/", 1)
+            if num_s.strip().isdigit() and den_s.strip().isdigit():
+                num, den = int(num_s.strip()), int(den_s.strip())
+                if den == 8 and 0 <= num <= 8:
+                    return num
+        elif cleaned.isdigit():
+            num = int(cleaned)
+            if 0 <= num <= 8:
+                return num
+    return None
+
+
+def _parse_and_filter_polaris_rows(
+    rows: list[dict[str, Any]],
+    *,
+    min_pass_rate: int = 0,
+    max_pass_rate: int = 0,
+) -> list[dict[str, Any]]:
+    if not rows:
+        raise ValueError("Polaris-Dataset-53K export source contains zero rows")
+    cleaned: list[dict[str, Any]] = []
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise ValueError(f"Polaris row {idx} must be an object")
+        problem = row.get("problem")
+        answer = row.get("answer")
+        if type(problem) is not str or not problem.strip():
+            continue
+        if type(answer) is not str or not answer.strip():
+            continue
+        # Guard against oversized prompts or multi-sentence proof fragments.
+        if len(problem.encode("utf-8")) > 32768 or len(answer.encode("utf-8")) > 512:
+            continue
+        pass_num = parse_polaris_pass_numerator(row.get("difficulty"))
+        if pass_num is None:
+            continue
+        if pass_num < min_pass_rate or pass_num > max_pass_rate:
+            continue
+        cleaned.append(
+            {
+                "problem": problem,
+                "answer": answer.strip(),
+                "difficulty": f"{pass_num}/8",
+                "pass_rate_numerator": pass_num,
+            }
+        )
+    if not cleaned:
+        raise ValueError(
+            f"Polaris-Dataset-53K filter [{min_pass_rate}/8, {max_pass_rate}/8] matched zero rows"
+        )
+    return cleaned
+
+
+@dataclass(frozen=True)
+class PolarisExportReceipt:
+    """Provenance receipt for a canonicalized Apache-2.0 POLARIS-Project/Polaris-Dataset-53K JSONL export."""
+
+    split: str
+    source_kind: str
+    source_ref: str
+    source_revision: str
+    license_id: str
+    min_pass_rate: int
+    max_pass_rate: int
+    row_count: int
+    source_sha256: str
+    output_jsonl: str
+    output_jsonl_sha256: str
+    from_cache: bool
+    schema_version: int = 1
+    record_type: str = "apache_polaris_export_receipt"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def export_apache_polaris_jsonl(
+    output_jsonl: str | Path,
+    *,
+    local_source: str | Path | None = None,
+    min_pass_rate: int = 0,
+    max_pass_rate: int = 0,
+    receipt_path: str | Path | None = None,
+    fetch_bytes_fn: Callable[[str, int], bytes] | None = None,
+) -> PolarisExportReceipt:
+    """Export and verify canonical Apache-2.0 Polaris-Dataset-53K JSONL filtered by pass-rate tier (0/8..7/8)."""
+    if type(min_pass_rate) is not int or not 0 <= min_pass_rate <= 7:
+        raise ValueError("min_pass_rate must be an integer between 0 and 7")
+    if type(max_pass_rate) is not int or not 0 <= max_pass_rate <= 7:
+        raise ValueError("max_pass_rate must be an integer between 0 and 7")
+    if min_pass_rate > max_pass_rate:
+        raise ValueError("min_pass_rate must not exceed max_pass_rate")
+
+    out_path = Path(output_jsonl)
+    rec_path = Path(receipt_path) if receipt_path is not None else out_path.with_suffix(".export_receipt.json")
+
+    if out_path.is_file() and rec_path.is_file() and not out_path.is_symlink() and not rec_path.is_symlink():
+        try:
+            existing = json.loads(
+                _read_regular_bytes(rec_path, _MAX_JSON_RECEIPT_BYTES).decode("utf-8"),
+                object_pairs_hook=_unique_object,
+                parse_constant=_reject_constant,
+            )
+            if (
+                isinstance(existing, dict)
+                and existing.get("record_type") == "apache_polaris_export_receipt"
+                and existing.get("license_id") == "Apache-2.0"
+                and existing.get("min_pass_rate") == min_pass_rate
+                and existing.get("max_pass_rate") == max_pass_rate
+                and _sha256_file(out_path) == existing.get("output_jsonl_sha256")
+            ):
+                return PolarisExportReceipt(
+                    split=str(existing["split"]),
+                    source_kind=str(existing["source_kind"]),
+                    source_ref=str(existing["source_ref"]),
+                    source_revision=str(existing["source_revision"]),
+                    license_id="Apache-2.0",
+                    min_pass_rate=min_pass_rate,
+                    max_pass_rate=max_pass_rate,
+                    row_count=int(existing["row_count"]),
+                    source_sha256=str(existing["source_sha256"]),
+                    output_jsonl=str(out_path),
+                    output_jsonl_sha256=str(existing["output_jsonl_sha256"]),
+                    from_cache=True,
+                )
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+
+    if local_source is not None:
+        src_path = Path(local_source)
+        if src_path.is_symlink() or not src_path.is_file():
+            raise ValueError(f"local_source must be a regular non-symlink file: {src_path}")
+        raw_bytes = _read_regular_bytes(src_path, _MAX_POLARIS_EXPORT_BYTES)
+        source_sha = hashlib.sha256(raw_bytes).hexdigest()
+        raw_rows = _parse_jsonl_bytes(raw_bytes)
+        source_kind = "local_jsonl"
+        source_ref = str(src_path)
+        source_revision = APACHE_POLARIS_HF_REVISION
+    else:
+        hf_loaded = False
+        if fetch_bytes_fn is None:
+            try:
+                from huggingface_hub import hf_hub_download
+
+                downloaded = Path(
+                    hf_hub_download(
+                        repo_id=APACHE_POLARIS_HF_REPO,
+                        repo_type="dataset",
+                        revision=APACHE_POLARIS_HF_REVISION,
+                        filename=APACHE_POLARIS_FILENAME,
+                    )
+                )
+                raw_bytes = _read_regular_bytes(downloaded.resolve(), _MAX_POLARIS_EXPORT_BYTES)
+                source_sha = hashlib.sha256(raw_bytes).hexdigest()
+                raw_rows = _parse_jsonl_bytes(raw_bytes)
+                source_kind = "hf_jsonl"
+                source_ref = f"{APACHE_POLARIS_HF_REPO}:{APACHE_POLARIS_FILENAME}"
+                source_revision = APACHE_POLARIS_HF_REVISION
+                hf_loaded = True
+            except (OSError, ValueError, ImportError):
+                hf_loaded = False
+        if not hf_loaded:
+            url = (
+                f"https://huggingface.co/datasets/{APACHE_POLARIS_HF_REPO}/resolve/"
+                f"{APACHE_POLARIS_HF_REVISION}/{APACHE_POLARIS_FILENAME}"
+            )
+            fetcher = _default_fetch_https_bytes if fetch_bytes_fn is None else fetch_bytes_fn
+            raw_bytes = fetcher(url, _MAX_POLARIS_EXPORT_BYTES)
+            source_sha = hashlib.sha256(raw_bytes).hexdigest()
+            raw_rows = _parse_jsonl_bytes(raw_bytes)
+            source_kind = "hf_https_jsonl"
+            source_ref = f"{APACHE_POLARIS_HF_REPO}:{APACHE_POLARIS_FILENAME}"
+            source_revision = APACHE_POLARIS_HF_REVISION
+
+    cleaned = _parse_and_filter_polaris_rows(
+        raw_rows, min_pass_rate=min_pass_rate, max_pass_rate=max_pass_rate
+    )
+    canonical_lines = [
+        json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        for row in cleaned
+    ]
+    out_bytes = ("\n".join(canonical_lines) + "\n").encode("utf-8")
+    out_sha = hashlib.sha256(out_bytes).hexdigest()
+    _write_atomic_bytes(out_path, out_bytes)
+
+    receipt = PolarisExportReceipt(
+        split="train",
+        source_kind=source_kind,
+        source_ref=source_ref,
+        source_revision=source_revision,
+        license_id="Apache-2.0",
+        min_pass_rate=min_pass_rate,
+        max_pass_rate=max_pass_rate,
         row_count=len(cleaned),
         source_sha256=source_sha,
         output_jsonl=str(out_path),

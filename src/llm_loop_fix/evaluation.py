@@ -65,7 +65,7 @@ def build_run_chat_template_input(
         raise ValueError("Prompt preparation requires a bounded literal user prompt")
     if profile.task == "ifeval" and profile.prompt_template == "ifeval_user_v1":
         content = item.prompt
-    elif profile.task in ("math500", "gsm8k", "deepmath") and profile.prompt_template == "math_qwen_boxed_v1" and not item.instructions:
+    elif profile.task in ("math500", "gsm8k", "deepmath", "polaris") and profile.prompt_template == "math_qwen_boxed_v1" and not item.instructions:
         content = build_math_prompt(item.prompt)
     else:
         raise ValueError("Unsupported task, item instructions or declared prompt template")
@@ -407,7 +407,7 @@ def evaluate_math_generation(
     """Grade a matched response without turning infrastructure failure into wrongness."""
     if type(allow_gsm8k_projection_bridge) is not bool:
         raise ValueError("allow_gsm8k_projection_bridge must be a boolean")
-    if profile.task not in ("math500", "gsm8k", "deepmath"):
+    if profile.task not in ("math500", "gsm8k", "deepmath", "polaris"):
         raise ValueError("a math task profile is required")
     if item.instructions:
         raise ValueError("math items must not carry IFEval instruction metadata")

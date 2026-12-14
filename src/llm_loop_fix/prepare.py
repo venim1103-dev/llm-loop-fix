@@ -35,6 +35,8 @@ _MAX_DEEPMATH_INPUT_BYTES = 256 * 1048576
 _MAX_DEEPMATH_ROWS = 120000
 MIT_DEEPMATH_SOURCE = "zwhe99/DeepMath-103K:train"
 MIT_DEEPMATH_REVISION = "d5c865cdfbd4244cfeeec669bc7c7173a552a8f8"
+APACHE_POLARIS_SOURCE = "POLARIS-Project/Polaris-Dataset-53K:train"
+APACHE_POLARIS_REVISION = "296f8e34132e63f4a1d70e0dcc8bddebb43f03e4"
 
 
 def _validate_sha256(value: str, label: str) -> str:
@@ -209,7 +211,7 @@ def _format_item_prompt_for_profile(identity: EvaluationRunIdentity, item: Evalu
     if item.prompt is None or not item.prompt.strip():
         raise ValueError(f"Item {item.item_id} requires a nonempty literal user prompt")
     profile = identity.profile
-    if profile.task in ("math500", "gsm8k", "deepmath") and profile.prompt_template == "math_qwen_boxed_v1" and not item.instructions:
+    if profile.task in ("math500", "gsm8k", "deepmath", "polaris") and profile.prompt_template == "math_qwen_boxed_v1" and not item.instructions:
         return build_math_prompt(item.prompt)
     if profile.task == "ifeval" and profile.prompt_template == "ifeval_user_v1":
         return item.prompt
@@ -313,6 +315,8 @@ class PreparedTrainSplitsReceipt:
     record_type: str = "prepared_gsm8k_train_splits"
     min_difficulty: float | None = None
     max_difficulty: float | None = None
+    min_pass_rate: int | None = None
+    max_pass_rate: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -321,6 +325,10 @@ class PreparedTrainSplitsReceipt:
             payload.pop("min_difficulty", None)
         if self.max_difficulty is None:
             payload.pop("max_difficulty", None)
+        if self.min_pass_rate is None:
+            payload.pop("min_pass_rate", None)
+        if self.max_pass_rate is None:
+            payload.pop("max_pass_rate", None)
         return payload
 
 
@@ -905,6 +913,244 @@ def prepare_deepmath_train_splits(
         record_type="prepared_deepmath_train_splits",
         min_difficulty=min_d,
         max_difficulty=max_d,
+    )
+    _atomic_write_utf8(
+        out / "splits_receipt.json",
+        json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n",
+    )
+    return receipt
+
+
+def load_polaris_jsonl(path: str | Path) -> tuple[tuple[str, str, int | None], ...]:
+    """Load and validate a local Apache-2.0 Polaris-Dataset-53K JSONL file."""
+    from .pilot import parse_polaris_pass_numerator
+
+    target = Path(path)
+    if target.is_symlink():
+        raise ValueError(f"Polaris JSONL path must not be a symlink: {target}")
+    fd = os.open(os.fspath(target), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= _MAX_DEEPMATH_INPUT_BYTES:
+            raise ValueError(f"Polaris JSONL must be a regular file up to {_MAX_DEEPMATH_INPUT_BYTES} bytes: {target}")
+        with os.fdopen(fd, "rb") as stream:
+            raw = stream.read(_MAX_DEEPMATH_INPUT_BYTES + 1)
+            fd = -1
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > _MAX_DEEPMATH_INPUT_BYTES:
+        raise ValueError(f"Polaris JSONL exceeded {_MAX_DEEPMATH_INPUT_BYTES} bytes: {target}")
+
+    rows: list[tuple[str, str, int | None]] = []
+    for line_no, line in enumerate(_split_jsonl_lines(raw.decode("utf-8")), 1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parsed = json.loads(stripped, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+        if not isinstance(parsed, dict):
+            raise ValueError(f"Polaris JSONL line {line_no} must be a JSON object")
+        problem = parsed.get("problem")
+        answer = parsed.get("answer")
+        if type(problem) is not str or not problem.strip():
+            raise ValueError(f"Polaris JSONL line {line_no} is missing a nonempty string 'problem'")
+        if type(answer) is not str or not answer.strip():
+            raise ValueError(f"Polaris JSONL line {line_no} is missing a nonempty string 'answer'")
+        pass_num = parse_polaris_pass_numerator(
+            parsed.get("pass_rate_numerator") if "pass_rate_numerator" in parsed else parsed.get("difficulty")
+        )
+        rows.append((problem, answer.strip(), pass_num))
+        if len(rows) > _MAX_DEEPMATH_ROWS:
+            raise ValueError(f"Polaris JSONL exceeded {_MAX_DEEPMATH_ROWS} rows")
+    if not rows:
+        raise ValueError(f"Polaris JSONL contains zero rows: {target}")
+    return tuple(rows)
+
+
+def prepare_polaris_train_splits(
+    polaris_train_jsonl: str | Path,
+    output_dir: str | Path,
+    *,
+    diagnostic_count: int = 32,
+    development_count: int = 16,
+    confirmation_count: int = 32,
+    tokenizer_path: str | Path | None = None,
+    render_prompt_fn: Callable[[str], tuple[tuple[int, ...], bool]] | None = None,
+    seed: int = 0,
+    samples_per_item: int = 2,
+    min_pass_rate: int | None = None,
+    max_pass_rate: int | None = None,
+    backend: str = "vllm",
+    backend_version: str = "0.20.1+7124b12a.nv26.5.50625635",
+    dtype: str = "bfloat16",
+    max_new_tokens: int = 32768,
+    max_model_len: int = 34816,
+    dependency_lock_sha256: str = "0" * 64,
+    git_commit: str = "0" * 40,
+    model_repo: str = SOURCE_MODEL_REPO,
+    model_revision: str = SOURCE_MODEL_REVISION,
+    chat_template_sha256: str = SOURCE_CHAT_TEMPLATE_SHA256,
+    allow_unpinned_chat_template: bool = False,
+    eos_token_ids: tuple[int, ...] = QWEN35_EXPECTED_EOS_TOKEN_IDS,
+    quarantined_prompt_sha256: Sequence[str] = (),
+    quarantined_normalized_prompt_sha256: Sequence[str] = (),
+    excluded_run_manifests: Sequence[str | Path] = (),
+    excluded_item_ids: Sequence[str] = (),
+) -> PreparedTrainSplitsReceipt:
+    """Deterministically partition Apache-2.0 Polaris-Dataset-53K rows into strictly disjoint role manifests."""
+    if type(seed) is not int or seed < 0:
+        raise ValueError("seed must be a nonnegative integer")
+    for name, count in (
+        ("diagnostic_count", diagnostic_count),
+        ("development_count", development_count),
+        ("confirmation_count", confirmation_count),
+    ):
+        if type(count) is not int or count < 1:
+            raise ValueError(f"{name} must be a positive integer")
+    if type(samples_per_item) is not int or not 1 <= samples_per_item <= 16:
+        raise ValueError("samples_per_item must be an integer between 1 and 16")
+    for label, val in (("min_pass_rate", min_pass_rate), ("max_pass_rate", max_pass_rate)):
+        if val is not None and (type(val) is not int or not 0 <= val <= 7):
+            raise ValueError(f"{label} must be None or an integer in 0..7")
+    if min_pass_rate is not None and max_pass_rate is not None and min_pass_rate > max_pass_rate:
+        raise ValueError("min_pass_rate must not exceed max_pass_rate")
+
+    _validate_sha256(dependency_lock_sha256, "dependency_lock_sha256")
+    _validate_sha256(chat_template_sha256, "chat_template_sha256")
+    _validate_git_commit(git_commit)
+    q_raw = set(_validate_quarantine_markers(quarantined_prompt_sha256, "quarantined_prompt_sha256"))
+    q_norm = set(_validate_quarantine_markers(quarantined_normalized_prompt_sha256, "quarantined_normalized_prompt_sha256"))
+    if type(excluded_item_ids) not in (tuple, list) or len(excluded_item_ids) > 10000:
+        raise ValueError("excluded_item_ids must be a bounded tuple/list of at most 10000 item IDs")
+    explicit_excluded_ids: set[str] = set()
+    for raw_id in excluded_item_ids:
+        if type(raw_id) is not str or not raw_id.strip():
+            raise ValueError("excluded_item_ids entries must be nonempty strings")
+        explicit_excluded_ids.add(raw_id.strip())
+    excluded_manifest_shas, manifest_excluded_ids, manifest_excluded_norm_digests = (
+        _extract_excluded_manifest_markers(excluded_run_manifests)
+    )
+    all_excluded_ids = explicit_excluded_ids | manifest_excluded_ids
+    if (tokenizer_path is None) == (render_prompt_fn is None):
+        raise ValueError("Provide exactly one of tokenizer_path or render_prompt_fn")
+
+    rows = load_polaris_jsonl(polaris_train_jsonl)
+    by_norm: dict[str, tuple[str, str]] = {}
+    for problem, answer, pass_num in rows:
+        if min_pass_rate is not None and (pass_num is None or pass_num < min_pass_rate):
+            continue
+        if max_pass_rate is not None and (pass_num is None or pass_num > max_pass_rate):
+            continue
+        _check_quarantine(problem, q_raw, q_norm)
+        norm_q = _normalize_question(problem)
+        if not norm_q:
+            continue
+        existing = by_norm.get(norm_q)
+        if existing is None or problem < existing[0]:
+            by_norm[norm_q] = (problem, answer)
+
+    excluded_count = 0
+    if all_excluded_ids or manifest_excluded_norm_digests:
+        filtered_by_norm: dict[str, tuple[str, str]] = {}
+        for norm_q, pair in by_norm.items():
+            norm_digest = hashlib.sha256(norm_q.encode("utf-8")).hexdigest()
+            candidate_item_id = f"polaris-train-{norm_digest[:16]}"
+            if candidate_item_id in all_excluded_ids or norm_digest in manifest_excluded_norm_digests:
+                excluded_count += 1
+                continue
+            filtered_by_norm[norm_q] = pair
+        by_norm = filtered_by_norm
+
+    total_needed = diagnostic_count + development_count + confirmation_count
+    if total_needed > len(by_norm):
+        raise ValueError(
+            f"Requested Polaris split total ({total_needed}) exceeds unique available rows ({len(by_norm)})"
+        )
+
+    ordered_norms = sorted(
+        by_norm,
+        key=lambda norm_q: hashlib.sha256(f"polaris-split:{seed}:{norm_q}".encode("utf-8")).hexdigest(),
+    )
+    slices = {
+        "diagnostic": ordered_norms[:diagnostic_count],
+        "development": ordered_norms[diagnostic_count:diagnostic_count + development_count],
+        "confirmation": ordered_norms[diagnostic_count + development_count:total_needed],
+    }
+
+    seen_norms: set[str] = set()
+    seen_ids: set[str] = set()
+    role_items: dict[str, tuple[EvaluationItem, ...]] = {}
+    for role, norm_list in slices.items():
+        items_for_role = []
+        for norm_q in norm_list:
+            if norm_q in seen_norms:
+                raise ValueError(f"Normalized prompt overlap detected while building {role} split")
+            seen_norms.add(norm_q)
+            problem, answer = by_norm[norm_q]
+            norm_digest = hashlib.sha256(norm_q.encode("utf-8")).hexdigest()
+            item_id = f"polaris-train-{norm_digest[:16]}"
+            if item_id in all_excluded_ids or norm_digest in manifest_excluded_norm_digests:
+                raise ValueError(f"Excluded holdout item leaked into {role} split: {item_id}")
+            if item_id in seen_ids:
+                raise ValueError(f"Item ID collision detected while building {role} split: {item_id}")
+            seen_ids.add(item_id)
+            items_for_role.append(EvaluationItem(
+                item_id,
+                APACHE_POLARIS_SOURCE,
+                APACHE_POLARIS_REVISION,
+                role,
+                problem,
+                answer,
+                evaluator_id="math-verify",
+            ))
+        role_items[role] = tuple(sorted(items_for_role, key=lambda it: it.item_id))
+
+    profile = EvaluationProfile(
+        track="validated_repair",
+        task="polaris",
+        model_repo=model_repo,
+        model_revision=model_revision,
+        tokenizer_repo=model_repo,
+        tokenizer_revision=model_revision,
+        chat_template_sha256=chat_template_sha256,
+        backend=backend,
+        backend_version=backend_version,
+        dtype=dtype,
+        max_new_tokens=max_new_tokens,
+        max_model_len=max_model_len,
+        grader="math-verify",
+        grader_version="0.9.0",
+        dependency_lock_sha256=dependency_lock_sha256,
+        eos_token_ids=eos_token_ids,
+        samples_per_item=samples_per_item,
+    )
+    renderer = (
+        render_prompt_fn
+        if render_prompt_fn is not None
+        else _build_local_tokenizer_renderer(
+            tokenizer_path,
+            expected_chat_template_sha256=None if allow_unpinned_chat_template else chat_template_sha256,
+        )
+    )
+
+    out = Path(output_dir)
+    artifacts: dict[str, PreparedRunArtifact] = {}
+    for role in ("diagnostic", "development", "confirmation"):
+        identity = EvaluationRunIdentity(DatasetManifest(role_items[role]), profile, git_commit)
+        artifacts[role] = _render_and_write_run_bundle(identity, out / role, renderer, require_thinking_open=True)
+
+    receipt = PreparedTrainSplitsReceipt(
+        mode="train-splits",
+        seed=seed,
+        source_rows_total=len(rows),
+        unique_rows_available=len(by_norm),
+        artifacts=artifacts,
+        disjoint_verified=True,
+        excluded_item_count=excluded_count,
+        excluded_manifest_sha256s=excluded_manifest_shas,
+        record_type="prepared_polaris_train_splits",
+        min_pass_rate=min_pass_rate,
+        max_pass_rate=max_pass_rate,
     )
     _atomic_write_utf8(
         out / "splits_receipt.json",
