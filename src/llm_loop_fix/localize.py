@@ -16,7 +16,7 @@ from .moe import (
     module_matches_target_family,
     target_family_includes_routed_experts,
 )
-from .probe import TrajectoryActivations, find_output_projections
+from .probe import TrajectoryActivations, find_output_projections, resolve_offloaded_tensor
 
 if TYPE_CHECKING:
     from .patch import PatchProposal
@@ -256,7 +256,8 @@ def localize_loop_culprits(
             continue
         u = layer_directions[layer_idx]
         # Weight shape in nn.Linear: [d_out, d_in] where d_out == d_model
-        w = mod.weight.detach().float().cpu()
+        raw_weight = resolve_offloaded_tensor(model, f"{name}.weight", mod.weight)
+        w = raw_weight.detach().float().cpu()
         if w.ndim != 2 or not bool(torch.isfinite(w).all()):
             raise ValueError(f"Nonfinite or malformed projection weight for {name}")
         if w.shape[0] != u.shape[0]:
@@ -648,7 +649,7 @@ def _validate_norm_match_inputs(
     for target in proposal.targets:
         mod_name = target.parameter.name.removesuffix(".weight")
         mod = model.get_submodule(mod_name)
-        weight = mod.weight
+        weight = resolve_offloaded_tensor(model, target.parameter.name, mod.weight)
         weights[target.parameter.name] = weight
         u = torch.tensor(target.direction, dtype=torch.float32, device="cpu")
         norm = _stored_delta_frob_norm(weight, u, target.columns, proposal.alpha)

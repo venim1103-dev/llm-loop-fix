@@ -576,3 +576,61 @@ def test_materialize_trial_checkpoint_hardlinks_untouched_shards_and_caches_audi
     prune_trial_checkpoint(trial1, required_evidence_paths=[ev])
     assert (base_dir / "model-00002-of-00002.safetensors").is_file()
     assert not (trial1 / "model-00002-of-00002.safetensors").exists()
+
+
+def test_resolve_offloaded_meta_tensors_in_baseline_and_localization():
+    from types import SimpleNamespace
+    import torch
+    import torch.nn as nn
+
+    from llm_loop_fix.localize import localize_loop_culprits
+    from llm_loop_fix.patch import capture_model_baseline
+    from llm_loop_fix.probe import TrajectoryActivations, resolve_offloaded_tensor
+
+    class _MiniBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.mlp = nn.Module()
+            self.mlp.down_proj = nn.Linear(4, 4, bias=False)
+
+    class _MiniModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(model_type="qwen3_5_text", num_hidden_layers=1)
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([_MiniBlock()])
+
+    m = _MiniModel()
+    real_w = torch.eye(4, dtype=torch.bfloat16)
+    with torch.no_grad():
+        m.model.layers[0].mlp.down_proj.weight = nn.Parameter(real_w.clone())
+    expected_baseline = capture_model_baseline(m)
+
+    # Simulate accelerate CPU-offload: live weight is on 'meta', real CPU tensor lives in _hf_hook.weights_map
+    m.model.layers[0].mlp.down_proj.weight = nn.Parameter(torch.empty((4, 4), dtype=torch.bfloat16, device="meta"))
+
+    # Without an offload hook, meta tensor must STILL fail closed
+    with pytest.raises(ValueError, match="Unsupported baseline tensor layout/device"):
+        capture_model_baseline(m)
+
+    # With an accelerate-style hook on parent layer, both baseline and localization resolve cleanly
+    m.model.layers[0]._hf_hook = SimpleNamespace(weights_map={"mlp.down_proj.weight": real_w.clone()})
+    resolved = resolve_offloaded_tensor(m, "model.layers.0.mlp.down_proj.weight", m.model.layers[0].mlp.down_proj.weight)
+    assert resolved.device.type == "cpu"
+    assert torch.equal(resolved, real_w)
+    assert capture_model_baseline(m) == expected_baseline
+
+    acts = TrajectoryActivations(
+        residual_loop_sum={0: torch.tensor([2.0, 0.0, 0.0, 0.0])},
+        residual_clean_sum={0: torch.tensor([0.0, 0.0, 0.0, 0.0])},
+        residual_loop_count={0: 1},
+        residual_clean_count={0: 1},
+        module_input_loop_sum={"model.layers.0.mlp.down_proj": torch.tensor([3.0, 0.0, 0.0, 0.0])},
+        module_input_clean_sum={"model.layers.0.mlp.down_proj": torch.tensor([0.0, 0.0, 0.0, 0.0])},
+        module_input_loop_count={"model.layers.0.mlp.down_proj": 1},
+        module_input_clean_count={"model.layers.0.mlp.down_proj": 1},
+    )
+    report = localize_loop_culprits(m, acts, top_columns_per_matrix=2, min_positive_columns=1)
+    assert not report.abstained
+    assert report.ranked_culprits[0].module_name == "model.layers.0.mlp.down_proj"
+    assert report.ranked_culprits[0].top_column_indices[0] == 0

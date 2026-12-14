@@ -630,6 +630,8 @@ def compute_sequence_perplexity(
         raise ValueError("Perplexity requires an actual predicted reference token")
     model.eval()
     device = next(model.parameters()).device
+    if device.type == "meta":
+        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     total_nll = 0.0
     total_tokens = 0
 

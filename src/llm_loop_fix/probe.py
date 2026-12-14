@@ -1024,6 +1024,8 @@ def collect_recorded_contrastive_activations(
             hooks.append(mod.register_forward_hook(make_proj_hook(name, layer_idx)))
 
         device = next(model.parameters()).device
+        if device.type == "meta":
+            device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
         fwd_kwargs = _probe_forward_kwargs(model)
         use_item_balancing = prompt_balanced and balance_by == "item"
         for item_id, token_ids, clean_slices, loop_slices in prepared_items:
@@ -1135,3 +1137,52 @@ def collect_recorded_contrastive_activations(
             h.remove()
 
     return stats
+
+
+def _iter_hf_hooks(mod: nn.Module):
+    hook = getattr(mod, "_hf_hook", None)
+    if hook is None:
+        return
+    sub_hooks = getattr(hook, "hooks", None)
+    if isinstance(sub_hooks, (list, tuple)):
+        for sub in sub_hooks:
+            yield sub
+    else:
+        yield hook
+
+
+def resolve_offloaded_tensor(model: nn.Module, full_name: str, tensor: torch.Tensor) -> torch.Tensor:
+    """Resolve an accelerate CPU/disk-offloaded meta tensor back to its materialized tensor.
+
+    Returns ``tensor`` unchanged when not on the ``meta`` device or when no
+    matching ``accelerate`` ``_hf_hook.weights_map`` entry exists (preserving
+    fail-closed errors for genuinely uninitialized meta tensors).
+    """
+    if not isinstance(tensor, torch.Tensor) or tensor.device.type != "meta":
+        return tensor
+    parts = full_name.split(".")
+    for split_idx in range(len(parts) - 1, -1, -1):
+        mod_path = ".".join(parts[:split_idx])
+        rel_key = ".".join(parts[split_idx:])
+        try:
+            owner = model if not mod_path else model.get_submodule(mod_path)
+        except (AttributeError, KeyError):
+            continue
+        for hook in _iter_hf_hooks(owner):
+            weights_map = getattr(hook, "weights_map", None)
+            if weights_map is None:
+                continue
+            for candidate_key in (rel_key, full_name):
+                try:
+                    if candidate_key in weights_map:
+                        real = weights_map[candidate_key]
+                        if (
+                            isinstance(real, torch.Tensor)
+                            and real.device.type != "meta"
+                            and real.shape == tensor.shape
+                            and real.dtype == tensor.dtype
+                        ):
+                            return real
+                except (KeyError, TypeError, ValueError):
+                    continue
+    return tensor

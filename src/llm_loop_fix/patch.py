@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 
 from .localize import CulpritMatrix, LocalizationReport
-from .probe import find_output_projections
+from .probe import find_output_projections, resolve_offloaded_tensor
 
 
 def _tensor_sha256(tensor: torch.Tensor) -> str:
@@ -80,6 +80,7 @@ def capture_model_baseline(model: nn.Module) -> ModelBaseline:
     identities = []
     for kind, registry in (("parameter", model.named_parameters(remove_duplicate=False)), ("buffer", model.named_buffers(remove_duplicate=False))):
         for name, tensor in registry:
+            tensor = resolve_offloaded_tensor(model, name, tensor)
             if tensor.layout != torch.strided or tensor.device.type == "meta":
                 raise ValueError("Unsupported baseline tensor layout/device")
             if tensor.is_floating_point() and not bool(torch.isfinite(tensor).all()):
