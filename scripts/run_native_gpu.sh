@@ -2,6 +2,7 @@
 # Container-free runner for Google Colab (L4/A100/T4), cloud CUDA VMs, and pure-CPU wiring tests.
 # Supports Google Drive checkpoint hydrate/mirror (compact receipts/JSONLs only; never uploads .safetensors).
 set -euo pipefail
+export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd -P)

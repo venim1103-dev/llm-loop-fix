@@ -495,3 +495,23 @@ def test_run_resumable_generation_refuses_quantization_on_source_reproduction_an
     assert telem["vllm_kv_cache_dtype"] == "auto"
     assert telem["tensor_parallel_size"] == 2
     assert telem["mtp_speculative_tokens"] == 2
+
+
+def test_compute_probe_max_memory_reserves_activation_headroom():
+    from llm_loop_fix.runner import compute_probe_max_memory
+
+    gib = 1024 ** 3
+    # NVIDIA L4 (22.03 GiB): reserves 7 GiB -> ~15 GiB cap so 18 GiB 9B offloads overflow cleanly
+    l4 = compute_probe_max_memory({0: int(22.03 * gib)}, cpu_ram_bytes=int(53.0 * gib))
+    assert int(l4[0].removesuffix("MiB")) == int((22.03 - 7.0) * 1024)
+    assert int(l4["cpu"].removesuffix("MiB")) == int((53.0 - 4.0) * 1024)
+
+    # Dual RTX 3090 (2x 24 GiB): reserves 7 GiB per GPU -> 17 GiB/GPU
+    dual_3090 = compute_probe_max_memory({0: 24 * gib, 1: 24 * gib}, cpu_ram_bytes=64 * gib)
+    assert dual_3090[0] == f"{17 * 1024}MiB"
+    assert dual_3090[1] == f"{17 * 1024}MiB"
+
+    # A100-80GB (79.25 GiB): reserves 8 GiB -> 71.25 GiB cap (67 GiB 35B-A3B stays 100% on GPU)
+    a100 = compute_probe_max_memory({0: int(79.25 * gib)})
+    assert int(a100[0].removesuffix("MiB")) > 68 * 1024
+    assert a100["cpu"] == "64GiB"

@@ -640,7 +640,7 @@ def compute_sequence_perplexity(
         out = model(inp)
         logits = out.logits if hasattr(out, "logits") else out
         shift_logits = logits[0, :-1, :].float()
-        shift_labels = inp[0, 1:]
+        shift_labels = inp[0, 1:].to(shift_logits.device)
         loss = F.cross_entropy(shift_logits, shift_labels, reduction="sum")
         measured_loss = float(loss.item())
         if not math.isfinite(measured_loss) or measured_loss < 0.0:

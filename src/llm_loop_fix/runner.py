@@ -899,6 +899,48 @@ class _BoundTransformersCompletion:
     stop_reason: int | str | None
 
 
+def compute_probe_max_memory(
+    gpu_total_bytes_by_idx: dict[int, int],
+    *,
+    cpu_ram_bytes: int | None = None,
+) -> dict[int | str, str]:
+    """Compute per-GPU and CPU max_memory caps reserving 32K activation headroom.
+
+    HuggingFace ``device_map="auto"`` defaults to ~90% of GPU VRAM for weights,
+    which leaves too little headroom for 32K-token probing activations (e.g. a
+    18 GiB 9B BF16 model on a 22 GiB L4 OOMs in ``torch_chunk_gated_delta_rule``).
+    """
+    max_mem: dict[int | str, str] = {}
+    for idx in sorted(gpu_total_bytes_by_idx):
+        total_gib = float(gpu_total_bytes_by_idx[idx]) / float(1024 ** 3)
+        if total_gib <= 16.0:
+            reserve_gib = max(2.0, total_gib * 0.35)
+        elif total_gib <= 32.0:
+            reserve_gib = 7.0
+        else:
+            reserve_gib = 8.0
+        allowed_mib = max(1024, int((total_gib - reserve_gib) * 1024.0))
+        max_mem[int(idx)] = f"{allowed_mib}MiB"
+    if cpu_ram_bytes is not None and cpu_ram_bytes > 0:
+        cpu_gib = float(cpu_ram_bytes) / float(1024 ** 3)
+        cpu_mib = max(4096, int((cpu_gib - 4.0) * 1024.0))
+        max_mem["cpu"] = f"{cpu_mib}MiB"
+    else:
+        max_mem["cpu"] = "64GiB"
+    return max_mem
+
+
+def _detect_host_ram_bytes() -> int | None:
+    try:
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        phys_pages = int(os.sysconf("SC_PHYS_PAGES"))
+        if page_size > 0 and phys_pages > 0:
+            return page_size * phys_pages
+    except (AttributeError, OSError, ValueError):
+        return None
+    return None
+
+
 def load_local_transformers_model(
     model_path: str | Path,
     *,
@@ -925,7 +967,18 @@ def load_local_transformers_model(
         "trust_remote_code": False,
     }
     if device_map is not None:
-        load_kwargs["device_map"] = device_map
+        cleaned_dm = device_map.strip()
+        load_kwargs["device_map"] = cleaned_dm
+        if cleaned_dm in ("auto", "balanced", "balanced_low_0") and torch.cuda.is_available():
+            gpu_totals = {
+                idx: int(torch.cuda.get_device_properties(idx).total_memory)
+                for idx in range(torch.cuda.device_count())
+            }
+            if gpu_totals:
+                load_kwargs["max_memory"] = compute_probe_max_memory(
+                    gpu_totals,
+                    cpu_ram_bytes=_detect_host_ram_bytes(),
+                )
     sig_params = inspect.signature(AutoModelForCausalLM.from_pretrained).parameters
     major_ver = int(str(getattr(_transformers, "__version__", "0")).split(".", 1)[0] or "0")
     if "dtype" in sig_params or major_ver >= 5:
