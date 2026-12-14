@@ -384,11 +384,16 @@ def test_vllm_runtime_kwargs_ampere_tp_and_mtp():
         "quantization": "fp8",
         "tensor_parallel_size": 2,
     }
-    assert _vllm_runtime_kwargs(tensor_parallel_size=2, mtp_speculative_tokens=3) == {
+    assert _vllm_runtime_kwargs(tensor_parallel_size=2, mtp_speculative_tokens=3, max_num_seqs=32) == {
         "tensor_parallel_size": 2,
         "speculative_config": {"method": "mtp", "num_speculative_tokens": 3},
         "enable_prefix_caching": False,
+        "max_num_seqs": 32,
     }
+    with pytest.raises(ValueError, match="max_num_seqs"):
+        _vllm_runtime_kwargs(max_num_seqs=0)
+    with pytest.raises(ValueError, match="max_num_seqs"):
+        _vllm_runtime_kwargs(max_num_seqs=5000)
     with pytest.raises(ValueError, match="tensor_parallel_size"):
         _vllm_runtime_kwargs(tensor_parallel_size=0)
     with pytest.raises(ValueError, match="tensor_parallel_size"):

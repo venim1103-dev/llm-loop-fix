@@ -317,8 +317,9 @@ def _vllm_runtime_kwargs(
     kv_cache_dtype: str = "auto",
     tensor_parallel_size: int = 1,
     mtp_speculative_tokens: int = 0,
+    max_num_seqs: int | None = None,
 ) -> dict[str, Any]:
-    """Return validated vLLM LLM(...) kwargs for quantization, KV cache, tensor parallelism, and native MTP."""
+    """Return validated vLLM LLM(...) kwargs for quantization, KV cache, TP, MTP, and batch concurrency."""
     _validate_vllm_runtime_options(
         None,
         False,
@@ -327,6 +328,8 @@ def _vllm_runtime_kwargs(
         tensor_parallel_size=tensor_parallel_size,
         mtp_speculative_tokens=mtp_speculative_tokens,
     )
+    if max_num_seqs is not None and (type(max_num_seqs) is not int or not 1 <= max_num_seqs <= 4096):
+        raise ValueError(f"max_num_seqs must be None or an integer in [1, 4096] (got {max_num_seqs!r})")
     kwargs = _vllm_quantization_kwargs(quantization=quantization, kv_cache_dtype=kv_cache_dtype)
     if tensor_parallel_size > 1:
         kwargs["tensor_parallel_size"] = tensor_parallel_size
@@ -337,6 +340,8 @@ def _vllm_runtime_kwargs(
         }
         # Qwen3.5 hybrid GatedDeltaNet + MTP requires prefix caching disabled in vLLM for safe speculative rollback.
         kwargs["enable_prefix_caching"] = False
+    if max_num_seqs is not None:
+        kwargs["max_num_seqs"] = max_num_seqs
     return kwargs
 
 
@@ -819,6 +824,7 @@ def _build_default_vllm_batch_fn(
     kv_cache_dtype: str = "auto",
     tensor_parallel_size: int = 1,
     mtp_speculative_tokens: int = 0,
+    max_num_seqs: int | None = None,
     early_stop_loop: EarlyStopLoopConfig | None = None,
 ) -> Callable[[tuple[tuple[EvaluationItem, str, tuple[int, ...]], ...], dict[str, Any]], Sequence[VllmRequestOutput]]:
     from vllm import LLM, SamplingParams
@@ -838,6 +844,7 @@ def _build_default_vllm_batch_fn(
             kv_cache_dtype=kv_cache_dtype,
             tensor_parallel_size=tensor_parallel_size,
             mtp_speculative_tokens=mtp_speculative_tokens,
+            max_num_seqs=max_num_seqs,
         )
     )
     if gpu_memory_utilization is not None:
@@ -1301,6 +1308,7 @@ def run_resumable_generation(
             if model_path is None:
                 raise ValueError(f"model_path is required when using the default {backend} backend")
             if backend == "vllm":
+                effective_max_num_seqs = max(16, min(256, chunk_size * run_identity.profile.samples_per_item))
                 batch_fn = _build_default_vllm_batch_fn(
                     Path(model_path),
                     run_identity,
@@ -1310,6 +1318,7 @@ def run_resumable_generation(
                     kv_cache_dtype=kv_cache_dtype,
                     tensor_parallel_size=tensor_parallel_size,
                     mtp_speculative_tokens=mtp_speculative_tokens,
+                    max_num_seqs=effective_max_num_seqs,
                     early_stop_loop=early_stop_loop,
                 )
             else:
