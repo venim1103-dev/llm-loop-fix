@@ -444,3 +444,28 @@ def detect_local_checkpoint_eos_token_ids(checkpoint_dir: str | _Path) -> tuple[
     if not eos_ids:
         raise ValueError(f"Could not detect EOS token IDs from local checkpoint metadata: {root}")
     return tuple(eos_ids)
+
+
+def compute_default_probe_capture_limits(
+    *,
+    sequence_count: int,
+    max_sequence_tokens: int,
+    total_tokens: int,
+    num_layers: int,
+    hidden_size: int,
+    proj_in_features_sum: int,
+) -> dict[str, int]:
+    """Compute safe ProbeCaptureBudget integer limits scaled to the model's actual hook channel width."""
+    seq_n = max(1, int(sequence_count))
+    max_seq = max(64, int(max_sequence_tokens))
+    tot_tok = max(512, int(total_tokens))
+    layer_width = max(0, int(num_layers)) * max(0, int(hidden_size))
+    proj_width = max(0, int(proj_in_features_sum))
+    per_token_elements = max(1024 * 1024, layer_width + proj_width)
+    return {
+        "max_sequences": max(16, seq_n),
+        "max_sequence_tokens": max_seq,
+        "max_total_tokens": tot_tok,
+        "max_summary_elements": max(65536, seq_n * per_token_elements * 4),
+        "max_reduction_elements": max(262144, tot_tok * per_token_elements * 2),
+    }

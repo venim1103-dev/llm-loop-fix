@@ -1312,6 +1312,7 @@ def materialize_trial_checkpoint(
     arm: Literal["targeted", "random_direction_control", "random_column_control"] = "targeted",
     extra_metadata: Optional[Mapping[str, Any]] = None,
     rematerialize_missing_shards: bool = False,
+    base_shard_audits_cache: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Materialize an unvalidated trial checkpoint directory for NGC evaluation, preserving all untouched/MTP bytes."""
     if not isinstance(proposal, PatchProposal):
@@ -1373,7 +1374,14 @@ def materialize_trial_checkpoint(
     shard_audits: Dict[str, Dict[str, Any]] = {}
     tensor_to_shard: Dict[str, str] = {}
     for shard in shard_paths:
-        audit = audit_safetensors(shard)
+        st = shard.stat()
+        cache_key = f"{shard.resolve()}::{st.st_size}::{st.st_mtime_ns}"
+        if base_shard_audits_cache is not None and cache_key in base_shard_audits_cache:
+            audit = base_shard_audits_cache[cache_key]
+        else:
+            audit = audit_safetensors(shard)
+            if base_shard_audits_cache is not None:
+                base_shard_audits_cache[cache_key] = audit
         shard_audits[shard.name] = audit
         for ckpt_name in audit["tensors"]:
             if ckpt_name in tensor_to_shard:
@@ -1490,10 +1498,10 @@ def materialize_trial_checkpoint(
         shard_digests: Dict[str, Dict[str, str]] = {}
         for shard in shard_paths:
             staged_shard = staging_dir / shard.name
-            shutil.copyfile(shard, staged_shard)
             shard_updates = updates_by_shard.get(shard.name, {})
             base_audit = shard_audits[shard.name]
             if shard_updates:
+                shutil.copyfile(shard, staged_shard)
                 header, data_start = _layout(staged_shard)
                 with staged_shard.open("r+b") as dest:
                     for ckpt_name, (raw_bytes, *_rest) in shard_updates.items():
@@ -1516,21 +1524,39 @@ def materialize_trial_checkpoint(
                     "base_file_sha256": base_audit["file_sha256"],
                     "trial_file_sha256": fresh_audit["file_sha256"],
                 }
+                # Verify immutable base shard remained byte-for-byte untouched.
+                if shard.stat().st_size != base_audit["size_bytes"]:
+                    raise ValueError(f"Base shard size changed during trial staging: {shard.name}")
+                with shard.open("rb") as src:
+                    if _hash_range(src, 0, base_audit["size_bytes"]) != base_audit["file_sha256"]:
+                        raise ValueError(f"Base shard bytes changed during trial staging: {shard.name}")
             else:
-                fresh_audit = audit_safetensors(staged_shard)
-                if fresh_audit["file_sha256"] != base_audit["file_sha256"]:
-                    raise ValueError(f"Untouched trial shard copy drifted: {shard.name}")
-                shard_digests[shard.name] = {
-                    "base_file_sha256": base_audit["file_sha256"],
-                    "trial_file_sha256": fresh_audit["file_sha256"],
-                }
-
-            # Verify immutable base shard remained byte-for-byte untouched.
-            if shard.stat().st_size != base_audit["size_bytes"]:
-                raise ValueError(f"Base shard size changed during trial staging: {shard.name}")
-            with shard.open("rb") as src:
-                if _hash_range(src, 0, base_audit["size_bytes"]) != base_audit["file_sha256"]:
-                    raise ValueError(f"Base shard bytes changed during trial staging: {shard.name}")
+                hardlinked = False
+                try:
+                    os.link(shard, staged_shard)
+                    hardlinked = os.path.samefile(shard, staged_shard)
+                except OSError:
+                    shutil.copyfile(shard, staged_shard)
+                if hardlinked:
+                    if shard.stat().st_size != base_audit["size_bytes"]:
+                        raise ValueError(f"Base shard size changed during trial staging: {shard.name}")
+                    shard_digests[shard.name] = {
+                        "base_file_sha256": base_audit["file_sha256"],
+                        "trial_file_sha256": base_audit["file_sha256"],
+                    }
+                else:
+                    fresh_audit = audit_safetensors(staged_shard)
+                    if fresh_audit["file_sha256"] != base_audit["file_sha256"]:
+                        raise ValueError(f"Untouched trial shard copy drifted: {shard.name}")
+                    shard_digests[shard.name] = {
+                        "base_file_sha256": base_audit["file_sha256"],
+                        "trial_file_sha256": fresh_audit["file_sha256"],
+                    }
+                    if shard.stat().st_size != base_audit["size_bytes"]:
+                        raise ValueError(f"Base shard size changed during trial staging: {shard.name}")
+                    with shard.open("rb") as src:
+                        if _hash_range(src, 0, base_audit["size_bytes"]) != base_audit["file_sha256"]:
+                            raise ValueError(f"Base shard bytes changed during trial staging: {shard.name}")
 
         manifest_body: Dict[str, Any] = {
             "schema": TRIAL_CHECKPOINT_SCHEMA,

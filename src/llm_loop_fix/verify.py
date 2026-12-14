@@ -1525,21 +1525,12 @@ def build_trial_candidate_grid(
     if contrastive_mode == "pooled" and all(obs.spans for obs in observations if obs is not None):
         return _emit_abstained("no_nonrepetitive_trajectory")
 
-    max_seq_len = max(len(r.prompt_token_ids) + len(r.generated_token_ids) for r in observed_records)
-    total_tokens = sum(len(r.prompt_token_ids) + len(r.generated_token_ids) for r in observed_records)
-    effective_probe_budget = (
-        probe_budget
-        if probe_budget is not None
-        else ProbeCaptureBudget(
-            max_sequences=max(16, len(observed_records)),
-            max_sequence_tokens=max(64, max_seq_len),
-            max_total_tokens=max(512, total_tokens),
-            max_summary_elements=max(65536, len(observed_records) * 1024 * 1024),
-            max_reduction_elements=max(262144, total_tokens * 1024 * 1024),
-        )
+    from .moe import (
+        compute_default_probe_capture_limits,
+        module_matches_target_family,
+        target_family_includes_routed_experts,
     )
-    from .moe import module_matches_target_family, target_family_includes_routed_experts
-    from .probe import find_output_projections
+    from .probe import find_output_projections, find_transformer_layers
 
     include_routed = target_family_includes_routed_experts(target_family)
     matching_projections = tuple(
@@ -1551,6 +1542,48 @@ def build_trial_candidate_grid(
     )
     if not matching_projections:
         return _emit_abstained("no_matching_target_family_modules")
+
+    modules_by_name = dict(model.named_modules())
+    proj_in_width = 0
+    inferred_out_width = 0
+    for proj_name in matching_projections:
+        mod = modules_by_name.get(proj_name)
+        if mod is None:
+            continue
+        in_feat = getattr(mod, "in_features", None)
+        out_feat = getattr(mod, "out_features", None)
+        if type(in_feat) is int and in_feat > 0:
+            proj_in_width += in_feat
+        else:
+            w = getattr(mod, "weight", None)
+            if w is not None and getattr(w, "ndim", 0) >= 2:
+                proj_in_width += int(w.shape[1])
+        if type(out_feat) is int and out_feat > inferred_out_width:
+            inferred_out_width = out_feat
+
+    cfg_obj = getattr(model, "config", None)
+    text_cfg_obj = getattr(cfg_obj, "text_config", None) or cfg_obj
+    hidden_size = getattr(text_cfg_obj, "hidden_size", None)
+    if type(hidden_size) is not int or hidden_size <= 0:
+        hidden_size = inferred_out_width if inferred_out_width > 0 else 4096
+    num_layers = len(find_transformer_layers(model))
+
+    max_seq_len = max(len(r.prompt_token_ids) + len(r.generated_token_ids) for r in observed_records)
+    total_tokens = sum(len(r.prompt_token_ids) + len(r.generated_token_ids) for r in observed_records)
+    effective_probe_budget = (
+        probe_budget
+        if probe_budget is not None
+        else ProbeCaptureBudget(
+            **compute_default_probe_capture_limits(
+                sequence_count=len(observed_records),
+                max_sequence_tokens=max_seq_len,
+                total_tokens=total_tokens,
+                num_layers=num_layers,
+                hidden_size=hidden_size,
+                proj_in_features_sum=proj_in_width,
+            )
+        )
+    )
     activations = collect_recorded_contrastive_activations(
         model,
         tuple(observed_records),
@@ -1580,6 +1613,7 @@ def build_trial_candidate_grid(
         return _emit_abstained(localization.abstention_reason or "localization_abstained")
 
     baseline = capture_model_baseline(model)
+    max_entry_scale = max(16384, hidden_size)
     effective_patch_budget = (
         patch_budget
         if patch_budget is not None
@@ -1587,8 +1621,8 @@ def build_trial_candidate_grid(
             max_alpha=6.0,
             max_matrices=max(top_k_matrices, 4),
             max_distinct_layers=max(top_k_matrices, 4),
-            max_touched_entries=max(1024 * 1024, top_k_matrices * top_k_columns * 16384),
-            max_bitwise_changed_entries=max(1024 * 1024, top_k_matrices * top_k_columns * 16384),
+            max_touched_entries=max(1024 * 1024, top_k_matrices * top_k_columns * max_entry_scale),
+            max_bitwise_changed_entries=max(1024 * 1024, top_k_matrices * top_k_columns * max_entry_scale),
             max_matrix_relative_frobenius_change=1.0,
             max_model_relative_frobenius_change=1.0,
         )
@@ -1599,6 +1633,7 @@ def build_trial_candidate_grid(
 
     from .manifest import materialize_trial_checkpoint
 
+    base_shard_audits_cache: Dict[str, Dict[str, object]] = {}
     materialized: list[Dict[str, object]] = []
     dev_template: list[Dict[str, object]] = []
     trials_dir = out_root / "trials"
@@ -1656,6 +1691,7 @@ def build_trial_candidate_grid(
                 arm=arm_name,
                 extra_metadata=extra_meta,
                 rematerialize_missing_shards=rematerialize_missing_shards,
+                base_shard_audits_cache=base_shard_audits_cache,
             )
             entry: Dict[str, object] = {
                 "candidate_id": cand_id,

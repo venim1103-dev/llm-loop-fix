@@ -481,3 +481,98 @@ def test_torch_synthetic_qwen35_moe_2d_shared_expert_and_unfused_routed_experts(
     assert loc_routed.abstained is False
     assert loc_routed.ranked_culprits[0].module_name == exp2_name
     assert loc_routed.ranked_culprits[0].writer_family == "routed_expert"
+
+
+def test_default_probe_capture_limits_scale_for_27b_and_moe():
+    from llm_loop_fix.moe import compute_default_probe_capture_limits
+
+    # Qwen3.8-27B actual geometry: 64 layers, hidden=5120, 64*17408 MLP + 64*6144 attn/deltanet
+    proj_width_27b = 64 * 17408 + 64 * 6144
+    actual_per_token_27b = 64 * 5120 + proj_width_27b  # 1,835,008 (> old 1,048,576 cap)
+    limits = compute_default_probe_capture_limits(
+        sequence_count=64,
+        max_sequence_tokens=4096,
+        total_tokens=55302,
+        num_layers=64,
+        hidden_size=5120,
+        proj_in_features_sum=proj_width_27b,
+    )
+    assert limits["max_reduction_elements"] >= 55302 * actual_per_token_27b
+    assert limits["max_summary_elements"] >= 64 * 2 * actual_per_token_27b
+
+
+def test_materialize_trial_checkpoint_hardlinks_untouched_shards_and_caches_audits(tmp_path: Path):
+    import math
+    import os
+
+    torch = pytest.importorskip("torch")
+    st_torch = pytest.importorskip("safetensors.torch")
+    nn = torch.nn
+    save_file = st_torch.save_file
+
+    from llm_loop_fix.discovery import prune_trial_checkpoint
+    from llm_loop_fix.localize import CulpritMatrix, LocalizationReport
+    from llm_loop_fix.manifest import materialize_trial_checkpoint
+    from llm_loop_fix.patch import PatchBudget, PatchConfig, capture_model_baseline, freeze_patch_proposal
+
+    class _Mini2Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.l0_down = nn.Linear(8, 8, bias=False)
+            self.l1_down = nn.Linear(8, 8, bias=False)
+            with torch.no_grad():
+                self.l0_down.weight.copy_(torch.eye(8, dtype=torch.float32))
+                self.l1_down.weight.copy_(torch.eye(8, dtype=torch.float32) * 2.0)
+
+    model = _Mini2Layer().to(torch.bfloat16)
+    base_dir = tmp_path / "base"
+    base_dir.mkdir()
+    (base_dir / "config.json").write_text('{"model_type":"qwen3_5"}', encoding="utf-8")
+    save_file({"l0_down.weight": model.l0_down.weight.detach().clone()}, str(base_dir / "model-00001-of-00002.safetensors"))
+    save_file({"l1_down.weight": model.l1_down.weight.detach().clone()}, str(base_dir / "model-00002-of-00002.safetensors"))
+
+    baseline = capture_model_baseline(model)
+    unit_dir = torch.ones(8, dtype=torch.float32) / math.sqrt(8.0)
+    loc = LocalizationReport(
+        layer_directions={0: unit_dir},
+        layer_separation_norms={0: 2.0},
+        ranked_culprits=[
+            CulpritMatrix(
+                module_name="l0_down",
+                layer_idx=0,
+                shape=[8, 8],
+                static_alignment_score=5.0,
+                activation_contribution_score=5.0,
+                combined_score=10.0,
+                top_column_indices=[0, 1],
+                top_column_scores=[5.0, 5.0],
+                positive_column_count=2,
+                total_column_count=8,
+                writer_family="dense_mlp",
+            )
+        ],
+    )
+    budget = PatchBudget(6.0, 2, 2, 1024, 1024, 1.0, 1.0)
+    prop = freeze_patch_proposal(loc, PatchConfig(alpha=2.0, top_k_matrices=1, mode="top_k_columns", top_k_columns=2, baseline=baseline, budget=budget))
+
+    cache: dict = {}
+    trial1 = tmp_path / "trial_a2"
+    m1 = materialize_trial_checkpoint(
+        base_checkpoint_dir=base_dir,
+        proposal=prop,
+        output_dir=trial1,
+        candidate_id="targeted_a2",
+        base_shard_audits_cache=cache,
+    )
+    assert len(cache) == 2
+    assert os.path.samefile(base_dir / "model-00002-of-00002.safetensors", trial1 / "model-00002-of-00002.safetensors")
+    assert not os.path.samefile(base_dir / "model-00001-of-00002.safetensors", trial1 / "model-00001-of-00002.safetensors")
+    assert m1["shards"]["model-00002-of-00002.safetensors"]["base_file_sha256"] == m1["shards"]["model-00002-of-00002.safetensors"]["trial_file_sha256"]
+    assert m1["shards"]["model-00001-of-00002.safetensors"]["base_file_sha256"] != m1["shards"]["model-00001-of-00002.safetensors"]["trial_file_sha256"]
+
+    # Pruning trial1 removes hardlink without touching base shard!
+    ev = tmp_path / "ev.json"
+    ev.write_text('{"ok":true}', encoding="utf-8")
+    prune_trial_checkpoint(trial1, required_evidence_paths=[ev])
+    assert (base_dir / "model-00002-of-00002.safetensors").is_file()
+    assert not (trial1 / "model-00002-of-00002.safetensors").exists()
