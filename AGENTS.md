@@ -240,11 +240,11 @@ upstream without routine approval. If the remote advanced, fetch/reconcile
 conservatively and validate affected work; never discard either history or
 force-push. A blocked push does not invalidate local work or authorize expansion.
 
-## Current State (2026-12-12)
+## Current State (2026-12-14)
 
-- **Completed empirical milestones (`locally_reproduced`, WP07 `outcome: confirmed` /
-  `repair_acceptance_validated: true` on `Qwen/Qwen3.5-0.8B` MIT GSM8K,
-  `validated_export_enabled: false` pending WP08 implementation; full provenance in
+- **Completed empirical milestones (`locally_reproduced`, 2 consecutive WP07 `outcome: confirmed` /
+  `repair_acceptance_validated: true` passes + first live WP09 exact-patch export on `Qwen/Qwen3.5-0.8B` MIT GSM8K;
+  full provenance in
   [wp02a-wp07-live-l4-evidence-20261206.json][live-evidence],
   [wp07-round2-live-l4-evidence-20261208.json][r2-evidence],
   [wp07-round2b-live-l4-evidence-20261208.json][r2b-evidence],
@@ -255,17 +255,18 @@ force-push. A blocked push does not invalidate local work or authorize expansion
   [wp07-clean-calibration-p50c-20261211.json][cal-evidence],
   [wp07-round6-live-l4-evidence-20261212.json][r6-evidence],
   [wp07-round7-live-l4-evidence-20261212.json][r7-evidence],
-  [wp07-round8-live-l4-evidence-20261212.json][r8-evidence], and
-  [wp07-round9-live-l4-evidence-20261212.json][r9-evidence]):**
-  - **WP00 & WP01:** baseline CI/containers and exact BF16 published-artifact replay passed.
-  - **WP02a 16×2 MIT GSM8K strict-BF16 pilot:** `+40.625 pp` (`15.625% -> 56.25%`, `13` rescued / `0` regressed).
-  - **WP05–WP07 Rounds 1–8 & Step-2 `p50c` Clean Calibration:** isolated `pooled + all_pos_sum + loop_excess` (`64` cols/matrix), passed WP06 norm-matched causal controls **`7/7` consecutive times** (R1–R8, up to `+40.62 pp`), passed held-out `N=32` confirmation significance `5/5` times with `64` cols (R7 record `+35.94 pp`, `p=0.000244`), calibrated `v2_greedy_nothink` against `p50c` (`0.9901×` PPL), and proved `DIAG_COUNT=32` + `TOP_K_COLUMNS=64` combines low clean variance with full loop-breaking strength.
-  - **WP05–WP07 Round 9 (`qwen35_0.8b_runs_r9_v35`, code `6515d36`, `NVIDIA L4`, `8` arms / `2.68 h`, `CHUNK_SIZE=32`, `GPU_MEM_UTIL=0.88`, `peak VRAM 20,105 MiB`, `2/2` pruned reclaiming `3.25 GiB`) — FIRST END-TO-END WP07 CONFIRMED PASS (`confirmation_outcome: confirmed`, `failure_reasons: []`, `eligible_for_validated_export: true`, `repair_acceptance_validated: true`):**
-    - `targeted_a3` (`#1 L19.mlp.down_proj` + `#2 L11.self_attn.o_proj`, `alpha=3.0`, `64` cols/matrix, `‖ΔW‖_F=1.0236`): dev `+25.00 pp` (`18.75% -> 43.75%`, `+9/-1`, PPL `0.9957×`). (`CONTROLS_SCOPE=skip` used after 7/7 WP06 passes -> `causal_control_verdict: incomplete_controls` truthfully recorded.)
-    - **WP07 `N=32` Held-Out Confirmation (`25bc7003...`, now SPENT -> `240` total spent across R1+R4+R4b+R5+R6+R7+R8+R9; `208` prior items excluded, `disjoint_verified=true`) — 100% PASSED:** jumped **`12.50% (8/64) -> 37.50% (24/64)` (`+25.00 pp`, `+19/-3` samples, `15/16/1` problems, `95% CI=[+0.1289, +0.3711]`, `p=0.000244`)**, `19/19` rescues `length -> stop`, `+23/-3` usable (`7.7:1` ratio — passes even the old `<= 3` cap), `0` wrong-answer reasoning regressions, `0` format breaks.
-    - **Clean Preservation (`v2_greedy_nothink`, `N=32`) — 100% PASSED (even under strict `p50c`/R6 caps):** PPL **`0.9957×`** (improved below `1.0×`), accuracy **`71.88% -> 78.12%` (`+6.25 pp`, `+4/-2`, fewer flips than `p50c`'s `3`)**, usability **`30/32 -> 29/32` (`1` raw regression, beating `p50c`'s `2`)**.
-  - **WP08/WP09 Strict Confirmation-Bound Validated Export & Compact Exact-Patch Distribution (implemented & offline-verified):** added pure-Python [export.py](src/llm_loop_fix/export.py) (`export_validated_repair`, `apply_validated_patch`, `validate_wp07_confirmation_report`), wired `manifest.export_validated_checkpoint`, CLI `export-validated` / `apply-validated-patch`, compact WP09 Drive-sync allowlist in `cloud.py`, and auto-export hook in `scripts/run_native_gpu.sh` (verified on multi-shard BF16 + MTP fixtures and real Round 9 provenance chain).
-- **Active state:** WP05–WP07 empirical confirmation (`outcome: confirmed`) and WP08/WP09 strict-provenance validated checkpoint & compact exact-patch export are complete (`CLI run` remains disabled). Active next direction: **WP10/WP11 speedup & quantization screening (early-stop looping rollouts, `causal_conv1d`/`flash-linear-attention`, FP8/W4A16 screening with BF16 surgical edits) + sparse MoE generalization (e.g., Qwen 35B-A3B / Qwen 4)**.
+  [wp07-round8-live-l4-evidence-20261212.json][r8-evidence],
+  [wp07-round9-live-l4-evidence-20261212.json][r9-evidence], and
+  [wp07-round10-live-a100-evidence-20261214.json][r10-evidence]):**
+  - **WP00–WP07 Rounds 1–9 (`Qwen/Qwen3.5-0.8B` MIT GSM8K):** baseline CI/containers, exact WP01 BF16 replay, WP02a pilot (`+40.625 pp`), `7/7` consecutive WP06 norm-matched causal-control passes (R1–R8, up to `+40.62 pp`), `p50c` `v2_greedy_nothink` clean calibration, and **Round 9 FIRST WP07 CONFIRMED PASS** on `NVIDIA L4` (`+25.00 pp`, `p=0.000244`, `+23/-3` usable, `0.9957×` clean PPL, `+6.25 pp` clean acc, `1` raw usable reg; `2.68 h`).
+  - **WP07 + WP09 + WP10 Round 10 (`qwen35_0.8b_runs_r10_wp10`, `NVIDIA A100-SXM4-80GB`, `8` arms / `35.5 min` (`2,129 s`), `EARLY_STOP_LOOP=True` + `auto_fp8` W8A16 FP8-Marlin screening with strict-BF16 confirmation & clean preservation) — SECOND CONSECUTIVE WP07 CONFIRMED PASS + FIRST LIVE WP09 EXACT-PATCH EXPORT:**
+    - Localized `#1 L23.mlp.down_proj` + `#2 L19.mlp.down_proj` (`64` cols/matrix); selected `targeted_a4` (`alpha=4.0`, dev `+18.75 pp`, `21.88% -> 40.62%`, `+7/-1`, PPL `1.0599×`). `EARLY_STOP_LOOP` aborted `48/50` looping diag rollouts and `24/25` dev base rollouts, cutting dev base time to `170.1 s` (`2.8 min`).
+    - **WP07 `N=32` Held-Out Confirmation (`084eb93c...`, strict BF16, `240` prior items excluded -> `272` total spent, `disjoint_verified=true`) — PASSED:** **`7.81% (5/64) -> 26.56% (17/64)` (`+18.75 pp`, `+14/-2`, `95% CI=[+0.0521, +0.3229]`, `p=0.0051`, usability `+15/-2`)**.
+    - **Clean Preservation (`v2_greedy_nothink`, `N=32`, strict BF16) — PASSED:** PPL **`1.0599×`**, accuracy **`71.88% -> 75.00%` (`+3.12 pp`, `+5/-4`)**, usability **`29/32 -> 32/32` (`100%` usable, `0` regressions)**.
+    - **WP09 Live Validated Patch Export:** auto-exported & Drive-synced `validated_patch/patch_slices.safetensors` (**`257.7 KiB`**, `131,072` BF16 elements = `0.016%` of model, `manifest_sha256=d1f01e22...`, `slices_file_sha256=77699f00...`).
+  - **WP10 Speedups, Multi-GPU, Sparse MoE, & Multi-Model Presets (implemented & CI-verified through `3b7586f`):** added early-stop looping rollouts, `auto_fp8` (Ada/Hopper/Blackwell native FP8 + Ampere `sm_80`/`sm_86` W8A16 FP8-Marlin), `tensor_parallel_size`, opt-in Qwen3.5 MTP speculative decoding, Sparse MoE residual-writer support (`moe.py`, 2D `shared_expert`, routing-weighted unfused experts), latest-per-size Qwen presets (`Qwen3.5` 0.8B/2B/4B/9B, `Qwen3.8-27B`, `Qwen3.6-35B-A3B`, `Qwen4-35B-A3B`), generic `stage-model`, dynamic model-scaled `ProbeCaptureBudget`, and hardlinked untouched multi-shard trial checkpoints.
+  - **`Qwen/Qwen3.8-27B` Diagnostic Probe (`qwen38_27b_runs_r1`, `A100-SXM4-80GB`, W8A16 FP8-Marlin, `372.5 s` / `125.9 tok/s`):** scored **`95.31%` (`61/64`)** on MIT GSM8K with **`0/64` cap hits** and only `1/64` brief non-fatal repetition — demonstrating GSM8K is too easy for frontier 27B+ models (harder open-licensed math/reasoning benchmark needed for 27B/35B MoE loop repair; smaller Qwen3.5-2B/4B remain viable on GSM8K).
+- **Active state:** WP05–WP07 empirical confirmation (`2/2` recent `outcome: confirmed`), WP08/WP09 live compact exact-patch export, and WP10 speedups + Sparse MoE + multi-model presets are complete (`CLI run` remains disabled). Active next direction: **multi-size generalization on GSM8K (`Qwen3.5-2B` / `Qwen3.5-4B`) + adding a harder permissively licensed math/reasoning benchmark for `Qwen3.8-27B` and Sparse MoE (`Qwen3.6-35B-A3B` / `Qwen4-35B-A3B`)**.
   The [advisory pilot][harness-pilot] remains fixture-tested only;
   instruction-level controls still apply.
 - **Decoupled external blockers:** MATH-500 (**WP02b**) and IFEval (**WP02c**)
@@ -297,6 +298,7 @@ force-push. A blocked push does not invalidate local work or authorize expansion
 [r7-evidence]: docs/wp07-round7-live-l4-evidence-20261212.json
 [r8-evidence]: docs/wp07-round8-live-l4-evidence-20261212.json
 [r9-evidence]: docs/wp07-round9-live-l4-evidence-20261212.json
+[r10-evidence]: docs/wp07-round10-live-a100-evidence-20261214.json
 [harness-pilot]: docs/PLAN.md#outcome-checkpoint-hook-pilot
 [review]: docs/REVIEW.md
 [deep-review]: docs/REVIEW.md#10-deep-project-and-architecture-review-2026-12-04
