@@ -35,6 +35,9 @@ PINNED_GSM8K_UPSTREAM_REPO = "openai/grade-school-math"
 PINNED_GSM8K_UPSTREAM_COMMIT = "3101c7d5072418e28b9008a6636bde82a006892c"
 GSM8K_SPLIT_EXPECTED_ROWS: dict[str, int] = {"test": 1319, "train": 7473}
 DEFAULT_FULL_GSM8K_TEST_ITEMS = 1319
+MIT_DEEPMATH_HF_REPO = "zwhe99/DeepMath-103K"
+MIT_DEEPMATH_HF_REVISION = "d5c865cdfbd4244cfeeec669bc7c7173a552a8f8"
+MIT_DEEPMATH_TOTAL_SHARDS = 10
 _MAX_EXPORT_BYTES = 32 * 1048576
 _MAX_JSON_RECEIPT_BYTES = 16 * 1048576
 _NGC_IMAGE_RE = re.compile(r"^nvcr\.io/nvidia/vllm@sha256:[0-9a-f]{64}$")
@@ -397,6 +400,253 @@ def export_mit_gsm8k_jsonl(
         source_ref=source_ref,
         source_revision=source_revision,
         license_id="MIT",
+        row_count=len(cleaned),
+        source_sha256=source_sha,
+        output_jsonl=str(out_path),
+        output_jsonl_sha256=out_sha,
+        from_cache=False,
+    )
+    _write_atomic_bytes(rec_path, _canonical_json_bytes(receipt.to_dict()))
+    return receipt
+
+
+def _sha256_file(path: Path) -> str:
+    """Compute streaming SHA-256 hex digest of a regular non-symlink file."""
+    if path.is_symlink():
+        raise ValueError(f"Expected a regular non-symlink file: {path}")
+    fd = os.open(os.fspath(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Expected a regular file: {path}")
+        digest = hashlib.sha256()
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            while True:
+                chunk = stream.read(1048576)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        return digest.hexdigest()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _read_deepmath_parquet_rows(parquet_path: Path) -> list[dict[str, Any]]:
+    try:
+        import pyarrow.parquet as pq
+    except ImportError as exc:
+        raise ImportError(
+            "Reading a DeepMath-103K .parquet shard requires pyarrow (available on Colab/NGC); "
+            "alternatively supply a pre-exported --local-source .jsonl file"
+        ) from exc
+    schema_names = set(pq.read_schema(os.fspath(parquet_path)).names)
+    want_cols = [c for c in ("question", "final_answer", "difficulty", "topic") if c in schema_names]
+    if "question" not in want_cols or "final_answer" not in want_cols:
+        raise ValueError(
+            f"DeepMath parquet {parquet_path} must contain 'question' and 'final_answer' columns (found {sorted(schema_names)})"
+        )
+    table = pq.read_table(os.fspath(parquet_path), columns=want_cols)
+    return table.to_pylist()
+
+
+def _parse_and_filter_deepmath_rows(
+    rows: list[dict[str, Any]],
+    *,
+    min_difficulty: float | None = None,
+    max_difficulty: float | None = None,
+) -> list[dict[str, Any]]:
+    if not rows:
+        raise ValueError("DeepMath-103K export source contains zero rows")
+    cleaned: list[dict[str, Any]] = []
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise ValueError(f"DeepMath row {idx} must be an object")
+        question = row.get("question")
+        final_answer = row.get("final_answer")
+        if type(question) is not str or not question.strip():
+            continue
+        if type(final_answer) is not str or not final_answer.strip():
+            continue
+        # Guard against oversized prompts exceeding EvaluationItem/chat-template bounds.
+        if len(question.encode("utf-8")) > 32768 or len(final_answer.encode("utf-8")) > 2048:
+            continue
+        raw_diff = row.get("difficulty")
+        difficulty: float | None = None
+        if raw_diff is not None and not isinstance(raw_diff, bool):
+            try:
+                val = float(raw_diff)
+                if math.isfinite(val):
+                    difficulty = val
+            except (TypeError, ValueError):
+                difficulty = None
+        if min_difficulty is not None and (difficulty is None or difficulty < min_difficulty):
+            continue
+        if max_difficulty is not None and (difficulty is None or difficulty > max_difficulty):
+            continue
+        topic = row.get("topic")
+        entry: dict[str, Any] = {
+            "question": question,
+            "final_answer": final_answer.strip(),
+        }
+        if difficulty is not None:
+            entry["difficulty"] = difficulty
+        if isinstance(topic, str) and topic.strip():
+            entry["topic"] = topic.strip()
+        cleaned.append(entry)
+    if not cleaned:
+        raise ValueError(
+            f"DeepMath-103K filter yielded zero usable rows (min_difficulty={min_difficulty}, max_difficulty={max_difficulty})"
+        )
+    return cleaned
+
+
+@dataclass(frozen=True)
+class DeepMathExportReceipt:
+    """Provenance receipt for a verified local MIT DeepMath-103K JSONL export."""
+
+    split: str
+    source_kind: str
+    source_ref: str
+    source_revision: str
+    license_id: str
+    shard_count: int
+    min_difficulty: float | None
+    max_difficulty: float | None
+    row_count: int
+    source_sha256: str
+    output_jsonl: str
+    output_jsonl_sha256: str
+    from_cache: bool
+    schema_version: int = 1
+    record_type: str = "mit_deepmath_export_receipt"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def export_mit_deepmath_jsonl(
+    output_jsonl: str | Path,
+    *,
+    local_source: str | Path | None = None,
+    shard_count: int = 1,
+    min_difficulty: float | None = 5.0,
+    max_difficulty: float | None = 9.5,
+    receipt_path: str | Path | None = None,
+    fetch_shard_fn: Callable[[int], Path] | None = None,
+) -> DeepMathExportReceipt:
+    """Export and verify canonical MIT DeepMath-103K JSONL filtered by difficulty band."""
+    if type(shard_count) is not int or not 1 <= shard_count <= MIT_DEEPMATH_TOTAL_SHARDS:
+        raise ValueError(f"shard_count must be an integer between 1 and {MIT_DEEPMATH_TOTAL_SHARDS}")
+    for label, val in (("min_difficulty", min_difficulty), ("max_difficulty", max_difficulty)):
+        if val is not None:
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                raise ValueError(f"{label} must be None or a finite number")
+    if min_difficulty is not None and max_difficulty is not None and float(min_difficulty) > float(max_difficulty):
+        raise ValueError("min_difficulty must not exceed max_difficulty")
+    min_d = float(min_difficulty) if min_difficulty is not None else None
+    max_d = float(max_difficulty) if max_difficulty is not None else None
+
+    out_path = Path(output_jsonl)
+    if out_path.is_symlink():
+        raise ValueError(f"Refusing to write to symlinked export path: {out_path}")
+    rec_path = (
+        Path(receipt_path)
+        if receipt_path is not None
+        else out_path.with_name(f"{out_path.stem}.export_receipt.json")
+    )
+    if rec_path.is_symlink():
+        raise ValueError(f"Refusing to write to symlinked receipt path: {rec_path}")
+
+    # Idempotent cache reuse if existing JSONL + receipt match exact filter & digest.
+    if out_path.is_file() and rec_path.is_file():
+        try:
+            existing = _read_json_object(rec_path)
+            if (
+                existing.get("record_type") == "mit_deepmath_export_receipt"
+                and existing.get("license_id") == "MIT"
+                and existing.get("split") == "train"
+                and existing.get("shard_count") == shard_count
+                and existing.get("min_difficulty") == min_d
+                and existing.get("max_difficulty") == max_d
+                and _sha256_file(out_path) == existing.get("output_jsonl_sha256")
+            ):
+                return DeepMathExportReceipt(
+                    split="train",
+                    source_kind=str(existing["source_kind"]),
+                    source_ref=str(existing["source_ref"]),
+                    source_revision=str(existing["source_revision"]),
+                    license_id="MIT",
+                    shard_count=shard_count,
+                    min_difficulty=min_d,
+                    max_difficulty=max_d,
+                    row_count=int(existing["row_count"]),
+                    source_sha256=str(existing["source_sha256"]),
+                    output_jsonl=str(out_path),
+                    output_jsonl_sha256=str(existing["output_jsonl_sha256"]),
+                    from_cache=True,
+                )
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+
+    raw_rows: list[dict[str, Any]] = []
+    source_hasher = hashlib.sha256()
+    if local_source is not None:
+        src_path = Path(local_source)
+        if src_path.is_symlink() or not src_path.is_file():
+            raise ValueError(f"local_source must be a regular non-symlink file: {src_path}")
+        source_sha = _sha256_file(src_path)
+        if src_path.suffix.lower() == ".parquet":
+            raw_rows = _read_deepmath_parquet_rows(src_path)
+            source_kind = "local_parquet"
+        else:
+            raw_rows = _parse_jsonl_bytes(src_path.read_bytes())
+            source_kind = "local_jsonl"
+        source_ref = str(src_path)
+        source_revision = MIT_DEEPMATH_HF_REVISION
+    else:
+        for shard_idx in range(shard_count):
+            if fetch_shard_fn is not None:
+                shard_path = Path(fetch_shard_fn(shard_idx))
+            else:
+                from huggingface_hub import hf_hub_download
+
+                fname = f"data/train-{shard_idx:05d}-of-{MIT_DEEPMATH_TOTAL_SHARDS:05d}.parquet"
+                shard_path = Path(
+                    hf_hub_download(
+                        repo_id=MIT_DEEPMATH_HF_REPO,
+                        repo_type="dataset",
+                        revision=MIT_DEEPMATH_HF_REVISION,
+                        filename=fname,
+                    )
+                )
+            resolved_shard = shard_path.resolve()
+            source_hasher.update(_sha256_file(resolved_shard).encode("ascii"))
+            raw_rows.extend(_read_deepmath_parquet_rows(resolved_shard))
+        source_sha = source_hasher.hexdigest()
+        source_kind = "hf_parquet"
+        source_ref = f"{MIT_DEEPMATH_HF_REPO}:data/train-00000..{shard_count - 1:05d}-of-{MIT_DEEPMATH_TOTAL_SHARDS:05d}.parquet"
+        source_revision = MIT_DEEPMATH_HF_REVISION
+
+    cleaned = _parse_and_filter_deepmath_rows(raw_rows, min_difficulty=min_d, max_difficulty=max_d)
+    canonical_lines = [
+        json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        for row in cleaned
+    ]
+    out_bytes = ("\n".join(canonical_lines) + "\n").encode("utf-8")
+    out_sha = hashlib.sha256(out_bytes).hexdigest()
+    _write_atomic_bytes(out_path, out_bytes)
+
+    receipt = DeepMathExportReceipt(
+        split="train",
+        source_kind=source_kind,
+        source_ref=source_ref,
+        source_revision=source_revision,
+        license_id="MIT",
+        shard_count=shard_count,
+        min_difficulty=min_d,
+        max_difficulty=max_d,
         row_count=len(cleaned),
         source_sha256=source_sha,
         output_jsonl=str(out_path),

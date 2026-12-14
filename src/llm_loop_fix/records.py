@@ -707,7 +707,7 @@ def pair_generation_records(
 @dataclass(frozen=True)
 class EvaluationProfile:
     track: Literal["source_reproduction", "validated_repair"]
-    task: Literal["math500", "gsm8k", "ifeval"]
+    task: Literal["math500", "gsm8k", "ifeval", "deepmath"]
     model_repo: str
     model_revision: str
     tokenizer_repo: str
@@ -740,7 +740,7 @@ class EvaluationProfile:
     def __post_init__(self) -> None:
         if self.track not in ("source_reproduction", "validated_repair"):
             raise ValueError("unknown evaluation track")
-        if self.task not in ("math500", "gsm8k", "ifeval"):
+        if self.task not in ("math500", "gsm8k", "ifeval", "deepmath"):
             raise ValueError("unknown evaluation task")
         for name in ("model_repo", "tokenizer_repo", "backend", "backend_version",
                      "grader", "grader_version", "dtype", "seed_policy", "prompt_template", "extraction_version"):
@@ -777,6 +777,8 @@ class EvaluationProfile:
         for stop in self.stop_sequences:
             _required_text(stop, "stop sequence")
         if self.track == "source_reproduction":
+            if self.task == "deepmath":
+                raise ValueError("deepmath is not a frozen source_reproduction task")
             if (self.model_repo, self.model_revision, self.tokenizer_repo, self.tokenizer_revision) != (
                 SOURCE_MODEL_REPO, SOURCE_MODEL_REVISION, SOURCE_MODEL_REPO, SOURCE_MODEL_REVISION
             ):

@@ -49,12 +49,19 @@ from .discovery import (
     write_wp07_budget_contract,
 )
 from .pilot import (
+    export_mit_deepmath_jsonl,
     export_mit_gsm8k_jsonl,
     read_pinned_ngc_image,
     summarize_wp02a_pilot,
     write_wp02a_budget_contract,
 )
-from .prepare import CLEAN_CORPUS_PROFILES, prepare_clean_corpus, prepare_gsm8k_pilot, prepare_gsm8k_train_splits
+from .prepare import (
+    CLEAN_CORPUS_PROFILES,
+    prepare_clean_corpus,
+    prepare_deepmath_train_splits,
+    prepare_gsm8k_pilot,
+    prepare_gsm8k_train_splits,
+)
 from .report import build_paired_comparison_report
 from .runner import (
     EarlyStopLoopConfig,
@@ -365,6 +372,52 @@ def main() -> None:
     exp_gsm.add_argument("--expected-source-sha256", help="Optional exact lowercase SHA-256 of the raw source payload")
     exp_gsm.add_argument("--expected-output-sha256", help="Optional exact lowercase SHA-256 of the canonical output JSONL")
     exp_gsm.add_argument("--receipt-out", help="Optional output path for the export provenance receipt JSON")
+
+    exp_dm = subparsers.add_parser(
+        "export-deepmath",
+        help="Export and SHA-256-verify canonical MIT DeepMath-103K JSONL filtered by difficulty band",
+    )
+    exp_dm.add_argument("--output-jsonl", required=True, help="Output canonical MIT DeepMath-103K JSONL path")
+    exp_dm.add_argument("--local-source", help="Optional pre-downloaded local .jsonl or .parquet path")
+    exp_dm.add_argument("--shard-count", type=int, default=1, help="Number of HF parquet shards (1..10, ~10.3k rows/shard)")
+    exp_dm.add_argument("--min-difficulty", type=float, default=5.0, help="Minimum DeepMath difficulty score (1.0..10.0; default 5.0)")
+    exp_dm.add_argument("--max-difficulty", type=float, default=9.5, help="Maximum DeepMath difficulty score (1.0..10.0; default 9.5)")
+    exp_dm.add_argument("--receipt-out", help="Optional output path for the export provenance receipt JSON")
+
+    prep_dm = subparsers.add_parser(
+        "prepare-deepmath",
+        help="Freeze deterministic disjoint MIT DeepMath-103K train-split manifests and prompt contexts",
+    )
+    prep_dm.add_argument("--input-jsonl", required=True, help="Path to local MIT DeepMath-103K JSONL file")
+    prep_dm.add_argument("--output-dir", required=True, help="Directory to write pinned run.json, prompts.json, and splits_receipt.json")
+    prep_dm.add_argument("--tokenizer", required=True, help="Path to local HuggingFace tokenizer/checkpoint directory")
+    prep_dm.add_argument("--diagnostic-count", type=int, default=32)
+    prep_dm.add_argument("--development-count", type=int, default=16)
+    prep_dm.add_argument("--confirmation-count", type=int, default=32)
+    prep_dm.add_argument("--samples-per-item", type=int, default=2)
+    prep_dm.add_argument("--seed", type=int, default=0)
+    prep_dm.add_argument("--min-difficulty", type=float, help="Optional minimum difficulty filter")
+    prep_dm.add_argument("--max-difficulty", type=float, help="Optional maximum difficulty filter")
+    prep_dm.add_argument("--backend", choices=("vllm", "transformers"), default="vllm")
+    prep_dm.add_argument("--backend-version", default="0.20.1+7124b12a.nv26.5.50625635")
+    prep_dm.add_argument("--dtype", default="bfloat16")
+    prep_dm.add_argument("--max-new-tokens", type=int, default=32768)
+    prep_dm.add_argument("--max-model-len", type=int, default=34816)
+    prep_dm.add_argument("--model-repo", default=SOURCE_MODEL_REPO)
+    prep_dm.add_argument("--model-revision", default=SOURCE_MODEL_REVISION)
+    prep_dm.add_argument("--dependency-lock-sha256", default="0" * 64)
+    prep_dm.add_argument("--git-commit", default="0" * 40)
+    prep_dm.add_argument("--expected-chat-template-sha256", default=SOURCE_CHAT_TEMPLATE_SHA256)
+    prep_dm.add_argument("--allow-unpinned-chat-template", action="store_true")
+    prep_dm.add_argument(
+        "--expected-eos-token-ids",
+        default="auto",
+        help="Comma-separated expected EOS token IDs or 'auto' to detect from --tokenizer",
+    )
+    prep_dm.add_argument("--quarantined-prompt-sha256", action="append", default=[])
+    prep_dm.add_argument("--quarantined-normalized-prompt-sha256", action="append", default=[])
+    prep_dm.add_argument("--exclude-run-manifest", action="append", default=[])
+    prep_dm.add_argument("--exclude-item-id", action="append", default=[])
 
     bud = subparsers.add_parser(
         "write-pilot-budget",
@@ -1130,6 +1183,57 @@ def main() -> None:
                 expected_source_sha256=args.expected_source_sha256,
                 expected_output_sha256=args.expected_output_sha256,
                 receipt_path=args.receipt_out,
+            )
+            print(json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "export-deepmath":
+        try:
+            receipt = export_mit_deepmath_jsonl(
+                args.output_jsonl,
+                local_source=args.local_source,
+                shard_count=args.shard_count,
+                min_difficulty=args.min_difficulty,
+                max_difficulty=args.max_difficulty,
+                receipt_path=args.receipt_out,
+            )
+            print(json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "prepare-deepmath":
+        try:
+            eos_ids = _resolve_eos_ids(args.expected_eos_token_ids, args.tokenizer)
+            receipt = prepare_deepmath_train_splits(
+                args.input_jsonl,
+                args.output_dir,
+                diagnostic_count=args.diagnostic_count,
+                development_count=args.development_count,
+                confirmation_count=args.confirmation_count,
+                tokenizer_path=args.tokenizer,
+                model_repo=args.model_repo,
+                model_revision=args.model_revision,
+                seed=args.seed,
+                samples_per_item=args.samples_per_item,
+                min_difficulty=args.min_difficulty,
+                max_difficulty=args.max_difficulty,
+                backend=args.backend,
+                backend_version=args.backend_version,
+                dtype=args.dtype,
+                max_new_tokens=args.max_new_tokens,
+                max_model_len=args.max_model_len,
+                dependency_lock_sha256=args.dependency_lock_sha256,
+                git_commit=args.git_commit,
+                chat_template_sha256=args.expected_chat_template_sha256,
+                allow_unpinned_chat_template=args.allow_unpinned_chat_template,
+                eos_token_ids=eos_ids,
+                quarantined_prompt_sha256=tuple(args.quarantined_prompt_sha256),
+                quarantined_normalized_prompt_sha256=tuple(args.quarantined_normalized_prompt_sha256),
+                excluded_run_manifests=tuple(args.exclude_run_manifest),
+                excluded_item_ids=tuple(args.exclude_item_id),
             )
             print(json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
         except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:

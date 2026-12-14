@@ -17,6 +17,11 @@ BASE_MODEL_DIR=${BASE_MODEL_DIR:-}
 EDITED_MODEL_DIR=${EDITED_MODEL_DIR:-}
 LOCAL_GSM8K_SOURCE=${LOCAL_GSM8K_SOURCE:-}
 GSM8K_SOURCE_MODE=${GSM8K_SOURCE_MODE:-auto}
+DATASET_TASK=${DATASET_TASK:-gsm8k}
+LOCAL_DEEPMATH_SOURCE=${LOCAL_DEEPMATH_SOURCE:-}
+DEEPMATH_SHARD_COUNT=${DEEPMATH_SHARD_COUNT:-1}
+DEEPMATH_MIN_DIFFICULTY=${DEEPMATH_MIN_DIFFICULTY:-5.0}
+DEEPMATH_MAX_DIFFICULTY=${DEEPMATH_MAX_DIFFICULTY:-9.5}
 
 ITEM_COUNT=${ITEM_COUNT:-16}
 DIAG_COUNT=${DIAG_COUNT:-16}
@@ -83,6 +88,11 @@ Environment variables:
   BASE_MODEL_DIR            Local base checkpoint directory (required for pilot/discovery)
   EDITED_MODEL_DIR          Local WP01 replayed checkpoint (required for pilot)
   LOCAL_GSM8K_SOURCE        Optional pre-downloaded MIT GSM8K JSONL/Parquet file
+  DATASET_TASK              Discovery benchmark task: gsm8k (default, MIT openai/gsm8k) or deepmath (MIT zwhe99/DeepMath-103K)
+  LOCAL_DEEPMATH_SOURCE     Optional pre-downloaded MIT DeepMath-103K JSONL/Parquet file
+  DEEPMATH_SHARD_COUNT      Number of DeepMath-103K HF parquet shards to download (1..10, default: 1)
+  DEEPMATH_MIN_DIFFICULTY   Minimum DeepMath difficulty score (1.0..10.0, default: 5.0)
+  DEEPMATH_MAX_DIFFICULTY   Maximum DeepMath difficulty score (1.0..10.0, default: 9.5)
   ITEM_COUNT                Pilot item count (default: 16)
   DIAG_COUNT / DEV_COUNT / CONF_COUNT  Discovery train-split sizes (default: 16/16/16)
   SAMPLES_PER_ITEM          Samples per problem (default: 2)
@@ -869,7 +879,8 @@ discovery_splits_match() {
         "$DIAG_COUNT" "$DEV_COUNT" "$CONF_COUNT" "$SAMPLES_PER_ITEM" "$SEED" \
         "$EFFECTIVE_BACKEND" "$EFFECTIVE_BACKEND_VERSION" "$EFFECTIVE_DTYPE" \
         "$EFFECTIVE_MAX_NEW" "$EFFECTIVE_MAX_LEN" "$EXCLUDE_RUN_MANIFESTS" "$CLEAN_PROFILE" \
-        "${EFFECTIVE_MODEL_REPO:-}" "${EFFECTIVE_MODEL_REVISION:-}" <<'PY'
+        "${EFFECTIVE_MODEL_REPO:-}" "${EFFECTIVE_MODEL_REVISION:-}" \
+        "${DATASET_TASK:-gsm8k}" "${DEEPMATH_MIN_DIFFICULTY:-}" "${DEEPMATH_MAX_DIFFICULTY:-}" <<'PY'
 import hashlib
 import json
 from pathlib import Path
@@ -896,13 +907,28 @@ from llm_loop_fix.records import EvaluationRunIdentity
     model_repo,
     model_revision,
 ) = sys.argv[1:17]
+dataset_task = (sys.argv[17] if len(sys.argv) > 17 else "gsm8k").strip() or "gsm8k"
+dm_min_raw = (sys.argv[18] if len(sys.argv) > 18 else "").strip()
+dm_max_raw = (sys.argv[19] if len(sys.argv) > 19 else "").strip()
 try:
     splits_dir = Path(splits_dir_raw)
     clean_dir = Path(clean_dir_raw)
     srec = json.loads((splits_dir / "splits_receipt.json").read_text(encoding="utf-8"))
     crec = json.loads((clean_dir / "clean_corpus_receipt.json").read_text(encoding="utf-8"))
-    if srec.get("record_type") != "prepared_gsm8k_train_splits" or srec.get("disjoint_verified") is not True:
+    expected_srec_type = (
+        "prepared_deepmath_train_splits" if dataset_task == "deepmath" else "prepared_gsm8k_train_splits"
+    )
+    if srec.get("record_type") != expected_srec_type or srec.get("disjoint_verified") is not True:
         raise SystemExit(1)
+    if dataset_task == "deepmath":
+        if dm_min_raw:
+            rec_min = srec.get("min_difficulty")
+            if rec_min is None or abs(float(rec_min) - float(dm_min_raw)) > 1e-9:
+                raise SystemExit(1)
+        if dm_max_raw:
+            rec_max = srec.get("max_difficulty")
+            if rec_max is None or abs(float(rec_max) - float(dm_max_raw)) > 1e-9:
+                raise SystemExit(1)
     if crec.get("record_type") != "prepared_clean_corpus":
         raise SystemExit(1)
     if crec.get("clean_profile", "v1_thinking") != clean_profile:
@@ -950,7 +976,8 @@ try:
             raise SystemExit(1)
         p = ident.profile
         if (
-            (model_repo and p.model_repo != model_repo)
+            p.task != dataset_task
+            or (model_repo and p.model_repo != model_repo)
             or (model_revision and p.model_revision != model_revision)
             or p.backend != backend
             or p.backend_version != backend_version
@@ -1178,16 +1205,39 @@ stage_discovery() {
     local conf_dir="$RUN_DIR/confirm"
     local conf_clean_dir="$RUN_DIR/confirm_clean"
     local ppl_dir="$RUN_DIR/perplexity"
-    local gsm_jsonl="$data_dir/gsm8k_train.jsonl"
+    if [[ "$DATASET_TASK" != "gsm8k" && "$DATASET_TASK" != "deepmath" ]]; then
+        printf '[Native] Unsupported DATASET_TASK=%s (expected gsm8k or deepmath)\n' "$DATASET_TASK" >&2
+        exit 2
+    fi
+    local train_jsonl="$data_dir/gsm8k_train.jsonl"
     local export_rec="$data_dir/gsm8k_train.export_receipt.json"
     mkdir -p "$data_dir" "$splits_dir" "$clean_dir" "$ppl_dir"
 
-    local exp_args=(export-gsm8k --output-jsonl "$gsm_jsonl" --split train --source-mode "$GSM8K_SOURCE_MODE" --receipt-out "$export_rec")
-    if [[ -n "$LOCAL_GSM8K_SOURCE" ]]; then
-        exp_args+=(--local-source "$LOCAL_GSM8K_SOURCE")
+    if [[ "$DATASET_TASK" == "deepmath" ]]; then
+        train_jsonl="$data_dir/deepmath_train.jsonl"
+        export_rec="$data_dir/deepmath_train.export_receipt.json"
+        local exp_args=(
+            export-deepmath
+            --output-jsonl "$train_jsonl"
+            --shard-count "$DEEPMATH_SHARD_COUNT"
+            --min-difficulty "$DEEPMATH_MIN_DIFFICULTY"
+            --max-difficulty "$DEEPMATH_MAX_DIFFICULTY"
+            --receipt-out "$export_rec"
+        )
+        if [[ -n "$LOCAL_DEEPMATH_SOURCE" ]]; then
+            exp_args+=(--local-source "$LOCAL_DEEPMATH_SOURCE")
+        fi
+        printf '[Native] export-deepmath (shards=%s, difficulty=%s..%s) -> %s\n' \
+            "$DEEPMATH_SHARD_COUNT" "$DEEPMATH_MIN_DIFFICULTY" "$DEEPMATH_MAX_DIFFICULTY" "$train_jsonl"
+        run_cli "${exp_args[@]}" >/dev/null
+    else
+        local exp_args=(export-gsm8k --output-jsonl "$train_jsonl" --split train --source-mode "$GSM8K_SOURCE_MODE" --receipt-out "$export_rec")
+        if [[ -n "$LOCAL_GSM8K_SOURCE" ]]; then
+            exp_args+=(--local-source "$LOCAL_GSM8K_SOURCE")
+        fi
+        printf '[Native] export-gsm8k (split=train, source_mode=%s) -> %s\n' "$GSM8K_SOURCE_MODE" "$train_jsonl"
+        run_cli "${exp_args[@]}" >/dev/null
     fi
-    printf '[Native] export-gsm8k (split=train, source_mode=%s) -> %s\n' "$GSM8K_SOURCE_MODE" "$gsm_jsonl"
-    run_cli "${exp_args[@]}" >/dev/null
 
     resolve_model_identity
     if discovery_splits_match "$splits_dir" "$clean_dir"; then
@@ -1195,27 +1245,53 @@ stage_discovery() {
     else
         local git_commit
         git_commit=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || printf '%040d' 0)
-        local prep_args=(
-            prepare-gsm8k
-            --mode train-splits
-            --input-jsonl "$gsm_jsonl"
-            --output-dir "$splits_dir"
-            --tokenizer "$BASE_MODEL_DIR"
-            --model-repo "$EFFECTIVE_MODEL_REPO"
-            --model-revision "$EFFECTIVE_MODEL_REVISION"
-            --expected-eos-token-ids "$EFFECTIVE_EOS_IDS"
-            --diagnostic-count "$DIAG_COUNT"
-            --development-count "$DEV_COUNT"
-            --confirmation-count "$CONF_COUNT"
-            --samples-per-item "$SAMPLES_PER_ITEM"
-            --seed "$SEED"
-            --backend "$EFFECTIVE_BACKEND"
-            --backend-version "$EFFECTIVE_BACKEND_VERSION"
-            --dtype "$EFFECTIVE_DTYPE"
-            --max-new-tokens "$EFFECTIVE_MAX_NEW"
-            --max-model-len "$EFFECTIVE_MAX_LEN"
-            --git-commit "$git_commit"
-        )
+        local -a prep_args=()
+        if [[ "$DATASET_TASK" == "deepmath" ]]; then
+            prep_args=(
+                prepare-deepmath
+                --input-jsonl "$train_jsonl"
+                --output-dir "$splits_dir"
+                --tokenizer "$BASE_MODEL_DIR"
+                --model-repo "$EFFECTIVE_MODEL_REPO"
+                --model-revision "$EFFECTIVE_MODEL_REVISION"
+                --expected-eos-token-ids "$EFFECTIVE_EOS_IDS"
+                --diagnostic-count "$DIAG_COUNT"
+                --development-count "$DEV_COUNT"
+                --confirmation-count "$CONF_COUNT"
+                --samples-per-item "$SAMPLES_PER_ITEM"
+                --seed "$SEED"
+                --min-difficulty "$DEEPMATH_MIN_DIFFICULTY"
+                --max-difficulty "$DEEPMATH_MAX_DIFFICULTY"
+                --backend "$EFFECTIVE_BACKEND"
+                --backend-version "$EFFECTIVE_BACKEND_VERSION"
+                --dtype "$EFFECTIVE_DTYPE"
+                --max-new-tokens "$EFFECTIVE_MAX_NEW"
+                --max-model-len "$EFFECTIVE_MAX_LEN"
+                --git-commit "$git_commit"
+            )
+        else
+            prep_args=(
+                prepare-gsm8k
+                --mode train-splits
+                --input-jsonl "$train_jsonl"
+                --output-dir "$splits_dir"
+                --tokenizer "$BASE_MODEL_DIR"
+                --model-repo "$EFFECTIVE_MODEL_REPO"
+                --model-revision "$EFFECTIVE_MODEL_REVISION"
+                --expected-eos-token-ids "$EFFECTIVE_EOS_IDS"
+                --diagnostic-count "$DIAG_COUNT"
+                --development-count "$DEV_COUNT"
+                --confirmation-count "$CONF_COUNT"
+                --samples-per-item "$SAMPLES_PER_ITEM"
+                --seed "$SEED"
+                --backend "$EFFECTIVE_BACKEND"
+                --backend-version "$EFFECTIVE_BACKEND_VERSION"
+                --dtype "$EFFECTIVE_DTYPE"
+                --max-new-tokens "$EFFECTIVE_MAX_NEW"
+                --max-model-len "$EFFECTIVE_MAX_LEN"
+                --git-commit "$git_commit"
+            )
+        fi
         if [[ -n "$EXCLUDE_RUN_MANIFESTS" ]]; then
             local _old_ifs=$IFS
             local -a _excl_paths=()
@@ -1253,8 +1329,14 @@ stage_discovery() {
             prep_args+=(--allow-unpinned-chat-template)
             clean_args+=(--allow-unpinned-chat-template)
         fi
-        printf '[Native] prepare-gsm8k (model=%s, mode=train-splits, diag=%s, dev=%s, conf=%s, backend=%s@%s)\n' \
-            "$EFFECTIVE_MODEL_REPO" "$DIAG_COUNT" "$DEV_COUNT" "$CONF_COUNT" "$EFFECTIVE_BACKEND" "$EFFECTIVE_BACKEND_VERSION"
+        if [[ "$DATASET_TASK" == "deepmath" ]]; then
+            printf '[Native] prepare-deepmath (model=%s, difficulty=%s..%s, diag=%s, dev=%s, conf=%s, backend=%s@%s)\n' \
+                "$EFFECTIVE_MODEL_REPO" "$DEEPMATH_MIN_DIFFICULTY" "$DEEPMATH_MAX_DIFFICULTY" \
+                "$DIAG_COUNT" "$DEV_COUNT" "$CONF_COUNT" "$EFFECTIVE_BACKEND" "$EFFECTIVE_BACKEND_VERSION"
+        else
+            printf '[Native] prepare-gsm8k (model=%s, mode=train-splits, diag=%s, dev=%s, conf=%s, backend=%s@%s)\n' \
+                "$EFFECTIVE_MODEL_REPO" "$DIAG_COUNT" "$DEV_COUNT" "$CONF_COUNT" "$EFFECTIVE_BACKEND" "$EFFECTIVE_BACKEND_VERSION"
+        fi
         HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${prep_args[@]}" >/dev/null
         printf '[Native] prepare-clean-corpus (profile=%s) -> %s\n' "$CLEAN_PROFILE" "$clean_dir"
         HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${clean_args[@]}" >/dev/null
@@ -1263,12 +1345,17 @@ stage_discovery() {
     local splits_rec="$splits_dir/splits_receipt.json"
     local clean_rec="$clean_dir/clean_corpus_receipt.json"
     local budget_json="$RUN_DIR/wp07_budget_contract.json"
+    local exp_id="wp07-gsm8k-discovery"
+    if [[ "$DATASET_TASK" == "deepmath" ]]; then
+        exp_id="wp07-deepmath-discovery"
+    fi
     local bud_args=(
         write-discovery-budget
         --train-splits-receipt "$splits_rec"
         --clean-corpus-receipt "$clean_rec"
         --export-receipt "$export_rec"
         --output-json "$budget_json"
+        --experiment-id "$exp_id"
         --runtime-label "native:${MODE}:${EFFECTIVE_BACKEND}:${EFFECTIVE_BACKEND_VERSION}"
         --alphas "$ALPHAS"
         --top-k-matrices "$TOP_K_MATRICES"
