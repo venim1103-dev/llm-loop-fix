@@ -1070,12 +1070,18 @@ def export_apache_bigcodebench_jsonl(
         except (OSError, ValueError, KeyError, TypeError):
             pass
 
+    def _is_parquet_file(original_path: Path, resolved_path: Path) -> bool:
+        if original_path.suffix.lower() == ".parquet" or resolved_path.suffix.lower() == ".parquet":
+            return True
+        with resolved_path.open("rb") as fh:
+            return fh.read(4) == b"PAR1"
+
     if local_source is not None:
         src_path = Path(local_source)
         if src_path.is_symlink() or not src_path.is_file():
             raise ValueError(f"local_source must be a regular non-symlink file: {src_path}")
         source_sha = _sha256_file(src_path)
-        if src_path.suffix.lower() == ".parquet":
+        if _is_parquet_file(src_path, src_path):
             raw_rows = _read_bigcodebench_parquet_rows(src_path)
             source_kind = "local_parquet"
         else:
@@ -1099,7 +1105,7 @@ def export_apache_bigcodebench_jsonl(
             )
         resolved = downloaded.resolve()
         source_sha = _sha256_file(resolved)
-        if resolved.suffix.lower() == ".parquet":
+        if _is_parquet_file(downloaded, resolved):
             raw_rows = _read_bigcodebench_parquet_rows(resolved)
             source_kind = "hf_parquet"
         else:

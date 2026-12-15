@@ -531,3 +531,45 @@ def test_cli_export_bigcodebench_and_notebook_wiring(
     assert '"bigcodebench"' in joined
     assert "BIGCODEBENCH_LIBS_MODE" in joined
     assert "CODING_THINKING" in joined
+
+
+def test_export_bigcodebench_hf_symlinked_parquet_blob(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HF Hub caches parquet shards as symlinks to extensionless blob hashes; must still read as Parquet."""
+    import llm_loop_fix.pilot as pilot_mod
+
+    blob = tmp_path / "blobs" / ("a" * 64)
+    blob.parent.mkdir(parents=True)
+    blob.write_bytes(b"PAR1\x00\x00\x00\xff\xfeinvalid-utf8-parquet-body")
+    snap = tmp_path / "snapshots" / "rev" / "data" / "v0.1.4-00000-of-00001.parquet"
+    snap.parent.mkdir(parents=True)
+    snap.symlink_to(blob)
+
+    called_with: list[Path] = []
+
+    def _fake_read_parquet(path: Path) -> list[dict[str, object]]:
+        called_with.append(path)
+        return [
+            {
+                "task_id": "BigCodeBench/0",
+                "instruct_prompt": "Implement task_func(x) returning x + 1.",
+                "code_prompt": "def task_func(x):\n",
+                "test": "class T(unittest.TestCase):\n    def test_a(self): self.assertEqual(task_func(1), 2)\n",
+                "entry_point": "task_func",
+                "libs": ["math"],
+            }
+        ]
+
+    monkeypatch.setattr(pilot_mod, "_read_bigcodebench_parquet_rows", _fake_read_parquet)
+
+    out = tmp_path / "out.jsonl"
+    rec = export_apache_bigcodebench_jsonl(
+        out,
+        libs_mode="available",
+        fetch_file_fn=lambda: snap,
+    )
+    assert called_with == [blob.resolve()]
+    assert rec.source_kind == "hf_parquet"
+    assert rec.row_count == 1
