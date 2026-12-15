@@ -45,6 +45,7 @@ ONSET_WINDOW=${ONSET_WINDOW:-512}
 EXCLUDE_CAP_HIT_CLEAN=${EXCLUDE_CAP_HIT_CLEAN:-0}
 CONTROLS_SCOPE=${CONTROLS_SCOPE:-all_alphas}
 CLEAN_PROFILE=${CLEAN_PROFILE:-v1_thinking}
+MAX_DEV_REGRESSION_RATE=${MAX_DEV_REGRESSION_RATE:-0.05}
 MAX_DEV_USABILITY_REGRESSIONS=${MAX_DEV_USABILITY_REGRESSIONS:-0}
 MAX_CONF_USABILITY_REGRESSIONS=${MAX_CONF_USABILITY_REGRESSIONS:-0}
 MAX_CLEAN_CORRECTNESS_REGRESSIONS=${MAX_CLEAN_CORRECTNESS_REGRESSIONS:-0}
@@ -111,6 +112,7 @@ Environment variables:
   EXCLUDE_CAP_HIT_CLEAN     1 to exclude 32K cap-hit records from clean contrastive mean (default: 0)
   CONTROLS_SCOPE            Causal control evaluation scope: all_alphas (default) | selected_only | skip
   CLEAN_PROFILE             Clean-preservation decoding profile: v1_thinking (default) | v2_greedy_nothink
+  MAX_DEV_REGRESSION_RATE            Prospective development correctness regression rate cap in [0, 1] (default: 0.05)
   MAX_DEV_USABILITY_REGRESSIONS      Prospective development usability regression cap (default: 0)
   MAX_CONF_USABILITY_REGRESSIONS     Prospective confirmation usability regression cap (default: 0)
   MAX_CLEAN_CORRECTNESS_REGRESSIONS  Prospective clean correctness regression cap (default: 0)
@@ -206,6 +208,11 @@ case "$CLEAN_PROFILE" in
         exit 2
         ;;
 esac
+
+if ! [[ "$MAX_DEV_REGRESSION_RATE" =~ ^(0(\.[0-9]+)?|1(\.0+)?)$ ]]; then
+    printf 'ERROR: MAX_DEV_REGRESSION_RATE must be a finite number in [0, 1] (got %s)\n' "$MAX_DEV_REGRESSION_RATE" >&2
+    exit 2
+fi
 
 if ! [[ "$MAX_DEV_USABILITY_REGRESSIONS" =~ ^[0-9]+$ ]]; then
     printf 'ERROR: MAX_DEV_USABILITY_REGRESSIONS must be a nonnegative integer (got %s)\n' "$MAX_DEV_USABILITY_REGRESSIONS" >&2
@@ -1433,6 +1440,7 @@ stage_discovery() {
         --onset-window "$ONSET_WINDOW"
         --controls-scope "$CONTROLS_SCOPE"
         --clean-profile "$CLEAN_PROFILE"
+        --max-dev-correctness-regression-rate "$MAX_DEV_REGRESSION_RATE"
         --max-dev-usability-regressions "$MAX_DEV_USABILITY_REGRESSIONS"
         --max-confirmation-usability-regressions "$MAX_CONF_USABILITY_REGRESSIONS"
         --max-clean-correctness-regressions "$MAX_CLEAN_CORRECTNESS_REGRESSIONS"
@@ -1616,6 +1624,7 @@ PY
         --candidates-json "$dev_cands"
         --expected-prompt-contexts "$splits_dir/development/prompts.json"
         --expected-prompt-contexts-sha256 "$dev_prompts_sha"
+        --max-correctness-regression-rate "$MAX_DEV_REGRESSION_RATE"
         --max-usability-regressions "$MAX_DEV_USABILITY_REGRESSIONS"
         --envelope profile
         --output-json "$sel_json"

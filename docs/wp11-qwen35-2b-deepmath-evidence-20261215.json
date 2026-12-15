@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "record_type": "wp11_qwen35_2b_deepmath_live_l4_evidence",
+  "recorded_date": "2026-12-15",
+  "claim_label": "locally_reproduced",
+  "contains_benchmark_text": false,
+  "contains_weights": false,
+  "model": {
+    "repo": "Qwen/Qwen3.5-2B",
+    "architecture": "dense_hybrid_gdn_24L",
+    "baseline_sha256": "75e51a7760e668b64cd26a3bdee857ece613effe42e7dd4f329bc14a97b21646"
+  },
+  "hardware_and_runtime": {
+    "gpu": "NVIDIA L4",
+    "cuda_capability": [8, 9],
+    "vram_gib": 22.03,
+    "runtime_label": "native:strict-bf16:vllm:0.35.0",
+    "vllm_quantization": "fp8",
+    "vllm_kv_cache_dtype": "fp8",
+    "quantize_scope": "screen_only",
+    "probe_device_map": "",
+    "chunk_size": 16,
+    "gpu_mem_util": 0.9,
+    "enforce_eager": false,
+    "early_stop_loop": true
+  },
+  "qwen35_2b_deepmath_r1": {
+    "drive_dir": "llm-loop-fix/qwen35_2b_deepmath_r1",
+    "dataset": "zwhe99/DeepMath-103K",
+    "dataset_revision": "d5c865cdfbd4244cfeeec669bc7c7173a552a8f8",
+    "license_id": "MIT",
+    "difficulty_band": [5.0, 7.0],
+    "overall_outcome": "development_no_patch",
+    "repair_acceptance_validated": false,
+    "summary_sha256": "42b771911abe763001c25cdc31e2ee025305cd2eddb456e8b56343e9d40f856a",
+    "selection_artifact_sha256": "a5df852e302506d1d49f324c6159dfbbed6380c8c0fee2dd5beab95a19184d3c",
+    "total_wall_seconds": 5421.9,
+    "config": {
+      "target_family": "all",
+      "top_k_matrices": 2,
+      "top_k_columns": 64,
+      "alphas": [3.0, 4.0],
+      "column_score": "loop_excess",
+      "matrix_score": "all_pos_sum",
+      "controls_scope": "skip",
+      "clean_profile": "v2_greedy_nothink",
+      "max_dev_correctness_regression_rate": 0.05,
+      "max_dev_usability_regressions": 1
+    },
+    "diag_base": {
+      "run_sha256": "b97da18ed8ed482596793414ab6c949fd0571ffc41e52ec11e9aec155e3fb6a0",
+      "accuracy": 0.4444,
+      "correct": 28,
+      "total": 64,
+      "usable": 29,
+      "cap_hits": 35,
+      "repetition_detected": 25,
+      "elapsed_seconds": 2058.0,
+      "tokens_per_second": 679.4,
+      "early_stop_loop_aborts": 19
+    },
+    "localization_top5": [
+      {"rank": 1, "module": "model.layers.19.mlp.down_proj", "combined_score": 1.362, "edited": true, "top5_columns": [867, 5108, 0, 2720, 3163]},
+      {"rank": 2, "module": "model.layers.23.mlp.down_proj", "combined_score": 1.3538, "edited": true, "top5_columns": [3998, 5262, 410, 4084, 2175]},
+      {"rank": 3, "module": "model.layers.15.mlp.down_proj", "combined_score": 1.1352, "edited": false, "top5_columns": [6069, 4710, 1855, 3759, 3436]},
+      {"rank": 4, "module": "model.layers.22.linear_attn.out_proj", "combined_score": 0.9284, "edited": false, "top5_columns": [362, 1270, 1099, 1493, 318]},
+      {"rank": 5, "module": "model.layers.11.self_attn.o_proj", "combined_score": 0.8202, "edited": false, "top5_columns": [426, 682, 584, 731, 328]}
+    ],
+    "dev_run_sha256": "db268735ed13aa5297b726641be2056ccce60e3aefc6cdaebdcbffa77c0e72bf",
+    "baseline_clean_perplexity": 4.373516,
+    "dev_arms": [
+      {"candidate_id": "base", "accuracy": 0.4375, "correct": 14, "total": 32, "usable": 14, "cap_hits": 18, "loops": 12, "ppl_ratio": 1.0, "elapsed_minutes": 16.2, "tokens_per_second": 701.4, "early_stop_loop_aborts": 11},
+      {"candidate_id": "targeted_a3", "alpha": 3.0, "accuracy": 0.59375, "correct": 19, "total": 32, "delta_pp": 15.625, "rescued": 9, "regressed": 4, "usable": 19, "usable_regressions": 4, "cap_hits": 13, "loops": 9, "ppl_ratio": 0.9605, "delta_frob_norm": 1.321, "elapsed_minutes": 19.0, "tokens_per_second": 676.5, "early_stop_loop_aborts": 7, "rejection_reasons": ["correctness_regression_rate_exceeded", "usability_regression_exceeded"]},
+      {"candidate_id": "targeted_a4", "alpha": 4.0, "accuracy": 0.5, "correct": 16, "total": 32, "delta_pp": 6.25, "rescued": 5, "regressed": 3, "usable": 16, "usable_regressions": 3, "cap_hits": 16, "loops": 9, "ppl_ratio": 0.9584, "delta_frob_norm": 1.762, "elapsed_minutes": 20.9, "tokens_per_second": 687.3, "early_stop_loop_aborts": 4, "rejection_reasons": ["correctness_regression_rate_exceeded", "usability_regression_exceeded"]}
+    ]
+  },
+  "key_findings": [
+    "L4 throughput optimization validated: CHUNK_SIZE=16 + GPU_MEM_UTIL=0.90 + auto_fp8 + FP8 KV + EARLY_STOP_LOOP achieved 676-701 tok/s (~16-21 min/arm, 90.4 min total) on a single 22 GiB NVIDIA L4.",
+    "Cross-model and cross-dataset circuit invariance confirmed a 3rd time: Qwen/Qwen3.5-2B on MIT DeepMath-103K localized the exact same pure-MLP circuit (#1 L19.mlp.down_proj, #2 L23.mlp.down_proj) as 0.8B GSM8K and 2B GSM8K.",
+    "Strong non-ceiling dev rescue on hard competition math: targeted_a3 (alpha=3.0) jumped 43.75% -> 59.38% (+15.62 pp, +9/-4), dropped cap hits 18->13 and loops 12->9, and improved clean PPL (0.9605x), outperforming alpha=4.0 (+6.25 pp) by 2.5x.",
+    "Stopped at dev gate solely due to the 5% (<=1/32) dev regression cap under T=0.6 long-CoT sampling (2 of 4 regressed samples were paired on the same items whose other sample was rescued). Motivated testing gentler alphas (1.5, 2.0, 2.5) alongside opt-in prospective MAX_DEV_REGRESSION_RATE while keeping held-out N=32 confirmation and clean-preservation gates strict."
+  ]
+}

@@ -1779,6 +1779,8 @@ def test_v2_greedy_nothink_clean_profile_and_vllm_greedy_sampling(tmp_path: Path
             "loop_excess",
             "--clean-profile",
             "v2_greedy_nothink",
+            "--max-dev-correctness-regression-rate",
+            "0.15",
             "--max-dev-usability-regressions",
             "1",
             "--max-confirmation-usability-regressions",
@@ -1794,6 +1796,7 @@ def test_v2_greedy_nothink_clean_profile_and_vllm_greedy_sampling(tmp_path: Path
     cli.main()
     bud_payload = json.loads(capsys.readouterr().out)
     assert bud_payload["clean_profile"] == "v2_greedy_nothink"
+    assert bud_payload["max_dev_correctness_regression_rate"] == 0.15
     assert bud_payload["max_dev_usability_regressions"] == 1
     assert bud_payload["max_confirmation_usability_regressions"] == 3
     assert bud_payload["max_clean_correctness_regressions"] == 4
@@ -1819,6 +1822,7 @@ def test_v2_greedy_nothink_clean_profile_and_vllm_greedy_sampling(tmp_path: Path
         output_json_path=tmp_path / "summary_r4b.json",
     )
     assert summary["clean_profile"] == "v2_greedy_nothink"
+    assert summary["max_dev_correctness_regression_rate"] == 0.15
     assert summary["max_dev_usability_regressions"] == 1
     assert summary["max_confirmation_usability_regressions"] == 3
     assert summary["max_clean_correctness_regressions"] == 4
