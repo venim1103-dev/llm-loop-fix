@@ -11,7 +11,7 @@ import tempfile
 from typing import Any, Callable, Literal, Sequence
 import unicodedata
 
-from .evaluation import build_math_prompt
+from .evaluation import build_coding_prompt, build_math_prompt
 from .records import (
     BatchLimits,
     DatasetManifest,
@@ -37,6 +37,8 @@ MIT_DEEPMATH_SOURCE = "zwhe99/DeepMath-103K:train"
 MIT_DEEPMATH_REVISION = "d5c865cdfbd4244cfeeec669bc7c7173a552a8f8"
 APACHE_POLARIS_SOURCE = "POLARIS-Project/Polaris-Dataset-53K:train"
 APACHE_POLARIS_REVISION = "296f8e34132e63f4a1d70e0dcc8bddebb43f03e4"
+APACHE_BIGCODEBENCH_SOURCE = "bigcode/bigcodebench:v0.1.4"
+APACHE_BIGCODEBENCH_REVISION = "b74c0d0bf70d2c0bc459be537895cca163007f1a"
 
 
 def _validate_sha256(value: str, label: str) -> str:
@@ -213,6 +215,8 @@ def _format_item_prompt_for_profile(identity: EvaluationRunIdentity, item: Evalu
     profile = identity.profile
     if profile.task in ("math500", "gsm8k", "deepmath", "polaris") and profile.prompt_template == "math_qwen_boxed_v1" and not item.instructions:
         return build_math_prompt(item.prompt)
+    if profile.task == "bigcodebench" and profile.prompt_template == "coding_python_v1" and not item.instructions:
+        return build_coding_prompt(item.prompt)
     if profile.task == "ifeval" and profile.prompt_template == "ifeval_user_v1":
         return item.prompt
     raise ValueError(f"Unsupported task/prompt_template combination: {profile.task}/{profile.prompt_template}")
@@ -317,6 +321,7 @@ class PreparedTrainSplitsReceipt:
     max_difficulty: float | None = None
     min_pass_rate: int | None = None
     max_pass_rate: int | None = None
+    libs_mode: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -329,6 +334,8 @@ class PreparedTrainSplitsReceipt:
             payload.pop("min_pass_rate", None)
         if self.max_pass_rate is None:
             payload.pop("max_pass_rate", None)
+        if self.libs_mode is None:
+            payload.pop("libs_mode", None)
         return payload
 
 
@@ -1151,6 +1158,252 @@ def prepare_polaris_train_splits(
         record_type="prepared_polaris_train_splits",
         min_pass_rate=min_pass_rate,
         max_pass_rate=max_pass_rate,
+    )
+    _atomic_write_utf8(
+        out / "splits_receipt.json",
+        json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n",
+    )
+    return receipt
+
+
+def load_bigcodebench_jsonl(path: str | Path) -> tuple[dict[str, Any], ...]:
+    """Load and validate a local canonical Apache-2.0 BigCodeBench JSONL file."""
+    target = Path(path)
+    text = _read_regular_utf8_text(target, max_bytes=_MAX_DEEPMATH_INPUT_BYTES)
+    rows: list[dict[str, Any]] = []
+    for line_no, line in enumerate(_split_jsonl_lines(text), 1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parsed = json.loads(stripped, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+        if not isinstance(parsed, dict):
+            raise ValueError(f"BigCodeBench JSONL line {line_no} must be a JSON object")
+        task_id = parsed.get("task_id")
+        prompt = parsed.get("prompt")
+        test_code = parsed.get("test")
+        entry_point = parsed.get("entry_point") or "task_func"
+        code_prompt = parsed.get("code_prompt") or ""
+        if type(task_id) is not str or not task_id.strip():
+            raise ValueError(f"BigCodeBench JSONL line {line_no} is missing a nonempty string 'task_id'")
+        if type(prompt) is not str or not prompt.strip():
+            raise ValueError(f"BigCodeBench JSONL line {line_no} is missing a nonempty string 'prompt'")
+        if type(test_code) is not str or not test_code.strip():
+            raise ValueError(f"BigCodeBench JSONL line {line_no} is missing a nonempty string 'test'")
+        if type(code_prompt) is not str:
+            raise ValueError(f"BigCodeBench JSONL line {line_no} 'code_prompt' must be a string")
+        if type(entry_point) is not str or not entry_point.strip():
+            raise ValueError(f"BigCodeBench JSONL line {line_no} 'entry_point' must be a nonempty string")
+        rows.append(
+            {
+                "task_id": task_id.strip(),
+                "prompt": prompt.strip(),
+                "code_prompt": code_prompt,
+                "test": test_code,
+                "entry_point": entry_point.strip(),
+            }
+        )
+        if len(rows) > _MAX_GSM8K_ROWS:
+            raise ValueError(f"BigCodeBench JSONL exceeded {_MAX_GSM8K_ROWS} rows")
+    if not rows:
+        raise ValueError(f"BigCodeBench JSONL contains zero rows: {target}")
+    return tuple(rows)
+
+
+def prepare_bigcodebench_train_splits(
+    bigcodebench_jsonl: str | Path,
+    output_dir: str | Path,
+    *,
+    diagnostic_count: int = 32,
+    development_count: int = 16,
+    confirmation_count: int = 32,
+    tokenizer_path: str | Path | None = None,
+    render_prompt_fn: Callable[[str], tuple[tuple[int, ...], bool]] | None = None,
+    seed: int = 0,
+    samples_per_item: int = 2,
+    libs_mode: str = "available",
+    thinking: bool = True,
+    backend: str = "vllm",
+    backend_version: str = "0.20.1+7124b12a.nv26.5.50625635",
+    dtype: str = "bfloat16",
+    max_new_tokens: int = 32768,
+    max_model_len: int = 34816,
+    dependency_lock_sha256: str = "0" * 64,
+    git_commit: str = "0" * 40,
+    model_repo: str = SOURCE_MODEL_REPO,
+    model_revision: str = SOURCE_MODEL_REVISION,
+    chat_template_sha256: str = SOURCE_CHAT_TEMPLATE_SHA256,
+    allow_unpinned_chat_template: bool = False,
+    eos_token_ids: tuple[int, ...] = QWEN35_EXPECTED_EOS_TOKEN_IDS,
+    quarantined_prompt_sha256: Sequence[str] = (),
+    quarantined_normalized_prompt_sha256: Sequence[str] = (),
+    excluded_run_manifests: Sequence[str | Path] = (),
+    excluded_item_ids: Sequence[str] = (),
+) -> PreparedTrainSplitsReceipt:
+    """Deterministically partition Apache-2.0 BigCodeBench tasks into strictly disjoint role manifests."""
+    if type(seed) is not int or seed < 0:
+        raise ValueError("seed must be a nonnegative integer")
+    for name, count in (
+        ("diagnostic_count", diagnostic_count),
+        ("development_count", development_count),
+        ("confirmation_count", confirmation_count),
+    ):
+        if type(count) is not int or count < 1:
+            raise ValueError(f"{name} must be a positive integer")
+    if type(samples_per_item) is not int or not 1 <= samples_per_item <= 16:
+        raise ValueError("samples_per_item must be an integer between 1 and 16")
+    if type(thinking) is not bool:
+        raise ValueError("thinking must be a boolean")
+
+    _validate_sha256(dependency_lock_sha256, "dependency_lock_sha256")
+    _validate_sha256(chat_template_sha256, "chat_template_sha256")
+    _validate_git_commit(git_commit)
+    q_raw = set(_validate_quarantine_markers(quarantined_prompt_sha256, "quarantined_prompt_sha256"))
+    q_norm = set(_validate_quarantine_markers(quarantined_normalized_prompt_sha256, "quarantined_normalized_prompt_sha256"))
+    if type(excluded_item_ids) not in (tuple, list) or len(excluded_item_ids) > 10000:
+        raise ValueError("excluded_item_ids must be a bounded tuple/list of at most 10000 item IDs")
+    explicit_excluded_ids: set[str] = set()
+    for raw_id in excluded_item_ids:
+        if type(raw_id) is not str or not raw_id.strip():
+            raise ValueError("excluded_item_ids entries must be nonempty strings")
+        explicit_excluded_ids.add(raw_id.strip())
+    excluded_manifest_shas, manifest_excluded_ids, manifest_excluded_norm_digests = (
+        _extract_excluded_manifest_markers(excluded_run_manifests)
+    )
+    all_excluded_ids = explicit_excluded_ids | manifest_excluded_ids
+    if (tokenizer_path is None) == (render_prompt_fn is None):
+        raise ValueError("Provide exactly one of tokenizer_path or render_prompt_fn")
+
+    rows = load_bigcodebench_jsonl(bigcodebench_jsonl)
+    by_norm: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        prompt = row["prompt"]
+        _check_quarantine(prompt, q_raw, q_norm)
+        norm_q = _normalize_question(prompt)
+        if not norm_q or norm_q in by_norm:
+            continue
+        by_norm[norm_q] = row
+
+    eligible_norms: list[str] = []
+    excluded_count = 0
+    for norm_q in sorted(by_norm.keys()):
+        row = by_norm[norm_q]
+        norm_digest = hashlib.sha256(norm_q.encode("utf-8")).hexdigest()
+        item_id = f"bigcodebench-{norm_digest[:16]}"
+        if item_id in all_excluded_ids or row["task_id"] in all_excluded_ids or norm_digest in manifest_excluded_norm_digests:
+            excluded_count += 1
+            continue
+        eligible_norms.append(norm_q)
+
+    needed = diagnostic_count + development_count + confirmation_count
+    if len(eligible_norms) < needed:
+        raise ValueError(
+            f"BigCodeBench has only {len(eligible_norms)} eligible unique tasks after excluding {excluded_count} items; need {needed}"
+        )
+
+    ordered = sorted(
+        eligible_norms,
+        key=lambda norm_q: hashlib.sha256(f"bigcodebench-splits:seed={seed}:{norm_q}".encode("utf-8")).hexdigest(),
+    )
+    slices = {
+        "diagnostic": ordered[:diagnostic_count],
+        "development": ordered[diagnostic_count : diagnostic_count + development_count],
+        "confirmation": ordered[diagnostic_count + development_count : needed],
+    }
+
+    seen_norms: set[str] = set()
+    seen_ids: set[str] = set()
+    role_items: dict[str, tuple[EvaluationItem, ...]] = {}
+    for role, norm_list in slices.items():
+        items_for_role = []
+        for norm_q in norm_list:
+            if norm_q in seen_norms:
+                raise ValueError(f"Normalized prompt overlap detected while building {role} split")
+            seen_norms.add(norm_q)
+            row = by_norm[norm_q]
+            norm_digest = hashlib.sha256(norm_q.encode("utf-8")).hexdigest()
+            item_id = f"bigcodebench-{norm_digest[:16]}"
+            if item_id in all_excluded_ids or norm_digest in manifest_excluded_norm_digests:
+                raise ValueError(f"Excluded holdout item leaked into {role} split: {item_id}")
+            if item_id in seen_ids:
+                raise ValueError(f"Item ID collision detected while building {role} split: {item_id}")
+            seen_ids.add(item_id)
+            ref_json = json.dumps(
+                {
+                    "task_id": row["task_id"],
+                    "entry_point": row["entry_point"],
+                    "code_prompt": row["code_prompt"],
+                    "test": row["test"],
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+            items_for_role.append(
+                EvaluationItem(
+                    item_id,
+                    APACHE_BIGCODEBENCH_SOURCE,
+                    APACHE_BIGCODEBENCH_REVISION,
+                    role,
+                    row["prompt"],
+                    ref_json,
+                    evaluator_id="python-unittest",
+                    subject=row["task_id"],
+                )
+            )
+        role_items[role] = tuple(sorted(items_for_role, key=lambda it: it.item_id))
+
+    profile = EvaluationProfile(
+        track="validated_repair",
+        task="bigcodebench",
+        model_repo=model_repo,
+        model_revision=model_revision,
+        tokenizer_repo=model_repo,
+        tokenizer_revision=model_revision,
+        chat_template_sha256=chat_template_sha256,
+        backend=backend,
+        backend_version=backend_version,
+        dtype=dtype,
+        thinking=thinking,
+        presence_penalty=0.0,
+        max_new_tokens=max_new_tokens,
+        max_model_len=max_model_len,
+        grader="python-unittest",
+        grader_version="1.0",
+        prompt_template="coding_python_v1",
+        extraction_version="code-fenced-v1",
+        dependency_lock_sha256=dependency_lock_sha256,
+        eos_token_ids=eos_token_ids,
+        samples_per_item=samples_per_item,
+    )
+    renderer = (
+        render_prompt_fn
+        if render_prompt_fn is not None
+        else _build_local_tokenizer_renderer(
+            tokenizer_path,
+            expected_chat_template_sha256=None if allow_unpinned_chat_template else chat_template_sha256,
+            enable_thinking=thinking,
+        )
+    )
+
+    out = Path(output_dir)
+    artifacts: dict[str, PreparedRunArtifact] = {}
+    for role in ("diagnostic", "development", "confirmation"):
+        identity = EvaluationRunIdentity(DatasetManifest(role_items[role]), profile, git_commit)
+        artifacts[role] = _render_and_write_run_bundle(
+            identity, out / role, renderer, require_thinking_open=thinking
+        )
+
+    receipt = PreparedTrainSplitsReceipt(
+        mode="train-splits",
+        seed=seed,
+        source_rows_total=len(rows),
+        unique_rows_available=len(by_norm),
+        artifacts=artifacts,
+        disjoint_verified=True,
+        excluded_item_count=excluded_count,
+        excluded_manifest_sha256s=excluded_manifest_shas,
+        record_type="prepared_bigcodebench_train_splits",
+        libs_mode=libs_mode,
     )
     _atomic_write_utf8(
         out / "splits_receipt.json",

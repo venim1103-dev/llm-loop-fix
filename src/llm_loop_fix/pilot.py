@@ -7,7 +7,9 @@ locked CPU environment, CI, and bare Python hosts without modifying dependency l
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import ast
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -15,6 +17,7 @@ from pathlib import Path
 import re
 import ssl
 import stat
+import sys
 import tempfile
 from typing import Any, Callable, Literal
 import urllib.request
@@ -41,6 +44,10 @@ MIT_DEEPMATH_TOTAL_SHARDS = 10
 APACHE_POLARIS_HF_REPO = "POLARIS-Project/Polaris-Dataset-53K"
 APACHE_POLARIS_HF_REVISION = "296f8e34132e63f4a1d70e0dcc8bddebb43f03e4"
 APACHE_POLARIS_FILENAME = "polaris-data-53K.jsonl"
+APACHE_BIGCODEBENCH_HF_REPO = "bigcode/bigcodebench"
+APACHE_BIGCODEBENCH_HF_REVISION = "b74c0d0bf70d2c0bc459be537895cca163007f1a"
+APACHE_BIGCODEBENCH_FILENAME = "data/v0.1.4-00000-of-00001.parquet"
+BIGCODEBENCH_LIBS_MODES = ("available", "stdlib", "all")
 _MAX_EXPORT_BYTES = 32 * 1048576
 _MAX_POLARIS_EXPORT_BYTES = 64 * 1048576
 _MAX_JSON_RECEIPT_BYTES = 16 * 1048576
@@ -863,6 +870,260 @@ def export_apache_polaris_jsonl(
         license_id="Apache-2.0",
         min_pass_rate=min_pass_rate,
         max_pass_rate=max_pass_rate,
+        row_count=len(cleaned),
+        source_sha256=source_sha,
+        output_jsonl=str(out_path),
+        output_jsonl_sha256=out_sha,
+        from_cache=False,
+    )
+    _write_atomic_bytes(rec_path, _canonical_json_bytes(receipt.to_dict()))
+    return receipt
+
+
+def _read_bigcodebench_parquet_rows(path: Path) -> list[dict[str, Any]]:
+    try:
+        import pyarrow.parquet as pq
+    except ImportError as error:
+        raise ValueError(
+            "pyarrow is required to read BigCodeBench parquet shards (install pyarrow or pass a local JSONL)"
+        ) from error
+    table = pq.read_table(path)
+    return list(table.to_pylist())
+
+
+def _parse_bigcodebench_libs(raw_libs: Any) -> list[str]:
+    if raw_libs is None:
+        return []
+    if isinstance(raw_libs, (list, tuple)):
+        items = list(raw_libs)
+    elif isinstance(raw_libs, str):
+        text = raw_libs.strip()
+        if not text:
+            return []
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            try:
+                parsed = ast.literal_eval(text)
+            except (SyntaxError, ValueError):
+                return [part.strip() for part in text.split(",") if part.strip()]
+        if isinstance(parsed, (list, tuple)):
+            items = list(parsed)
+        else:
+            return []
+    else:
+        return []
+    return [str(x).strip() for x in items if isinstance(x, str) and x.strip()]
+
+
+def _bigcodebench_libs_allowed(
+    libs: list[str],
+    *,
+    libs_mode: Literal["available", "stdlib", "all"],
+    available_cache: dict[str, bool],
+) -> bool:
+    if libs_mode == "all":
+        return True
+    stdlib_names = getattr(sys, "stdlib_module_names", frozenset())
+    for lib in libs:
+        top = lib.split(".", 1)[0].strip()
+        if not top:
+            continue
+        if libs_mode == "stdlib":
+            if top not in stdlib_names:
+                return False
+        else:
+            if top in stdlib_names:
+                continue
+            cached = available_cache.get(top)
+            if cached is None:
+                try:
+                    cached = importlib.util.find_spec(top) is not None
+                except (ImportError, ValueError):
+                    cached = False
+                available_cache[top] = cached
+            if not cached:
+                return False
+    return True
+
+
+def _parse_and_filter_bigcodebench_rows(
+    rows: list[dict[str, Any]],
+    *,
+    libs_mode: Literal["available", "stdlib", "all"] = "available",
+) -> list[dict[str, Any]]:
+    if not rows:
+        raise ValueError("BigCodeBench export source contains zero rows")
+    cleaned: list[dict[str, Any]] = []
+    available_cache: dict[str, bool] = {}
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise ValueError(f"BigCodeBench row {idx} must be an object")
+        task_id = row.get("task_id")
+        prompt = row.get("instruct_prompt") or row.get("prompt") or row.get("complete_prompt")
+        code_prompt = row.get("code_prompt") or ""
+        test_code = row.get("test")
+        entry_point = row.get("entry_point") or "task_func"
+        if type(task_id) is not str or not task_id.strip():
+            continue
+        if type(prompt) is not str or not prompt.strip():
+            continue
+        if type(test_code) is not str or not test_code.strip():
+            continue
+        if type(code_prompt) is not str:
+            code_prompt = ""
+        if type(entry_point) is not str or not entry_point.strip():
+            entry_point = "task_func"
+        if len(prompt.encode("utf-8")) > 32768 or len(test_code.encode("utf-8")) > 32768:
+            continue
+        libs = _parse_bigcodebench_libs(row.get("libs"))
+        if not _bigcodebench_libs_allowed(libs, libs_mode=libs_mode, available_cache=available_cache):
+            continue
+        cleaned.append(
+            {
+                "task_id": task_id.strip(),
+                "prompt": prompt.strip(),
+                "code_prompt": code_prompt,
+                "test": test_code,
+                "entry_point": entry_point.strip(),
+                "libs": libs,
+            }
+        )
+    if not cleaned:
+        raise ValueError(f"BigCodeBench filter (libs_mode={libs_mode}) matched zero rows")
+    cleaned.sort(key=lambda r: r["task_id"])
+    return cleaned
+
+
+@dataclass(frozen=True)
+class BigCodeBenchExportReceipt:
+    """Provenance receipt for a canonicalized Apache-2.0 bigcode/bigcodebench JSONL export."""
+
+    split: str
+    source_kind: str
+    source_ref: str
+    source_revision: str
+    license_id: str
+    libs_mode: str
+    row_count: int
+    source_sha256: str
+    output_jsonl: str
+    output_jsonl_sha256: str
+    from_cache: bool
+    schema_version: int = 1
+    record_type: str = "apache_bigcodebench_export_receipt"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def export_apache_bigcodebench_jsonl(
+    output_jsonl: str | Path,
+    *,
+    local_source: str | Path | None = None,
+    libs_mode: Literal["available", "stdlib", "all"] = "available",
+    receipt_path: str | Path | None = None,
+    fetch_file_fn: Callable[[], Path] | None = None,
+) -> BigCodeBenchExportReceipt:
+    """Export and verify canonical Apache-2.0 BigCodeBench v0.1.4 JSONL filtered by library availability."""
+    if type(libs_mode) is not str or libs_mode not in BIGCODEBENCH_LIBS_MODES:
+        raise ValueError(f"libs_mode must be one of {BIGCODEBENCH_LIBS_MODES}")
+
+    out_path = Path(output_jsonl)
+    if out_path.is_symlink():
+        raise ValueError(f"Refusing to write to symlinked export path: {out_path}")
+    rec_path = (
+        Path(receipt_path)
+        if receipt_path is not None
+        else out_path.with_name(f"{out_path.stem}.export_receipt.json")
+    )
+    if rec_path.is_symlink():
+        raise ValueError(f"Refusing to write to symlinked receipt path: {rec_path}")
+
+    if out_path.is_file() and rec_path.is_file():
+        try:
+            existing = json.loads(
+                _read_regular_bytes(rec_path, _MAX_JSON_RECEIPT_BYTES).decode("utf-8"),
+                object_pairs_hook=_unique_object,
+                parse_constant=_reject_constant,
+            )
+            if (
+                isinstance(existing, dict)
+                and existing.get("record_type") == "apache_bigcodebench_export_receipt"
+                and existing.get("license_id") == "Apache-2.0"
+                and existing.get("libs_mode") == libs_mode
+                and _sha256_file(out_path) == existing.get("output_jsonl_sha256")
+            ):
+                return BigCodeBenchExportReceipt(
+                    split=str(existing["split"]),
+                    source_kind=str(existing["source_kind"]),
+                    source_ref=str(existing["source_ref"]),
+                    source_revision=str(existing["source_revision"]),
+                    license_id="Apache-2.0",
+                    libs_mode=libs_mode,
+                    row_count=int(existing["row_count"]),
+                    source_sha256=str(existing["source_sha256"]),
+                    output_jsonl=str(out_path),
+                    output_jsonl_sha256=str(existing["output_jsonl_sha256"]),
+                    from_cache=True,
+                )
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+
+    if local_source is not None:
+        src_path = Path(local_source)
+        if src_path.is_symlink() or not src_path.is_file():
+            raise ValueError(f"local_source must be a regular non-symlink file: {src_path}")
+        source_sha = _sha256_file(src_path)
+        if src_path.suffix.lower() == ".parquet":
+            raw_rows = _read_bigcodebench_parquet_rows(src_path)
+            source_kind = "local_parquet"
+        else:
+            raw_rows = _parse_jsonl_bytes(_read_regular_bytes(src_path, _MAX_POLARIS_EXPORT_BYTES))
+            source_kind = "local_jsonl"
+        source_ref = str(src_path)
+        source_revision = APACHE_BIGCODEBENCH_HF_REVISION
+    else:
+        if fetch_file_fn is not None:
+            downloaded = Path(fetch_file_fn())
+        else:
+            from huggingface_hub import hf_hub_download
+
+            downloaded = Path(
+                hf_hub_download(
+                    repo_id=APACHE_BIGCODEBENCH_HF_REPO,
+                    repo_type="dataset",
+                    revision=APACHE_BIGCODEBENCH_HF_REVISION,
+                    filename=APACHE_BIGCODEBENCH_FILENAME,
+                )
+            )
+        resolved = downloaded.resolve()
+        source_sha = _sha256_file(resolved)
+        if resolved.suffix.lower() == ".parquet":
+            raw_rows = _read_bigcodebench_parquet_rows(resolved)
+            source_kind = "hf_parquet"
+        else:
+            raw_rows = _parse_jsonl_bytes(_read_regular_bytes(resolved, _MAX_POLARIS_EXPORT_BYTES))
+            source_kind = "hf_jsonl"
+        source_ref = f"{APACHE_BIGCODEBENCH_HF_REPO}:{APACHE_BIGCODEBENCH_FILENAME}"
+        source_revision = APACHE_BIGCODEBENCH_HF_REVISION
+
+    cleaned = _parse_and_filter_bigcodebench_rows(raw_rows, libs_mode=libs_mode)
+    canonical_lines = [
+        json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        for row in cleaned
+    ]
+    out_bytes = ("\n".join(canonical_lines) + "\n").encode("utf-8")
+    out_sha = hashlib.sha256(out_bytes).hexdigest()
+    _write_atomic_bytes(out_path, out_bytes)
+
+    receipt = BigCodeBenchExportReceipt(
+        split="train",
+        source_kind=source_kind,
+        source_ref=source_ref,
+        source_revision=source_revision,
+        license_id="Apache-2.0",
+        libs_mode=libs_mode,
         row_count=len(cleaned),
         source_sha256=source_sha,
         output_jsonl=str(out_path),

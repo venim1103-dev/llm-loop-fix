@@ -1,10 +1,16 @@
 """Portable source-reproduction extraction, independent of generation health."""
 
+import hashlib
 import importlib
 import importlib.metadata
 import json
+import os
 import random
+import re
 import signal
+import subprocess
+import sys
+import tempfile
 import threading
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -37,6 +43,10 @@ class InstructionRegistry:
 
 
 MATH_INSTRUCTION = "Please reason step by step, and put your final answer within \\boxed{}."
+CODING_INSTRUCTION = (
+    "Provide a complete, self-contained Python implementation (including all necessary imports "
+    "and the required function definition) inside a single ```python ... ``` code block."
+)
 
 
 @dataclass(frozen=True)
@@ -53,6 +63,12 @@ def build_math_prompt(problem: str) -> str:
     return problem + "\n" + MATH_INSTRUCTION
 
 
+def build_coding_prompt(problem: str) -> str:
+    if not isinstance(problem, str) or not problem.strip():
+        raise ValueError("coding problem must be a nonempty string")
+    return problem.strip() + "\n\n" + CODING_INSTRUCTION
+
+
 def build_run_chat_template_input(
     run_identity: EvaluationRunIdentity, item: EvaluationItem, *, chat_template_sha256: str,
 ) -> dict[str, object]:
@@ -65,6 +81,8 @@ def build_run_chat_template_input(
         raise ValueError("Prompt preparation requires a bounded literal user prompt")
     if profile.task == "ifeval" and profile.prompt_template == "ifeval_user_v1":
         content = item.prompt
+    elif profile.task == "bigcodebench" and profile.prompt_template == "coding_python_v1" and not item.instructions:
+        content = build_coding_prompt(item.prompt)
     elif profile.task in ("math500", "gsm8k", "deepmath", "polaris") and profile.prompt_template == "math_qwen_boxed_v1" and not item.instructions:
         content = build_math_prompt(item.prompt)
     else:
@@ -170,6 +188,26 @@ def extract_ifeval_response(text: str, *, thinking: bool) -> str:
     return "" if thinking else text.strip()
 
 
+_CODE_FENCE_RE = re.compile(r"```(?:python|py)?[ \t]*\r?\n(.*?)```", flags=re.DOTALL | re.IGNORECASE)
+_CODE_DEF_RE = re.compile(r"^\s*(?:def |class |import |from )", flags=re.MULTILINE)
+
+
+def extract_python_code(text: str, *, thinking: bool) -> tuple[str | None, str, bool]:
+    """Extract the final Python code block after </think> (or directly when thinking=False)."""
+    if not isinstance(text, str) or type(thinking) is not bool:
+        raise ValueError("response must be a string and thinking must be a boolean")
+    closed = "</think>" in text
+    body = text.rsplit("</think>", 1)[-1].strip() if closed else ("" if thinking else text.strip())
+    if not body:
+        return None, body, closed
+    fenced = [m.group(1).strip("\r\n") for m in _CODE_FENCE_RE.finditer(body) if m.group(1).strip()]
+    if fenced:
+        return fenced[-1], body, closed
+    if _CODE_DEF_RE.search(body):
+        return body, body, closed
+    return None, body, closed
+
+
 def _grading_health(generation: GenerationRecord, profile: EvaluationProfile) -> GenerationHealth:
     observed = observe_generation_health(generation, thinking_required=profile.thinking)
     if generation.health is None:
@@ -211,6 +249,9 @@ def _validate_grading_batch(
     if profile.task == "ifeval":
         if not isinstance(registry, InstructionRegistry) or profile.grader != "ifeval-strict":
             raise ValueError("Batch IFEval requires a strict declared instruction registry")
+    elif profile.task == "bigcodebench":
+        if registry is not None or profile.grader != "python-unittest" or profile.grader_version != "1.0":
+            raise ValueError("Batch BigCodeBench grading requires python-unittest@1.0 without an instruction registry")
     elif registry is not None or profile.grader != "math-verify" or profile.grader_version != "0.9.0":
         raise ValueError("Batch math grading requires the pinned math grader without an instruction registry")
     records = run_identity.validate_generations(generations, candidate_id=candidate_id, limits=limits)
@@ -237,14 +278,24 @@ def evaluate_generation_batch(
     )
     profile = run_identity.profile
     items = {item.item_id: item for item in run_identity.dataset.items}
-    results = tuple(
-        evaluate_ifeval_generation(items[record.key.item_id], record, profile, registry=registry, run_identity=run_identity)
-        if profile.task == "ifeval" else evaluate_math_generation(
-            items[record.key.item_id], record, profile, run_identity=run_identity,
-            allow_gsm8k_projection_bridge=allow_gsm8k_projection_bridge,
+    if profile.task == "ifeval":
+        results = tuple(
+            evaluate_ifeval_generation(items[record.key.item_id], record, profile, registry=registry, run_identity=run_identity)
+            for record in records
         )
-        for record in records
-    )
+    elif profile.task == "bigcodebench":
+        results = tuple(
+            evaluate_coding_generation(items[record.key.item_id], record, profile, run_identity=run_identity)
+            for record in records
+        )
+    else:
+        results = tuple(
+            evaluate_math_generation(
+                items[record.key.item_id], record, profile, run_identity=run_identity,
+                allow_gsm8k_projection_bridge=allow_gsm8k_projection_bridge,
+            )
+            for record in records
+        )
     for original, result in zip(records, results):
         if not isinstance(result, GenerationRecord) or result.quality is None or result.health is None or replace(result, quality=original.quality, health=original.health) != original or (original.health is not None and result.health != original.health):
             raise ValueError("Invalid grading result transformation or missing observations")
@@ -558,3 +609,135 @@ def evaluate_ifeval_generation(
         signal.alarm(0)
         signal.signal(signal.SIGALRM, previous_handler)
         random.setstate(previous_random_state)
+
+
+def evaluate_coding_generation(
+    item: EvaluationItem,
+    generation: GenerationRecord,
+    profile: EvaluationProfile,
+    *,
+    run_identity: EvaluationRunIdentity | None = None,
+    timeout_seconds: float = 10.0,
+) -> GenerationRecord:
+    """Grade a BigCodeBench Python response via isolated subprocess unittest execution."""
+    if profile.task != "bigcodebench":
+        raise ValueError("a bigcodebench coding task profile is required")
+    if item.instructions:
+        raise ValueError("coding items must not carry IFEval instruction metadata")
+    if item.item_id != generation.key.item_id or generation.profile_id != profile.sha256:
+        raise ValueError("item/generation/profile identity mismatch")
+    if run_identity is not None:
+        if not isinstance(run_identity, EvaluationRunIdentity):
+            raise ValueError("a frozen evaluation run identity is required")
+        run_identity.validate_generation(item, generation)
+    if not _evaluator_matches_profile(item, profile, allow_gsm8k_projection_bridge=False):
+        raise ValueError("item evaluator does not match the profile")
+    if profile.grader != "python-unittest" or profile.grader_version != "1.0":
+        raise ValueError("only python-unittest@1.0 is implemented for bigcodebench")
+
+    health = _grading_health(generation, profile)
+    code, body, _closed = extract_python_code(generation.generated_text, thinking=profile.thinking)
+    if code is not None:
+        fingerprint: str | None = (
+            f"code_sha256:{hashlib.sha256(code.encode('utf-8')).hexdigest()[:16]}:{len(code)}c"
+        )
+        usability = "usable"
+    else:
+        fingerprint = None
+        usability = "invalid_format" if body.strip() else "empty"
+
+    def result(correctness, status, reason=None):
+        quality = QualityObservation(
+            profile.extraction_version,
+            f"{profile.grader}@{profile.grader_version}",
+            fingerprint,
+            usability,
+            correctness,
+            status,
+            reason,
+        )
+        return replace(generation, quality=quality, health=health)
+
+    if generation.finish_reason in ("cancelled", "error"):
+        return result(None, "unavailable", f"backend_{generation.finish_reason}")
+    if item.reference_answer is None:
+        return result(None, "unavailable", "missing_reference_test")
+    if (
+        generation.prompt_tokens > profile.max_model_len - profile.max_new_tokens
+        or len(generation.generated_token_ids) > profile.max_new_tokens
+    ):
+        return result(None, "error", "generation_exceeds_profile_token_limits")
+    if code is None:
+        return result(False, "graded", "no_extracted_code")
+
+    try:
+        ref_payload = json.loads(item.reference_answer)
+        if not isinstance(ref_payload, dict):
+            return result(None, "unavailable", "invalid_reference_test_payload")
+        test_code = ref_payload.get("test")
+        entry_point = ref_payload.get("entry_point") or "task_func"
+        code_prompt = ref_payload.get("code_prompt") or ""
+        if not isinstance(test_code, str) or not test_code.strip():
+            return result(None, "unavailable", "missing_unittest_source")
+    except (json.JSONDecodeError, TypeError):
+        return result(None, "unavailable", "unparseable_reference_test")
+
+    candidate_code = code
+    if (
+        isinstance(entry_point, str)
+        and entry_point.strip()
+        and f"def {entry_point}" not in candidate_code
+        and f"class {entry_point}" not in candidate_code
+        and isinstance(code_prompt, str)
+        and code_prompt.strip()
+    ):
+        body_part = candidate_code
+        first_nonempty = next((ln for ln in body_part.splitlines() if ln.strip()), "")
+        if first_nonempty and not first_nonempty.startswith((" ", "\t")):
+            body_part = "\n".join(("    " + ln) if ln.strip() else "" for ln in body_part.splitlines())
+        candidate_code = code_prompt.rstrip() + "\n" + body_part
+
+    try:
+        compile(candidate_code, "<candidate>", "exec")
+    except SyntaxError:
+        return result(False, "graded", "syntax_error")
+
+    harness = (
+        "import unittest\n"
+        f"{candidate_code}\n\n"
+        f"{test_code}\n\n"
+        "if __name__ == '__main__':\n"
+        "    unittest.main(verbosity=0)\n"
+    )
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="llm_loop_fix_code_") as tmpdir:
+            script_path = os.path.join(tmpdir, "run_test.py")
+            with open(script_path, "w", encoding="utf-8") as fh:
+                fh.write(harness)
+            safe_env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": tmpdir,
+                "TMPDIR": tmpdir,
+                "MPLBACKEND": "Agg",
+                "PYTHONIOENCODING": "utf-8",
+            }
+            if os.environ.get("LD_LIBRARY_PATH"):
+                safe_env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
+            proc = subprocess.run(
+                [sys.executable, script_path],
+                cwd=tmpdir,
+                env=safe_env,
+                capture_output=True,
+                text=True,
+                timeout=float(timeout_seconds),
+                check=False,
+            )
+    except subprocess.TimeoutExpired:
+        return result(False, "graded", "unittest_timeout")
+    except OSError as error:
+        return result(None, "error", type(error).__name__)
+
+    if proc.returncode == 0:
+        return result(True, "graded")
+    return result(False, "graded", "unittest_failed")

@@ -26,6 +26,9 @@ DEEPMATH_MAX_DIFFICULTY=${DEEPMATH_MAX_DIFFICULTY:-9.5}
 LOCAL_POLARIS_SOURCE=${LOCAL_POLARIS_SOURCE:-}
 POLARIS_MIN_PASS_RATE=${POLARIS_MIN_PASS_RATE:-0}
 POLARIS_MAX_PASS_RATE=${POLARIS_MAX_PASS_RATE:-0}
+LOCAL_BIGCODEBENCH_SOURCE=${LOCAL_BIGCODEBENCH_SOURCE:-}
+BIGCODEBENCH_LIBS_MODE=${BIGCODEBENCH_LIBS_MODE:-available}
+CODING_THINKING=${CODING_THINKING:-1}
 
 ITEM_COUNT=${ITEM_COUNT:-16}
 DIAG_COUNT=${DIAG_COUNT:-16}
@@ -93,7 +96,7 @@ Environment variables:
   BASE_MODEL_DIR            Local base checkpoint directory (required for pilot/discovery)
   EDITED_MODEL_DIR          Local WP01 replayed checkpoint (required for pilot)
   LOCAL_GSM8K_SOURCE        Optional pre-downloaded MIT GSM8K JSONL/Parquet file
-  DATASET_TASK              Discovery benchmark task: gsm8k (MIT), deepmath (MIT DeepMath-103K), or polaris (Apache-2.0 Polaris-Dataset-53K)
+  DATASET_TASK              Discovery benchmark task: gsm8k (MIT), deepmath (MIT DeepMath-103K), polaris (Apache-2.0 Polaris-Dataset-53K), or bigcodebench (Apache-2.0 BigCodeBench v0.1.4 Python coding)
   LOCAL_DEEPMATH_SOURCE     Optional pre-downloaded MIT DeepMath-103K JSONL/Parquet file
   DEEPMATH_SHARD_COUNT      Number of DeepMath-103K HF parquet shards to download (1..10, default: 1)
   DEEPMATH_MIN_DIFFICULTY   Minimum DeepMath difficulty score (1.0..10.0, default: 5.0)
@@ -101,6 +104,9 @@ Environment variables:
   LOCAL_POLARIS_SOURCE      Optional pre-downloaded Apache-2.0 Polaris-Dataset-53K JSONL file
   POLARIS_MIN_PASS_RATE     Minimum Polaris pass-rate numerator (0..7 for 0/8..7/8, default: 0)
   POLARIS_MAX_PASS_RATE     Maximum Polaris pass-rate numerator (0..7 for 0/8..7/8, default: 0 = hardest 0/8 tier)
+  LOCAL_BIGCODEBENCH_SOURCE Optional pre-downloaded Apache-2.0 BigCodeBench v0.1.4 Parquet/JSONL file
+  BIGCODEBENCH_LIBS_MODE    BigCodeBench library filter: available (default), stdlib, or all
+  CODING_THINKING           1 (default, <think> reasoning) or 0 (non-thinking custom models) for bigcodebench
   ITEM_COUNT                Pilot item count (default: 16)
   DIAG_COUNT / DEV_COUNT / CONF_COUNT  Discovery train-split sizes (default: 16/16/16)
   SAMPLES_PER_ITEM          Samples per problem (default: 2)
@@ -895,7 +901,7 @@ discovery_splits_match() {
         "$EFFECTIVE_MAX_NEW" "$EFFECTIVE_MAX_LEN" "$EXCLUDE_RUN_MANIFESTS" "$CLEAN_PROFILE" \
         "${EFFECTIVE_MODEL_REPO:-}" "${EFFECTIVE_MODEL_REVISION:-}" \
         "${DATASET_TASK:-gsm8k}" "${DEEPMATH_MIN_DIFFICULTY:-}" "${DEEPMATH_MAX_DIFFICULTY:-}" \
-        "${POLARIS_MIN_PASS_RATE:-}" "${POLARIS_MAX_PASS_RATE:-}" <<'PY'
+        "${POLARIS_MIN_PASS_RATE:-}" "${POLARIS_MAX_PASS_RATE:-}" "${BIGCODEBENCH_LIBS_MODE:-available}" "${CODING_THINKING:-1}" <<'PY'
 import hashlib
 import json
 from pathlib import Path
@@ -927,6 +933,8 @@ dm_min_raw = (sys.argv[18] if len(sys.argv) > 18 else "").strip()
 dm_max_raw = (sys.argv[19] if len(sys.argv) > 19 else "").strip()
 pol_min_raw = (sys.argv[20] if len(sys.argv) > 20 else "").strip()
 pol_max_raw = (sys.argv[21] if len(sys.argv) > 21 else "").strip()
+bcb_libs_raw = (sys.argv[22] if len(sys.argv) > 22 else "").strip()
+coding_thinking_raw = (sys.argv[23] if len(sys.argv) > 23 else "1").strip()
 try:
     splits_dir = Path(splits_dir_raw)
     clean_dir = Path(clean_dir_raw)
@@ -936,6 +944,7 @@ try:
         "gsm8k": "prepared_gsm8k_train_splits",
         "deepmath": "prepared_deepmath_train_splits",
         "polaris": "prepared_polaris_train_splits",
+        "bigcodebench": "prepared_bigcodebench_train_splits",
     }.get(dataset_task)
     if expected_srec_type is None or srec.get("record_type") != expected_srec_type or srec.get("disjoint_verified") is not True:
         raise SystemExit(1)
@@ -957,6 +966,9 @@ try:
             rec_max = srec.get("max_pass_rate")
             if rec_max is None or int(rec_max) != int(pol_max_raw):
                 raise SystemExit(1)
+    elif dataset_task == "bigcodebench":
+        if bcb_libs_raw and srec.get("libs_mode") != bcb_libs_raw:
+            raise SystemExit(1)
     if crec.get("record_type") != "prepared_clean_corpus":
         raise SystemExit(1)
     if crec.get("clean_profile", "v1_thinking") != clean_profile:
@@ -1005,6 +1017,7 @@ try:
         p = ident.profile
         if (
             p.task != dataset_task
+            or (dataset_task == "bigcodebench" and bool(p.thinking) != (coding_thinking_raw != "0"))
             or (model_repo and p.model_repo != model_repo)
             or (model_revision and p.model_revision != model_revision)
             or p.backend != backend
@@ -1233,9 +1246,19 @@ stage_discovery() {
     local conf_dir="$RUN_DIR/confirm"
     local conf_clean_dir="$RUN_DIR/confirm_clean"
     local ppl_dir="$RUN_DIR/perplexity"
-    if [[ "$DATASET_TASK" != "gsm8k" && "$DATASET_TASK" != "deepmath" && "$DATASET_TASK" != "polaris" ]]; then
-        printf '[Native] Unsupported DATASET_TASK=%s (expected gsm8k, deepmath, or polaris)\n' "$DATASET_TASK" >&2
+    if [[ "$DATASET_TASK" != "gsm8k" && "$DATASET_TASK" != "deepmath" && "$DATASET_TASK" != "polaris" && "$DATASET_TASK" != "bigcodebench" ]]; then
+        printf '[Native] Unsupported DATASET_TASK=%s (expected gsm8k, deepmath, polaris, or bigcodebench)\n' "$DATASET_TASK" >&2
         exit 2
+    fi
+    if [[ "$DATASET_TASK" == "bigcodebench" ]]; then
+        if [[ "$BIGCODEBENCH_LIBS_MODE" != "available" && "$BIGCODEBENCH_LIBS_MODE" != "stdlib" && "$BIGCODEBENCH_LIBS_MODE" != "all" ]]; then
+            printf '[Native] Unsupported BIGCODEBENCH_LIBS_MODE=%s (expected available, stdlib, or all)\n' "$BIGCODEBENCH_LIBS_MODE" >&2
+            exit 2
+        fi
+        if [[ "$CODING_THINKING" != "0" && "$CODING_THINKING" != "1" ]]; then
+            printf '[Native] Unsupported CODING_THINKING=%s (expected 0 or 1)\n' "$CODING_THINKING" >&2
+            exit 2
+        fi
     fi
     local train_jsonl="$data_dir/gsm8k_train.jsonl"
     local export_rec="$data_dir/gsm8k_train.export_receipt.json"
@@ -1273,6 +1296,21 @@ stage_discovery() {
         fi
         printf '[Native] export-polaris (pass_rate=%s/8..%s/8) -> %s\n' \
             "$POLARIS_MIN_PASS_RATE" "$POLARIS_MAX_PASS_RATE" "$train_jsonl"
+        run_cli "${exp_args[@]}" >/dev/null
+    elif [[ "$DATASET_TASK" == "bigcodebench" ]]; then
+        train_jsonl="$data_dir/bigcodebench_train.jsonl"
+        export_rec="$data_dir/bigcodebench_train.export_receipt.json"
+        local exp_args=(
+            export-bigcodebench
+            --output-jsonl "$train_jsonl"
+            --libs-mode "$BIGCODEBENCH_LIBS_MODE"
+            --receipt-out "$export_rec"
+        )
+        if [[ -n "$LOCAL_BIGCODEBENCH_SOURCE" ]]; then
+            exp_args+=(--local-source "$LOCAL_BIGCODEBENCH_SOURCE")
+        fi
+        printf '[Native] export-bigcodebench (libs_mode=%s) -> %s\n' \
+            "$BIGCODEBENCH_LIBS_MODE" "$train_jsonl"
         run_cli "${exp_args[@]}" >/dev/null
     else
         local exp_args=(export-gsm8k --output-jsonl "$train_jsonl" --split train --source-mode "$GSM8K_SOURCE_MODE" --receipt-out "$export_rec")
@@ -1336,6 +1374,31 @@ stage_discovery() {
                 --max-model-len "$EFFECTIVE_MAX_LEN"
                 --git-commit "$git_commit"
             )
+        elif [[ "$DATASET_TASK" == "bigcodebench" ]]; then
+            prep_args=(
+                prepare-bigcodebench
+                --input-jsonl "$train_jsonl"
+                --output-dir "$splits_dir"
+                --tokenizer "$BASE_MODEL_DIR"
+                --model-repo "$EFFECTIVE_MODEL_REPO"
+                --model-revision "$EFFECTIVE_MODEL_REVISION"
+                --expected-eos-token-ids "$EFFECTIVE_EOS_IDS"
+                --diagnostic-count "$DIAG_COUNT"
+                --development-count "$DEV_COUNT"
+                --confirmation-count "$CONF_COUNT"
+                --samples-per-item "$SAMPLES_PER_ITEM"
+                --seed "$SEED"
+                --libs-mode "$BIGCODEBENCH_LIBS_MODE"
+                --backend "$EFFECTIVE_BACKEND"
+                --backend-version "$EFFECTIVE_BACKEND_VERSION"
+                --dtype "$EFFECTIVE_DTYPE"
+                --max-new-tokens "$EFFECTIVE_MAX_NEW"
+                --max-model-len "$EFFECTIVE_MAX_LEN"
+                --git-commit "$git_commit"
+            )
+            if [[ "$CODING_THINKING" == "0" ]]; then
+                prep_args+=(--no-thinking)
+            fi
         else
             prep_args=(
                 prepare-gsm8k
@@ -1404,6 +1467,10 @@ stage_discovery() {
             printf '[Native] prepare-polaris (model=%s, pass_rate=%s/8..%s/8, diag=%s, dev=%s, conf=%s, backend=%s@%s)\n' \
                 "$EFFECTIVE_MODEL_REPO" "$POLARIS_MIN_PASS_RATE" "$POLARIS_MAX_PASS_RATE" \
                 "$DIAG_COUNT" "$DEV_COUNT" "$CONF_COUNT" "$EFFECTIVE_BACKEND" "$EFFECTIVE_BACKEND_VERSION"
+        elif [[ "$DATASET_TASK" == "bigcodebench" ]]; then
+            printf '[Native] prepare-bigcodebench (model=%s, libs_mode=%s, thinking=%s, diag=%s, dev=%s, conf=%s, backend=%s@%s)\n' \
+                "$EFFECTIVE_MODEL_REPO" "$BIGCODEBENCH_LIBS_MODE" "$CODING_THINKING" \
+                "$DIAG_COUNT" "$DEV_COUNT" "$CONF_COUNT" "$EFFECTIVE_BACKEND" "$EFFECTIVE_BACKEND_VERSION"
         else
             printf '[Native] prepare-gsm8k (model=%s, mode=train-splits, diag=%s, dev=%s, conf=%s, backend=%s@%s)\n' \
                 "$EFFECTIVE_MODEL_REPO" "$DIAG_COUNT" "$DEV_COUNT" "$CONF_COUNT" "$EFFECTIVE_BACKEND" "$EFFECTIVE_BACKEND_VERSION"
@@ -1421,6 +1488,8 @@ stage_discovery() {
         exp_id="wp07-deepmath-discovery"
     elif [[ "$DATASET_TASK" == "polaris" ]]; then
         exp_id="wp07-polaris-discovery"
+    elif [[ "$DATASET_TASK" == "bigcodebench" ]]; then
+        exp_id="wp07-bigcodebench-discovery"
     fi
     local bud_args=(
         write-discovery-budget

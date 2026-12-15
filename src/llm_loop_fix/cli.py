@@ -49,6 +49,8 @@ from .discovery import (
     write_wp07_budget_contract,
 )
 from .pilot import (
+    BIGCODEBENCH_LIBS_MODES,
+    export_apache_bigcodebench_jsonl,
     export_apache_polaris_jsonl,
     export_mit_deepmath_jsonl,
     export_mit_gsm8k_jsonl,
@@ -58,6 +60,7 @@ from .pilot import (
 )
 from .prepare import (
     CLEAN_CORPUS_PROFILES,
+    prepare_bigcodebench_train_splits,
     prepare_clean_corpus,
     prepare_deepmath_train_splits,
     prepare_gsm8k_pilot,
@@ -465,6 +468,55 @@ def main() -> None:
     prep_pol.add_argument("--quarantined-normalized-prompt-sha256", action="append", default=[])
     prep_pol.add_argument("--exclude-run-manifest", action="append", default=[])
     prep_pol.add_argument("--exclude-item-id", action="append", default=[])
+
+    exp_bcb = subparsers.add_parser(
+        "export-bigcodebench",
+        help="Export and SHA-256-verify canonical Apache-2.0 BigCodeBench v0.1.4 Python coding JSONL",
+    )
+    exp_bcb.add_argument("--output-jsonl", required=True, help="Output canonical Apache-2.0 BigCodeBench JSONL path")
+    exp_bcb.add_argument("--local-source", help="Optional pre-downloaded local .parquet or .jsonl path")
+    exp_bcb.add_argument(
+        "--libs-mode",
+        choices=BIGCODEBENCH_LIBS_MODES,
+        default="available",
+        help="Library filter: available (installed in active Python; default), stdlib, or all",
+    )
+    exp_bcb.add_argument("--receipt-out", help="Optional output path for the export provenance receipt JSON")
+
+    prep_bcb = subparsers.add_parser(
+        "prepare-bigcodebench",
+        help="Freeze deterministic disjoint Apache-2.0 BigCodeBench Python coding train-split manifests and prompt contexts",
+    )
+    prep_bcb.add_argument("--input-jsonl", required=True, help="Path to local canonical BigCodeBench JSONL file")
+    prep_bcb.add_argument("--output-dir", required=True, help="Directory to write pinned run.json, prompts.json, and splits_receipt.json")
+    prep_bcb.add_argument("--tokenizer", required=True, help="Path to local HuggingFace tokenizer/checkpoint directory")
+    prep_bcb.add_argument("--diagnostic-count", type=int, default=32)
+    prep_bcb.add_argument("--development-count", type=int, default=16)
+    prep_bcb.add_argument("--confirmation-count", type=int, default=32)
+    prep_bcb.add_argument("--samples-per-item", type=int, default=2)
+    prep_bcb.add_argument("--seed", type=int, default=0)
+    prep_bcb.add_argument("--libs-mode", choices=BIGCODEBENCH_LIBS_MODES, default="available")
+    prep_bcb.add_argument("--no-thinking", action="store_true", help="Disable thinking tags for non-thinking custom models")
+    prep_bcb.add_argument("--backend", choices=("vllm", "transformers"), default="vllm")
+    prep_bcb.add_argument("--backend-version", default="0.20.1+7124b12a.nv26.5.50625635")
+    prep_bcb.add_argument("--dtype", default="bfloat16")
+    prep_bcb.add_argument("--max-new-tokens", type=int, default=32768)
+    prep_bcb.add_argument("--max-model-len", type=int, default=34816)
+    prep_bcb.add_argument("--model-repo", default=SOURCE_MODEL_REPO)
+    prep_bcb.add_argument("--model-revision", default=SOURCE_MODEL_REVISION)
+    prep_bcb.add_argument("--dependency-lock-sha256", default="0" * 64)
+    prep_bcb.add_argument("--git-commit", default="0" * 40)
+    prep_bcb.add_argument("--expected-chat-template-sha256", default=SOURCE_CHAT_TEMPLATE_SHA256)
+    prep_bcb.add_argument("--allow-unpinned-chat-template", action="store_true")
+    prep_bcb.add_argument(
+        "--expected-eos-token-ids",
+        default="auto",
+        help="Comma-separated expected EOS token IDs or 'auto' to detect from --tokenizer",
+    )
+    prep_bcb.add_argument("--quarantined-prompt-sha256", action="append", default=[])
+    prep_bcb.add_argument("--quarantined-normalized-prompt-sha256", action="append", default=[])
+    prep_bcb.add_argument("--exclude-run-manifest", action="append", default=[])
+    prep_bcb.add_argument("--exclude-item-id", action="append", default=[])
 
     bud = subparsers.add_parser(
         "write-pilot-budget",
@@ -1323,6 +1375,55 @@ def main() -> None:
                 samples_per_item=args.samples_per_item,
                 min_pass_rate=args.min_pass_rate,
                 max_pass_rate=args.max_pass_rate,
+                backend=args.backend,
+                backend_version=args.backend_version,
+                dtype=args.dtype,
+                max_new_tokens=args.max_new_tokens,
+                max_model_len=args.max_model_len,
+                dependency_lock_sha256=args.dependency_lock_sha256,
+                git_commit=args.git_commit,
+                chat_template_sha256=args.expected_chat_template_sha256,
+                allow_unpinned_chat_template=args.allow_unpinned_chat_template,
+                eos_token_ids=eos_ids,
+                quarantined_prompt_sha256=tuple(args.quarantined_prompt_sha256),
+                quarantined_normalized_prompt_sha256=tuple(args.quarantined_normalized_prompt_sha256),
+                excluded_run_manifests=tuple(args.exclude_run_manifest),
+                excluded_item_ids=tuple(args.exclude_item_id),
+            )
+            print(json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "export-bigcodebench":
+        try:
+            receipt = export_apache_bigcodebench_jsonl(
+                args.output_jsonl,
+                local_source=args.local_source,
+                libs_mode=args.libs_mode,
+                receipt_path=args.receipt_out,
+            )
+            print(json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, ImportError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "prepare-bigcodebench":
+        try:
+            eos_ids = _resolve_eos_ids(args.expected_eos_token_ids, args.tokenizer)
+            receipt = prepare_bigcodebench_train_splits(
+                args.input_jsonl,
+                args.output_dir,
+                diagnostic_count=args.diagnostic_count,
+                development_count=args.development_count,
+                confirmation_count=args.confirmation_count,
+                tokenizer_path=args.tokenizer,
+                model_repo=args.model_repo,
+                model_revision=args.model_revision,
+                seed=args.seed,
+                samples_per_item=args.samples_per_item,
+                libs_mode=args.libs_mode,
+                thinking=not args.no_thinking,
                 backend=args.backend,
                 backend_version=args.backend_version,
                 dtype=args.dtype,

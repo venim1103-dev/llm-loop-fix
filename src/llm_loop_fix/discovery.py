@@ -253,10 +253,11 @@ def write_wp07_budget_contract(
         "prepared_gsm8k_train_splits",
         "prepared_deepmath_train_splits",
         "prepared_polaris_train_splits",
+        "prepared_bigcodebench_train_splits",
     ):
         raise ValueError(
             "train_splits_receipt_path must point to a prepared_gsm8k_train_splits, "
-            "prepared_deepmath_train_splits, or prepared_polaris_train_splits receipt"
+            "prepared_deepmath_train_splits, prepared_polaris_train_splits, or prepared_bigcodebench_train_splits receipt"
         )
     if splits_rec.get("disjoint_verified") is not True:
         raise ValueError("Train splits receipt must certify disjoint_verified=true")
@@ -270,10 +271,11 @@ def write_wp07_budget_contract(
         "mit_gsm8k_export_receipt",
         "mit_deepmath_export_receipt",
         "apache_polaris_export_receipt",
+        "apache_bigcodebench_export_receipt",
     ):
         raise ValueError(
             "export_receipt_path must point to a mit_gsm8k_export_receipt, "
-            "mit_deepmath_export_receipt, or apache_polaris_export_receipt"
+            "mit_deepmath_export_receipt, apache_polaris_export_receipt, or apache_bigcodebench_export_receipt"
         )
     if export_rec.get("split") != "train":
         raise ValueError("WP05-WP07 discovery splits must be built from split='train'")
