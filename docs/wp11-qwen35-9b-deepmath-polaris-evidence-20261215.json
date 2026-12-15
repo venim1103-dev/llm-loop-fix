@@ -121,9 +121,53 @@
       "stop_with_loop": 0
     }
   },
+  "qwen35_9b_polaris0_r2_mlp128": {
+    "drive_dir": "llm-loop-fix/qwen35_9b_polaris0_r2_mlp128",
+    "dataset": "POLARIS-Project/Polaris-Dataset-53K",
+    "dataset_revision": "296f8e34132e63f4a1d70e0dcc8bddebb43f03e4",
+    "license_id": "Apache-2.0",
+    "pass_rate_tier": "0/8..0/8",
+    "reused_r1_splits_and_base": true,
+    "overall_outcome": "development_no_patch",
+    "repair_acceptance_validated": false,
+    "summary_sha256": "345b69da44debbc98b36c1773ba8df7a072210521f590577fe0213d5080e749d",
+    "selection_artifact_sha256": "c0fcb064c9753ffd6c5ae1da36f311598b143e770bf1f638e9eeae94b33b4d06",
+    "total_wall_seconds": 27642.8,
+    "config": {
+      "target_family": "mlp_only",
+      "top_k_matrices": 2,
+      "top_k_columns": 128,
+      "alphas": [2.0, 3.0, 4.0],
+      "column_score": "loop_excess",
+      "matrix_score": "all_pos_sum",
+      "controls_scope": "skip",
+      "clean_profile": "v2_greedy_nothink",
+      "gpu_mem_util": 0.85
+    },
+    "localization_top5_mlp": [
+      {"rank": 1, "module": "model.layers.31.mlp.down_proj", "combined_score": 11.173, "edited": true, "top5_columns": [6145, 7488, 4123, 8249, 3028]},
+      {"rank": 2, "module": "model.layers.30.mlp.down_proj", "combined_score": 4.0144, "edited": true, "top5_columns": [12014, 10623, 7270, 1783, 6305]},
+      {"rank": 3, "module": "model.layers.29.mlp.down_proj", "combined_score": 3.1976, "edited": false, "top5_columns": [1313, 9499, 5398, 7256, 9023]},
+      {"rank": 4, "module": "model.layers.18.mlp.down_proj", "combined_score": 3.1082, "edited": false, "top5_columns": [1077, 10736, 10574, 3441, 5438]},
+      {"rank": 5, "module": "model.layers.22.mlp.down_proj", "combined_score": 2.7539, "edited": false, "top5_columns": [7788, 4131, 11271, 10456, 6015]}
+    ],
+    "dev_run_sha256": "d258cc274ba20e8cd51d4f1f961a7f17ae0279ce947de9373315ed1ab8ad5eda",
+    "baseline_clean_perplexity": 6.666953,
+    "dev_arms": [
+      {"candidate_id": "base", "accuracy": 0.53125, "correct": 17, "total": 32, "usable": 21, "cap_hits": 11, "loops": 7, "ppl_ratio": 1.0},
+      {"candidate_id": "targeted_a2", "alpha": 2.0, "accuracy": 0.4375, "correct": 14, "total": 32, "rescued": 1, "regressed": 4, "usable": 20, "usable_regressions": 3, "cap_hits": 12, "loops": 11, "ppl_ratio": 0.9895, "delta_frob_norm": 1.6477, "elapsed_minutes": 110.0, "tokens_per_second": 94.6},
+      {"candidate_id": "targeted_a3", "alpha": 3.0, "accuracy": 0.46875, "correct": 15, "total": 32, "rescued": 1, "regressed": 3, "usable": 19, "usable_regressions": 3, "cap_hits": 13, "loops": 6, "ppl_ratio": 0.9843, "delta_frob_norm": 2.4715, "elapsed_minutes": 104.9, "tokens_per_second": 102.3},
+      {"candidate_id": "targeted_a4", "alpha": 4.0, "accuracy": 0.5, "correct": 16, "total": 32, "rescued": 1, "regressed": 2, "usable": 21, "usable_regressions": 2, "cap_hits": 11, "loops": 10, "ppl_ratio": 0.9858, "delta_frob_norm": 3.2954, "elapsed_minutes": 96.0, "tokens_per_second": 95.7}
+    ],
+    "r1_vs_r2_a4_paired_comparison": {
+      "r1_all_64c_a4": {"rescued": 3, "regressed": 4, "loops_fixed": 6, "new_loops": 3, "caps_fixed": 5, "new_caps": 3},
+      "r2_mlp_128c_a4": {"rescued": 1, "regressed": 2, "loops_fixed": 2, "new_loops": 5, "caps_fixed": 2, "new_caps": 2}
+    }
+  },
   "key_findings": [
     "Polaris-Dataset-53K 0/8 empirically failed tier eliminates ceiling saturation on Qwen3.5-9B (54.7% diag / 53.1% dev, 34-39% cap hits vs 93.8% dev on DeepMath 6.5..8.5).",
     "Cross-dataset localization on Qwen3.5-9B is bit-exact and dataset-invariant: identical baseline_sha256 and identical top-3 matrices (#1 L31.mlp.down_proj with exact same top-3 columns {6145, 4123, 7488}, #2 L31.self_attn.o_proj, #3 L30.linear_attn.out_proj) across independent MIT DeepMath-103K and Apache-2.0 Polaris-Dataset-53K datasets.",
-    "Principled WP07 development_no_patch on target_family=all (top_k_columns=64): targeted_a4 rescued 3 cap-hit/looping proofs and cut loops 7->4 with improved clean PPL (0.9801x), but regressed 4 long Olympiad proofs, pointing to final-layer attention interference (L31.self_attn.o_proj) and sub-scaled 64/12288 (0.52%) column width on 9B."
+    "R1 (all, 64 cols: L31.mlp + L31.self_attn.o_proj) vs R2 (mlp_only, 128 cols: L31.mlp + L30.mlp) mechanistic ablation: dropping L31.self_attn.o_proj halved alpha=4 regressions (-4 -> -2) but also collapsed loop-breaking efficacy (fixed 6/7 -> 2/7 baseline loops, rescued 3 -> 1, new loops 3 -> 5). On Qwen3.5-9B, L31.self_attn.o_proj (score 7.91 vs L30.mlp 4.01) carries a substantial share of the loop circuit, while low baseline loop density on Polaris 0/8 dev (7/32 = 21.9%) limits loop-rescue headroom relative to 15K-token proof sampling variance -> principled development_no_patch in both runs.",
+    "Throughput lesson on 22 GiB L4: GPU_MEM_UTIL=0.85 throttled 9B FP8 32K decode to ~97 tok/s (~104 min/arm) vs ~250 tok/s (~50 min/arm) at GPU_MEM_UTIL=0.90 due to KV-cache preemption."
   ]
 }
