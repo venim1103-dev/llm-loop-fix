@@ -1,0 +1,129 @@
+{
+  "schema_version": 1,
+  "record_type": "wp11_qwen35_9b_deepmath_polaris_live_l4_evidence",
+  "recorded_date": "2026-12-15",
+  "claim_label": "locally_reproduced",
+  "contains_benchmark_text": false,
+  "contains_weights": false,
+  "model": {
+    "repo": "Qwen/Qwen3.5-9B",
+    "architecture": "dense_hybrid_gdn_32L_h4096_ff12288",
+    "baseline_sha256": "08c1690997151e356c3912e7db3094ce4f253699f8b8c7777401f0f9a350f092"
+  },
+  "hardware_and_runtime": {
+    "gpu": "NVIDIA L4",
+    "cuda_capability": [8, 9],
+    "vram_gib": 22.03,
+    "runtime_label": "native:strict-bf16:vllm:0.35.0",
+    "vllm_quantization": "fp8",
+    "vllm_kv_cache_dtype": "fp8",
+    "quantize_scope": "all_discovery",
+    "probe_device_map": "auto",
+    "engineering_fixes_validated": [
+      "67fab2a: compute_probe_max_memory 7 GiB activation headroom + expandable_segments + perplexity label device alignment",
+      "e78aef7: resolve_offloaded_tensor for accelerate CPU-offloaded meta tensors in localize/baseline/controls",
+      "8c82458: Apache-2.0 POLARIS-Project/Polaris-Dataset-53K (rev 296f8e34...) 0/8..7/8 empirical pass-rate benchmark"
+    ]
+  },
+  "qwen35_9b_deepmath_r1": {
+    "drive_dir": "llm-loop-fix/qwen35_9b_deepmath_r1",
+    "dataset": "zwhe99/DeepMath-103K",
+    "dataset_revision": "d5c865cdfbd4244cfeeec669bc7c7173a552a8f8",
+    "license_id": "MIT",
+    "difficulty_band": [6.5, 8.5],
+    "status": "stopped_after_dev_base_ceiling_saturated",
+    "diag_base": {
+      "run_sha256": "ed5004167e127920472c386b7ff8650c0e7653ccecb74541652267e76ba0ee8e",
+      "accuracy": 0.8125,
+      "correct": 52,
+      "total": 64,
+      "usable": 59,
+      "cap_hits": 6,
+      "repetition_detected": 7,
+      "elapsed_seconds": 4327.6,
+      "tokens_per_second": 231.1,
+      "by_difficulty": {
+        "6.5": {"correct": 8, "total": 10, "cap_hits": 0, "loops": 1},
+        "7.0": {"correct": 14, "total": 14, "cap_hits": 0, "loops": 1},
+        "7.5": {"correct": 15, "total": 20, "cap_hits": 2, "loops": 3},
+        "8.0": {"correct": 10, "total": 14, "cap_hits": 3, "loops": 2},
+        "8.5": {"correct": 5, "total": 6, "cap_hits": 1, "loops": 0}
+      }
+    },
+    "localization_top3": [
+      {"rank": 1, "module": "model.layers.31.mlp.down_proj", "combined_score": 19.9775, "top5_columns": [6145, 4123, 7488, 7282, 6254]},
+      {"rank": 2, "module": "model.layers.31.self_attn.o_proj", "combined_score": 14.3518, "top5_columns": [1688, 1653, 644, 2518, 1625]},
+      {"rank": 3, "module": "model.layers.30.linear_attn.out_proj", "combined_score": 6.9121, "top5_columns": [1567, 3640, 3694, 3690, 1225]}
+    ],
+    "dev_base": {
+      "run_sha256": "d34f9eab6b51226477a1a147bd5f092e68c1870d13016ea33cabc16379c4170c",
+      "accuracy": 0.9375,
+      "correct": 30,
+      "total": 32,
+      "usable": 32,
+      "cap_hits": 0,
+      "repetition_detected": 6,
+      "elapsed_seconds": 1872.1,
+      "tokens_per_second": 228.7
+    }
+  },
+  "qwen35_9b_polaris0_r1": {
+    "drive_dir": "llm-loop-fix/qwen35_9b_polaris0_r1",
+    "dataset": "POLARIS-Project/Polaris-Dataset-53K",
+    "dataset_revision": "296f8e34132e63f4a1d70e0dcc8bddebb43f03e4",
+    "license_id": "Apache-2.0",
+    "pass_rate_tier": "0/8..0/8",
+    "overall_outcome": "development_no_patch",
+    "repair_acceptance_validated": false,
+    "summary_sha256": "27e930b6f7dc4800e016c6b80b1e80b6501eec61611d8d03560b8f4a9176a331",
+    "selection_artifact_sha256": "265d147acc5e62db3cf18dc94b247a8d02048e77b4afdf8277d11cb695328690",
+    "total_generation_elapsed_seconds": 18046.6,
+    "config": {
+      "target_family": "all",
+      "top_k_matrices": 2,
+      "top_k_columns": 64,
+      "alphas": [2.0, 3.0, 4.0],
+      "column_score": "loop_excess",
+      "matrix_score": "all_pos_sum",
+      "controls_scope": "skip",
+      "clean_profile": "v2_greedy_nothink"
+    },
+    "diag_base": {
+      "run_sha256": "e590667c0ac236a749596a4622a2d76a7ba71f969282922dd3b4f28d24efe8f2",
+      "accuracy": 0.546875,
+      "correct": 35,
+      "total": 64,
+      "usable": 39,
+      "cap_hits": 25,
+      "repetition_detected": 15,
+      "elapsed_seconds": 6624.0,
+      "tokens_per_second": 219.7
+    },
+    "localization_top5": [
+      {"rank": 1, "module": "model.layers.31.mlp.down_proj", "combined_score": 11.173, "edited": true, "top5_columns": [6145, 7488, 4123, 8249, 3028]},
+      {"rank": 2, "module": "model.layers.31.self_attn.o_proj", "combined_score": 7.9055, "edited": true, "top5_columns": [1226, 2518, 2115, 2262, 3135]},
+      {"rank": 3, "module": "model.layers.30.linear_attn.out_proj", "combined_score": 5.1875, "edited": false, "top5_columns": [3667, 3623, 2628, 1560, 1649]},
+      {"rank": 4, "module": "model.layers.30.mlp.down_proj", "combined_score": 4.0144, "edited": false, "top5_columns": [12014, 10623, 7270, 1783, 6305]},
+      {"rank": 5, "module": "model.layers.29.mlp.down_proj", "combined_score": 3.1976, "edited": false, "top5_columns": [1313, 9499, 5398, 7256, 9023]}
+    ],
+    "dev_run_sha256": "d258cc274ba20e8cd51d4f1f961a7f17ae0279ce947de9373315ed1ab8ad5eda",
+    "clean_ppl_run_sha256": "f48b3e3570089710560783670bdc56593b0a63b3b0d4a3423f5187db607bfeee",
+    "baseline_clean_perplexity": 6.666953,
+    "dev_arms": [
+      {"candidate_id": "base", "accuracy": 0.53125, "correct": 17, "total": 32, "usable": 21, "cap_hits": 11, "loops": 7, "ppl_ratio": 1.0, "elapsed_minutes": 39.4},
+      {"candidate_id": "targeted_a2", "alpha": 2.0, "accuracy": 0.53125, "correct": 17, "total": 32, "rescued": 3, "regressed": 3, "usable": 22, "usable_regressions": 2, "cap_hits": 10, "loops": 8, "ppl_ratio": 0.9875, "delta_frob_norm": 1.7624, "elapsed_minutes": 54.0},
+      {"candidate_id": "targeted_a3", "alpha": 3.0, "accuracy": 0.46875, "correct": 15, "total": 32, "rescued": 3, "regressed": 5, "usable": 23, "usable_regressions": 4, "cap_hits": 9, "loops": 9, "ppl_ratio": 0.9813, "delta_frob_norm": 2.6435, "elapsed_minutes": 49.6},
+      {"candidate_id": "targeted_a4", "alpha": 4.0, "accuracy": 0.5, "correct": 16, "total": 32, "rescued": 3, "regressed": 4, "usable": 23, "usable_regressions": 3, "cap_hits": 9, "loops": 4, "ppl_ratio": 0.9801, "delta_frob_norm": 3.5247, "elapsed_minutes": 47.3}
+    ],
+    "dev_base_cap_forensics": {
+      "cap_with_loop": 7,
+      "cap_no_loop": 4,
+      "stop_with_loop": 0
+    }
+  },
+  "key_findings": [
+    "Polaris-Dataset-53K 0/8 empirically failed tier eliminates ceiling saturation on Qwen3.5-9B (54.7% diag / 53.1% dev, 34-39% cap hits vs 93.8% dev on DeepMath 6.5..8.5).",
+    "Cross-dataset localization on Qwen3.5-9B is bit-exact and dataset-invariant: identical baseline_sha256 and identical top-3 matrices (#1 L31.mlp.down_proj with exact same top-3 columns {6145, 4123, 7488}, #2 L31.self_attn.o_proj, #3 L30.linear_attn.out_proj) across independent MIT DeepMath-103K and Apache-2.0 Polaris-Dataset-53K datasets.",
+    "Principled WP07 development_no_patch on target_family=all (top_k_columns=64): targeted_a4 rescued 3 cap-hit/looping proofs and cut loops 7->4 with improved clean PPL (0.9801x), but regressed 4 long Olympiad proofs, pointing to final-layer attention interference (L31.self_attn.o_proj) and sub-scaled 64/12288 (0.52%) column width on 9B."
+  ]
+}
