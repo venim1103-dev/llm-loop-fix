@@ -259,25 +259,27 @@ force-push. A blocked push does not invalidate local work or authorize expansion
   [wp07-round9-live-l4-evidence-20261212.json][r9-evidence],
   [wp07-round10-live-a100-evidence-20261214.json][r10-evidence],
   [wp10-multimodel-2b-35b-moe-evidence-20261214.json][wp10-multi-evidence],
-  [wp11-qwen35-9b-deepmath-polaris-evidence-20261215.json][wp11-9b-evidence], and
-  [wp11-qwen35-2b-deepmath-evidence-20261215.json][wp11-2b-evidence]):**
+  [wp11-qwen35-9b-deepmath-polaris-evidence-20261215.json][wp11-9b-evidence],
+  [wp11-qwen35-2b-deepmath-evidence-20261215.json][wp11-2b-evidence], and
+  [wp12-davidau-qwen35-9b-bigcodebench-evidence-20261215.json][wp12-davidau-evidence]):**
   - **WP00–WP07 Rounds 1–9 (`Qwen/Qwen3.5-0.8B` MIT GSM8K):** baseline CI/containers, exact WP01 BF16 replay, WP02a pilot (`+40.625 pp`), `7/7` consecutive WP06 norm-matched causal-control passes (R1–R8, up to `+40.62 pp`), `p50c` `v2_greedy_nothink` clean calibration, and **Round 9 FIRST WP07 CONFIRMED PASS** on `NVIDIA L4` (`+25.00 pp`, `p=0.000244`, `+23/-3` usable, `0.9957×` clean PPL, `+6.25 pp` clean acc, `1` raw usable reg; `2.68 h`).
   - **WP07 + WP09 + WP10 Round 10 (`qwen35_0.8b_runs_r10_wp10`, `NVIDIA A100-SXM4-80GB`, `8` arms / `35.5 min` (`2,129 s`), `EARLY_STOP_LOOP=True` + `auto_fp8` W8A16 FP8-Marlin screening with strict-BF16 confirmation & clean preservation) — SECOND CONSECUTIVE WP07 CONFIRMED PASS + FIRST LIVE WP09 EXACT-PATCH EXPORT:**
     - Localized `#1 L23.mlp.down_proj` + `#2 L19.mlp.down_proj` (`64` cols/matrix); selected `targeted_a4` (`alpha=4.0`, dev `+18.75 pp`, `21.88% -> 40.62%`, `+7/-1`, PPL `1.0599×`). `EARLY_STOP_LOOP` aborted `48/50` looping diag rollouts and `24/25` dev base rollouts, cutting dev base time to `170.1 s` (`2.8 min`).
     - **WP07 `N=32` Held-Out Confirmation (`084eb93c...`, strict BF16, `240` prior items excluded -> `272` total spent, `disjoint_verified=true`) — PASSED:** **`7.81% (5/64) -> 26.56% (17/64)` (`+18.75 pp`, `+14/-2`, `95% CI=[+0.0521, +0.3229]`, `p=0.0051`, usability `+15/-2`)**.
     - **Clean Preservation (`v2_greedy_nothink`, `N=32`, strict BF16) — PASSED:** PPL **`1.0599×`**, accuracy **`71.88% -> 75.00%` (`+3.12 pp`, `+5/-4`)**, usability **`29/32 -> 32/32` (`100%` usable, `0` regressions)**.
     - **WP09 Live Validated Patch Export:** auto-exported & Drive-synced `validated_patch/patch_slices.safetensors` (**`257.7 KiB`**, `131,072` BF16 elements = `0.016%` of model, `manifest_sha256=d1f01e22...`, `slices_file_sha256=77699f00...`).
-  - **WP10/WP11 Multi-Model Generalization & Hard-Math Benchmarks (`MIT DeepMath-103K` + `Apache-2.0 Polaris-Dataset-53K`):**
+  - **WP10/WP11/WP12 Multi-Model Generalization, Hard-Math & Custom-Model Coding (`MIT DeepMath-103K`, `Apache-2.0 Polaris-Dataset-53K`, `Apache-2.0 BigCodeBench v0.1.4`):**
     - **`Qwen/Qwen3.5-2B` (`qwen35_2b_runs_r1` GSM8K A100 & `qwen35_2b_deepmath_r1`/`r2` DeepMath `5.0..7.0` L4 @ `618–701 tok/s`):** localized the **exact same `#1 L19.mlp.down_proj` + `#2 L23.mlp.down_proj` pure-MLP circuit** as `0.8B` across both datasets; GSM8K dev `87.50% -> 100.00%`; DeepMath R2 `targeted_a2` (`α=2.0`) hit **`+12.50 pp` (`+5/-1`, loops `12->7`, PPL `0.9666×` — passing strict `5%` dev cap)**, while `targeted_a3` (`α=3.0`, selected under `0.15`) cut strict-BF16 confirmation loops `31->23` (`-12.5 pp`) and passed clean preservation (`0.9605×` PPL, `87.5%->87.5%`), but regressed `+11/-7` (`+6.25 pp`, `p=0.222` -> `confirmation_no_patch`, validating the strict `5%` dev cap).
     - **`Qwen/Qwen3.5-9B` (`qwen35_9b_deepmath_r1`, `qwen35_9b_polaris0_r1` & `r2_mlp128`, `L4` native FP8 + CPU-offloaded BF16 probing `67fab2a`/`e78aef7`):** `DeepMath 6.5..8.5` saturated (`93.75%` dev), while `Polaris 0/8` (`8c82458`) hit `54.69%` diag / `53.12%` dev (`7/32` loops) and localized the **exact same top-3 matrices & columns** (`#1 L31.mlp.down_proj` `{6145, 4123, 7488}`, `#2 L31.self_attn.o_proj`, `#3 L30.linear_attn.out_proj`) across both datasets. Comparing R1 (`all`, `64` cols: fixed `6/7` loops, `+3/-4` at `α=4`, PPL `0.9801×`) vs R2 (`mlp_only`, `128` cols `L31.mlp+L30.mlp`: halved regressions `-4 -> -2` but collapsed loop fixes `6/7 -> 2/7`, `+1/-2`, `5` new loops; both `development_no_patch`) proves `L31.self_attn.o_proj` shares the 9B loop circuit while low Polaris loop density limits rescue headroom.
     - **`Qwen/Qwen3.6-35B-A3B` (`qwen36_35b_a3b_runs_r1`, 256-expert Sparse MoE, `66.97 GiB`, `A100`):** first live Sparse MoE localization succeeded end-to-end, identifying late always-active **`shared_expert.down_proj`** (`#1 L37`, `#2 L35`, `#3 L39`); dev **`93.75% -> 96.88%` (`31/32`, `0` loops, PPL `1.0036×`)**; fixed strict-BF16 Mamba cache `max_num_seqs` limit in `c139ad3`.
     - **`Qwen/Qwen3.8-27B` (`qwen38_27b_runs_r1`):** scored `95.31%` (`61/64`, `0` cap hits) on GSM8K.
-- **Active state:** WP05–WP07 empirical confirmation (`2/2` recent `outcome: confirmed`), WP08/WP09 live compact exact-patch export, WP10 speedups + Sparse MoE + multi-model presets, and WP11 hard-math benchmarks (`DATASET_TASK=deepmath|polaris`) are complete (`CLI run` remains disabled). Active next direction: **WP12 custom HuggingFace model & coding loop-repair support (`DATASET_TASK=coding`, starting with Apache-2.0 `DavidAU/Qwen3.5-9B-The-Defiant-Fable-Uncensored-Heretic-NEO-IMATRIX-MAX-MTP` on A100/L4)**.
+    - **`DavidAU/Qwen3.5-9B-The-Defiant-Fable-Uncensored-Heretic-NEO-IMATRIX-MAX-MTP` (`davidau_qwen35_9b_bigcodebench_r1`, `A100-40GB`, `6.5 min` / `391.3 s`, `fb39abc`):** first live custom HF model + Apache-2.0 BigCodeBench v0.1.4 (`1,105` tasks, isolated `python-unittest@1.0`) run passed cleanly (`29.69%` `19/64`, `64/64` usable & closed `</think>`, `0` syntax/timeout errors, **`0/64` loops / `0/64` caps**, max `1,612` tok) and properly abstained (`abstained_at_localization: no_literal_repetition`).
+- **Active state:** WP05–WP07 empirical confirmation (`2/2` recent `outcome: confirmed`), WP08/WP09 live compact exact-patch export, WP10 speedups + Sparse MoE + multi-model presets, WP11 hard-math benchmarks (`DATASET_TASK=deepmath|polaris`), and WP12 custom-model + BigCodeBench coding support (`DATASET_TASK=bigcodebench`) are live-verified (`CLI run` remains disabled). Active next step: test `DavidAU/Qwen3.5-9B-The-Defiant-Fable-Uncensored-Heretic-NEO-IMATRIX-MAX-MTP` on `DATASET_TASK=polaris` (`0/8` tier) on live A100 to measure looping density & circuit structure vs. stock `Qwen/Qwen3.5-9B`.
   The [advisory pilot][harness-pilot] remains fixture-tested only;
   instruction-level controls still apply.
 - **Decoupled external blockers:** MATH-500 (**WP02b**) and IFEval (**WP02c**)
   remain blocked on third-party dataset/NLP resource rights and do not block
-  MIT GSM8K, MIT DeepMath-103K, or Apache-2.0 Polaris-Dataset-53K discovery. Full 1,319-item WP02a reproduction remains optional.
+  MIT GSM8K, MIT DeepMath-103K, Apache-2.0 Polaris-Dataset-53K, or Apache-2.0 BigCodeBench discovery. Full 1,319-item WP02a reproduction remains optional.
 - Verified CPU test interpreter on this host: `.runs/wp00/cpu/bin/python`
   (Python 3.12, hash-locked CPU + `evaluation` + `dev` stack; no GPU present on
   this VM). Python `>=3.10`, locks, and ignored assets are unchanged. No
@@ -308,6 +310,7 @@ force-push. A blocked push does not invalidate local work or authorize expansion
 [wp10-multi-evidence]: docs/wp10-multimodel-2b-35b-moe-evidence-20261214.json
 [wp11-9b-evidence]: docs/wp11-qwen35-9b-deepmath-polaris-evidence-20261215.json
 [wp11-2b-evidence]: docs/wp11-qwen35-2b-deepmath-evidence-20261215.json
+[wp12-davidau-evidence]: docs/wp12-davidau-qwen35-9b-bigcodebench-evidence-20261215.json
 [harness-pilot]: docs/PLAN.md#outcome-checkpoint-hook-pilot
 [review]: docs/REVIEW.md
 [deep-review]: docs/REVIEW.md#10-deep-project-and-architecture-review-2026-12-04

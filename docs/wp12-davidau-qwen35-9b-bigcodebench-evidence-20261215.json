@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "record_type": "wp12_custom_model_coding_evidence_receipt",
+  "recorded_date": "2026-12-15",
+  "claim_status": "locally_reproduced",
+  "repair_acceptance_validated": false,
+  "validated_export_enabled": false,
+  "note": "First live WP12 end-to-end custom HuggingFace model + Apache-2.0 BigCodeBench v0.1.4 Python coding discovery run with isolated subprocess unittest grading. Pipeline executed cleanly and correctly abstained at localization (no_literal_repetition: 0/64 loops, 0/64 cap hits, max 1,612 tokens).",
+  "runs": {
+    "davidau_qwen35_9b_bigcodebench_r1": {
+      "drive_folder": "llm-loop-fix/davidau_qwen35_9b_bigcodebench_r1",
+      "code_commit": "fb39abc",
+      "experiment_id": "wp07-bigcodebench-discovery",
+      "model_repo": "DavidAU/Qwen3.5-9B-The-Defiant-Fable-Uncensored-Heretic-NEO-IMATRIX-MAX-MTP",
+      "model_revision": "60b8234bfe68666c2768b71ebf9a6cfea2bd2853",
+      "model_license": "Apache-2.0",
+      "model_type": "qwen3_5",
+      "shard_count": 5,
+      "total_shard_bytes": 19306304048,
+      "tensor_count": 775,
+      "mtp_tensor_count": 15,
+      "dataset": {
+        "task": "bigcodebench",
+        "source_ref": "bigcode/bigcodebench:data/v0.1.4-00000-of-00001.parquet",
+        "source_revision": "b74c0d0bf70d2c0bc459be537895cca163007f1a",
+        "license_id": "Apache-2.0",
+        "libs_mode": "available",
+        "exported_row_count": 1105,
+        "output_jsonl_sha256": "bdcd3ca63074713aac150ad2554e17e11264d5b7b89a1686fccd363e1196e456"
+      },
+      "hardware": {
+        "device_name": "NVIDIA A100-SXM4-40GB",
+        "cuda_capability": [8, 0],
+        "vram_total_bytes": 42405855232,
+        "peak_vram_bytes": 38527565824,
+        "runtime_label": "native:strict-bf16:vllm:0.35.0",
+        "vllm_quantization": "fp8",
+        "vllm_kv_cache_dtype": "auto",
+        "quantize_scope": "screen_only",
+        "early_stop_loop": true,
+        "flash_linear_attention": "0.6.1"
+      },
+      "receipt_sha256s": {
+        "environment_doctor_receipt": "edc27a09befed9bec3c65c5232a965eac91677fc124ac4597814f82a1d2b547b",
+        "model_stage_receipt": "b3a1bbbe18bd27d21802baccbdd1361107965f916f755a2490c14c8385f07d73",
+        "export_receipt": "b38cbcd24596dce102ee3186c71e9e8c96246c5ed93124ff49498b533a4ee0cf",
+        "splits_receipt": "7efc59fd09f919aae2a055ff9fb2196d25cd6e1f7f38051f76e45474f340f6ba",
+        "budget_contract": "3302f97115e84b1d396a9b7bf44dc42006254ee85e504da52d1bd3ade1e8939e",
+        "diag_base_telemetry": "6c3d054ba7df3daf80e9d8bce39418a34ba7835d411f56a0377beaecbeb788fc",
+        "diag_base_graded_summary": "992e3304d8a47f4d8a3e47ce39252b1e33e797060fe0de341cb30205b4ec862a",
+        "trial_candidates_receipt": "8542fb5d40c1d7851ce396f439b68db7a96022aa06422a758d3e404b91e31d80",
+        "discovery_summary_file": "441ecceea754c948f0d7b1dc5332a4715ea1a12e4968c06273b6dc30c9e64c56",
+        "discovery_summary_internal": "76cf85126721cf8576f102a9259475bb79be8158c5ad6ea34a49e24c60846a48"
+      },
+      "run_sha256s": {
+        "diagnostic": "7c5db11f8f6886e23821a184ec14db6e22dc8bb83da072ca1fa8e124a5c36b96",
+        "development": "1930fd767b2e2ba85fa996508744da9f7bcb7ec93495d763074403c174567902",
+        "confirmation_untouched": "61c0862e401d6164264374322a1bd862e4235975a8841a2b16c101a338bdf4b8"
+      },
+      "diagnostic_results": {
+        "items": 32,
+        "samples_per_item": 2,
+        "total_records": 64,
+        "elapsed_seconds": 391.33,
+        "tokens_per_second": 146.43,
+        "total_generated_tokens": 57302,
+        "grader": "python-unittest@1.0",
+        "accuracy_graded": 0.296875,
+        "correct": 19,
+        "incorrect": 45,
+        "usable": 64,
+        "non_usable": 0,
+        "thinking_closed": 64,
+        "ungraded": 0,
+        "cap_hits": 0,
+        "repetition_detected": 0,
+        "early_stop_loop_aborts": 0,
+        "failure_reasons": {
+          "unittest_failed": 45
+        },
+        "generated_token_quantiles": {
+          "min": 282,
+          "median": 893,
+          "p90": 1274,
+          "max": 1612
+        }
+      },
+      "overall_outcome": "abstained_at_localization",
+      "localization_outcome": "abstained",
+      "localization_abstention_reason": "no_literal_repetition",
+      "decision_takeaway": "Custom HF model staging, BigCodeBench v0.1.4 parquet export/library filtering, and isolated subprocess unittest grading all passed cleanly on live A100-40GB. DavidAU Qwen3.5-9B produced 0/64 loops (max 1,612 tok) on single-function BigCodeBench prompts, so the pipeline properly abstained. Next: test DavidAU Qwen3.5-9B on Polaris 0/8 (known to trigger ~22% looping in stock Qwen3.5-9B) to compare loop density and circuit structure."
+    }
+  }
+}
