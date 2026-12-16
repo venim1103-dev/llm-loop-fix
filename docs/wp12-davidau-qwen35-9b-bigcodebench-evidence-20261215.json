@@ -88,7 +88,125 @@
       "overall_outcome": "abstained_at_localization",
       "localization_outcome": "abstained",
       "localization_abstention_reason": "no_literal_repetition",
-      "decision_takeaway": "Custom HF model staging, BigCodeBench v0.1.4 parquet export/library filtering, and isolated subprocess unittest grading all passed cleanly on live A100-40GB. DavidAU Qwen3.5-9B produced 0/64 loops (max 1,612 tok) on single-function BigCodeBench prompts, so the pipeline properly abstained. Next: test DavidAU Qwen3.5-9B on Polaris 0/8 (known to trigger ~22% looping in stock Qwen3.5-9B) to compare loop density and circuit structure."
+      "decision_takeaway": "Custom HF model staging, BigCodeBench v0.1.4 parquet export/library filtering, and isolated subprocess unittest grading all passed cleanly on live A100-40GB. DavidAU Qwen3.5-9B produced 0/64 loops (max 1,612 tok) on single-function BigCodeBench prompts, so the pipeline properly abstained."
+    },
+    "davidau_qwen35_9b_polaris0_r1": {
+      "drive_folder": "llm-loop-fix/davidau_qwen35_9b_polaris0_r1",
+      "code_commit": "c78584a",
+      "experiment_id": "wp07-polaris-discovery",
+      "model_repo": "DavidAU/Qwen3.5-9B-The-Defiant-Fable-Uncensored-Heretic-NEO-IMATRIX-MAX-MTP",
+      "model_revision": "60b8234bfe68666c2768b71ebf9a6cfea2bd2853",
+      "model_license": "Apache-2.0",
+      "dataset": {
+        "task": "polaris",
+        "source_ref": "POLARIS-Project/Polaris-Dataset-53K:data/polaris-data-53K.jsonl",
+        "license_id": "Apache-2.0",
+        "pass_rate_tier": "0/8..0/8"
+      },
+      "hardware": {
+        "device_name": "NVIDIA A100-SXM4-40GB",
+        "runtime_label": "native:strict-bf16:vllm:0.35.0",
+        "screening_quantization": "fp8",
+        "confirmation_quantization": "strict-bf16",
+        "quantize_scope": "screen_only",
+        "probe_device_map": "full-gpu",
+        "total_arms": 9,
+        "total_wall_seconds": 10621.517,
+        "peak_vram_mib": 36748.75,
+        "pruned_arms_count": 3,
+        "reclaimed_bytes": 57918912144
+      },
+      "receipt_sha256s": {
+        "environment_doctor_receipt": "070e684f3cb2f18253ee11d469fe88841ddf818cdbda1e096fe0fdce5203e3fe",
+        "model_stage_receipt": "8588712ed310c2450929adc1615241f41cfa0bb6988182423142d882eb9e42be",
+        "export_receipt": "a97c742208b202275d4c94ce3b792bf10842c3cf399f94a6cebf6722f33fbfec",
+        "splits_receipt": "42da1e642f8dc871e148bc0175bb2a9fc215b62b3affb5d48ad3c57eac90c42be",
+        "budget_contract": "1036529ccb4dce1ae993307344267c8f5d90a7af493b9ad7d7631826ccf3d865",
+        "trial_candidates_receipt": "3d2e9ac2c83b0fd6b3622697f98dbb8408e51493b90fec16b744ece5a97b484a",
+        "selection_artifact_file": "15dc538e767a5ecdffb9b715ba95054e8c9c036ba915a217995e14130a4aa90c",
+        "selection_artifact_internal": "4dcb4f497214d9002d3be110f026e0d8633a16fe38c49c748d5d3cd53ac148f3",
+        "confirmation_report_file": "9a5ecfcd11a207d38d533f2212670889ee59fc8e4c2321cfdb0a99f147719269",
+        "confirmation_report_internal": "e9629554eb3350be254b167f3b9001b6ffe565c73410d6c44201a9967639c282",
+        "discovery_summary_file": "edd5a22ad98b6ea0fb00689e08223a1ff8b1d9a5c1891db850ee4a6d58904b40",
+        "discovery_summary_internal": "c44236c647963d549615ece86c86a5b19573793a606d60442ae0d6787f23767f"
+      },
+      "run_sha256s": {
+        "diagnostic": "7471fcdb434d88951de25ced0fdb40d436e29d21adf35d9fda79406ec7365137",
+        "development": "e19d881d1f1e97ed287af31d81c6b51de13b7319ed34e9627bf128de73449bbf",
+        "confirmation_spent": "85ab23faec1f937e555c9832301bb5bd47316d30b0e41e986fd54829ab03f866",
+        "clean_reference": "f1f9f365bb57ba1d9abdc33b5c27de24f122caf0f2ce86a90213ebc10fae4a13"
+      },
+      "localization": {
+        "baseline_sha256": "de103b1dd510f0d1b96ca10a2e94f1b0e7796f97cfb1b6d216f1c886811fb7b9",
+        "top_5_matrices": [
+          {"rank": 1, "module": "model.layers.31.mlp.down_proj", "combined": 10.3516, "act": 12.4206, "top_columns": [6145, 7027, 7488, 4123, 8249, 2701], "edited": true},
+          {"rank": 2, "module": "model.layers.31.self_attn.o_proj", "combined": 8.3479, "act": 6.0232, "top_columns": [2518, 1688, 1625, 1226, 2115, 644], "edited": true},
+          {"rank": 3, "module": "model.layers.30.linear_attn.out_proj", "combined": 3.9767, "act": 4.8265, "top_columns": [3623, 1560, 3667, 2006, 3324, 1619], "edited": false},
+          {"rank": 4, "module": "model.layers.29.mlp.down_proj", "combined": 3.9033, "act": 3.8293, "top_columns": [6318, 5398, 9499, 9023, 5382, 8800], "edited": false},
+          {"rank": 5, "module": "model.layers.30.mlp.down_proj", "combined": 3.8012, "act": 2.9070, "top_columns": [7270, 5640, 11531, 12077, 1783, 10623], "edited": false}
+        ]
+      },
+      "diagnostic_base": {
+        "accuracy": 0.625,
+        "correct": 40,
+        "total": 64,
+        "usable": 46,
+        "cap_hits": 18,
+        "repetition_detected": 19,
+        "elapsed_seconds": 2189.4,
+        "tokens_per_second": 593.2
+      },
+      "development": {
+        "max_dev_regression_rate": 0.05,
+        "base_clean_ppl": 4.0704,
+        "arms": {
+          "base": {"accuracy": 0.53125, "correct": 17, "usable": 25, "cap_hits": 7, "rep": 7, "ppl_ratio": 1.0},
+          "targeted_a2": {"accuracy": 0.625, "correct": 20, "delta_pp": 9.375, "rescued": 3, "regressed": 0, "usable": 27, "usable_reg": 1, "cap_hits": 5, "rep": 8, "ppl_ratio": 1.0202, "eligible": true, "selected": true},
+          "targeted_a3": {"accuracy": 0.5, "correct": 16, "delta_pp": -3.125, "rescued": 2, "regressed": 3, "usable": 23, "usable_reg": 4, "cap_hits": 8, "rep": 8, "ppl_ratio": 1.0371, "eligible": false},
+          "targeted_a4": {"accuracy": 0.59375, "correct": 19, "delta_pp": 6.25, "rescued": 3, "regressed": 1, "usable": 27, "usable_reg": 1, "cap_hits": 5, "rep": 7, "ppl_ratio": 1.0576, "eligible": true}
+        },
+        "outcome": "selected",
+        "selected_candidate_id": "targeted_a2"
+      },
+      "confirmation_strict_bf16": {
+        "base_accuracy": 0.65625,
+        "base_correct": 42,
+        "base_usable": 53,
+        "base_cap_hits": 11,
+        "base_rep": 12,
+        "candidate_accuracy": 0.671875,
+        "candidate_correct": 43,
+        "candidate_usable": 53,
+        "candidate_cap_hits": 11,
+        "candidate_rep": 12,
+        "mean_delta": 0.015625,
+        "rescued": 6,
+        "regressed": 5,
+        "usable_rescues": 6,
+        "usable_regressions": 6,
+        "ci_95": [-0.0916057417790881, 0.1228557417790881],
+        "permutation_p_value": 0.5098852819135953,
+        "outcome": "no_patch",
+        "failure_reasons": [
+          "confirmation_net_usability_not_improved",
+          "confirmation_ci_lower_not_positive",
+          "confirmation_permutation_p_exceeded"
+        ]
+      },
+      "clean_preservation_strict_bf16": {
+        "passed": true,
+        "clean_profile": "v2_greedy_nothink",
+        "base_accuracy": 0.96875,
+        "candidate_accuracy": 0.96875,
+        "rescued": 0,
+        "regressed": 0,
+        "base_usable": 32,
+        "candidate_usable": 32,
+        "usable_regressions": 0,
+        "ppl_ratio": 1.0201927221314226
+      },
+      "overall_outcome": "confirmation_no_patch",
+      "decision_takeaway": "Exact top-3 matrices (L31.mlp.down_proj, L31.self_attn.o_proj, L30.linear_attn.out_proj) and exact top L31.mlp columns {6145, 7488, 4123} survived DavidAU's uncensored/Heretic/NEO merge. targeted_a2 (alpha=2.0) passed strict 5% dev selection (+9.38 pp, +3/-0) and strict-BF16 clean preservation with 0 regressions (31/32 -> 31/32, 1.0202x PPL), but alpha=2.0 was too gentle to reduce loops on the low-loop confirmation split (caps 11->11, rep 12->12, +1.56 pp, p=0.510 -> principled confirmation_no_patch)."
     }
   }
 }
