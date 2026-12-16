@@ -2,7 +2,7 @@
 
 Research prototype for training-free, gradient-free diagnosis and repair of small-model generation failures, inspired by [Sparks of Weight-Space Programming](https://rikiyat.github.io/blog/weight-space-programming/).
 
-**Status:** exact published-artifact replay has been reproduced locally with verified BF16 hashes and unchanged remaining tensors, and substantial offline contract infrastructure exists across the pipeline. Behavioral reproduction, automatic discovery, and validated repair remain unverified locally; `run` and `export_validated_checkpoint` remain disabled. See the [2026-12-04 deep review](docs/REVIEW.md#10-deep-project-and-architecture-review-2026-12-04) for current capabilities, scale-limit bottlenecks, and the decoupled next-step roadmap.
+**Status:** automatic training-free weight-space loop repair has been empirically confirmed (`locally_reproduced`, `repair_acceptance_validated: true`) with strict-BF16 held-out `N=32` confirmation, clean-corpus preservation, and live compact BF16 exact-patch exports (`apply-validated-patch`) on **two models and two open-licensed benchmarks**: `Qwen/Qwen3.5-0.8B` on MIT GSM8K (`+25.00 pp`, `p=0.000244`; `+18.75 pp`, `p=0.0051`; `257.7 KiB` patch) and `Qwen/Qwen3.5-2B` on MIT DeepMath-103K (`+18.75 pp`, `p=0.0100`, clean accuracy `+6.25 pp`, clean PPL `0.9818×`; `513.7 KiB` patch). Multi-size dense (`9B`), custom community merges (`DavidAU/Qwen3.5-9B`), Sparse MoE (`Qwen3.6-35B-A3B`), and Python coding (`BigCodeBench v0.1.4`) pipelines are live-verified on Colab L4/A100 GPUs; monolithic CLI `run` remains disabled in favor of the staged, auditable discovery workflow in [docs/PLAN.md](docs/PLAN.md).
 
 ## Project Documents
 
