@@ -1413,6 +1413,7 @@ def build_trial_candidate_grid(
     limits: BatchLimits | None = None,
     dev_generations_dir: str = ".runs/wp07/dev",
     rematerialize_missing_shards: bool = False,
+    prefill_chunk_size: int | None = None,
 ) -> Dict[str, object]:
     """Localize on diagnostic records and materialize unvalidated trial checkpoints for NGC evaluation."""
     if type(diagnostic_run) is not EvaluationRunIdentity or diagnostic_run.profile.track != "validated_repair":
@@ -1431,6 +1432,8 @@ def build_trial_candidate_grid(
         raise ValueError(f"contrastive_mode must be one of {CONTRASTIVE_MODES}")
     if type(onset_window) is not int or onset_window < 1:
         raise ValueError("onset_window must be a positive integer")
+    if prefill_chunk_size is not None and (type(prefill_chunk_size) is not int or prefill_chunk_size < 1):
+        raise ValueError("prefill_chunk_size must be a positive integer or None")
     if (
         type(include_norm_matched_controls) is not bool
         or type(include_post_recovery_clean) is not bool
@@ -1586,6 +1589,12 @@ def build_trial_candidate_grid(
             )
         )
     )
+    from .probe import _supports_chunked_prefill
+
+    effective_prefill_chunk = prefill_chunk_size
+    if effective_prefill_chunk is None and max_seq_len > 36864 and _supports_chunked_prefill(model):
+        effective_prefill_chunk = 4096
+
     activations = collect_recorded_contrastive_activations(
         model,
         tuple(observed_records),
@@ -1598,6 +1607,7 @@ def build_trial_candidate_grid(
         contrastive_mode=contrastive_mode,
         onset_window=onset_window,
         include_routed_experts=include_routed,
+        prefill_chunk_size=effective_prefill_chunk,
     )
     if not activations.residual_clean_sum or not activations.residual_loop_sum:
         return _emit_abstained("insufficient_contrastive_spans")

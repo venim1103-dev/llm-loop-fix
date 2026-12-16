@@ -69,6 +69,155 @@ def build_coding_prompt(problem: str) -> str:
     return problem.strip() + "\n\n" + CODING_INSTRUCTION
 
 
+_AGENTIC_CODING_TEMPLATE_RE = re.compile(r"^coding_agentic_long_(\d+)tok_v1$")
+_MIN_AGENTIC_CONTEXT_TOKENS = 1024
+_MAX_AGENTIC_CONTEXT_TOKENS = 220000
+
+
+def format_agentic_coding_prompt_template(target_tokens: int) -> str:
+    """Return canonical prompt_template ID for a tunable agentic long-context coding prompt."""
+    if type(target_tokens) is not int or not (
+        _MIN_AGENTIC_CONTEXT_TOKENS <= target_tokens <= _MAX_AGENTIC_CONTEXT_TOKENS
+    ):
+        raise ValueError(
+            f"target_tokens must be an integer between {_MIN_AGENTIC_CONTEXT_TOKENS} and {_MAX_AGENTIC_CONTEXT_TOKENS}"
+        )
+    return f"coding_agentic_long_{target_tokens}tok_v1"
+
+
+def parse_agentic_coding_context_tokens(prompt_template: str) -> int | None:
+    """Parse coding_agentic_long_<N>tok_v1 into its integer target token count, or None."""
+    if type(prompt_template) is not str:
+        return None
+    match = _AGENTIC_CODING_TEMPLATE_RE.match(prompt_template)
+    if match is None:
+        return None
+    n = int(match.group(1))
+    if not (_MIN_AGENTIC_CONTEXT_TOKENS <= n <= _MAX_AGENTIC_CONTEXT_TOKENS):
+        return None
+    return n
+
+
+def build_agentic_coding_prompt(
+    problem: str,
+    *,
+    target_tokens: int,
+    seed_key: str = "default",
+) -> str:
+    """Wrap a coding specification in a deterministic multi-file repo + multi-turn agentic coding transcript.
+
+    Designed to reproduce realistic long-context agentic coding sessions (multi-file workspace reads,
+    grep results, pytest failure tracebacks, and iterative debugging turns) at a tunable token budget
+    while ending cleanly on the exact target BigCodeBench Python specification.
+    """
+    if not isinstance(problem, str) or not problem.strip():
+        raise ValueError("coding problem must be a nonempty string")
+    if type(target_tokens) is not int or not (
+        _MIN_AGENTIC_CONTEXT_TOKENS <= target_tokens <= _MAX_AGENTIC_CONTEXT_TOKENS
+    ):
+        raise ValueError(
+            f"target_tokens must be an integer between {_MIN_AGENTIC_CONTEXT_TOKENS} and {_MAX_AGENTIC_CONTEXT_TOKENS}"
+        )
+    if not isinstance(seed_key, str) or not seed_key.strip():
+        raise ValueError("seed_key must be a nonempty string")
+
+    subsystems = (
+        ("scheduler", "JobScheduler", "dispatch_batch", "TimeoutError"),
+        ("storage", "LedgerStore", "commit_snapshot", "IntegrityError"),
+        ("http_pool", "RetryClient", "send_idempotent", "ConnectionResetError"),
+        ("ast_pass", "SymbolResolver", "rewrite_imports", "SyntaxError"),
+        ("cache_lru", "BoundedCache", "evict_stale", "KeyError"),
+        ("metrics", "WindowAggregator", "flush_quantiles", "ValueError"),
+        ("diff_engine", "HunkApplier", "verify_context", "PatchConflictError"),
+        ("cli_runner", "PipelineDriver", "execute_stage", "RuntimeError"),
+    )
+    seed_digest = hashlib.sha256(f"agentic-coding:{seed_key}:{target_tokens}".encode("utf-8")).hexdigest()
+    seed_int = int(seed_digest[:12], 16)
+
+    tail_block = (
+        "\n========================================================================\n"
+        "ACTIVE TASK — IGNORE PRIOR UNRELATED MODULE LOGS AND SOLVE THIS EXACT SPEC\n"
+        "========================================================================\n"
+        f"{problem.strip()}\n\n"
+        f"{CODING_INSTRUCTION}"
+    )
+    header = (
+        "You are an autonomous Python software engineering agent working inside a large "
+        "multi-package repository. Below is your accumulated session context (repository files "
+        "inspected, grep results, failing pytest runs, and earlier debugging turns) followed by "
+        "the active standalone coding specification at the very end.\n\n"
+        f"Session ID: {seed_digest[:16]} | Context budget target: ~{target_tokens} tokens\n"
+        "========================================================================\n"
+        "WORKSPACE & AGENTIC TOOL TRANSCRIPT\n"
+        "========================================================================\n"
+    )
+    # ~3.55 UTF-8 chars/token under Qwen3.5 BPE keeps tokenized length safely near target_tokens
+    target_chars = int(target_tokens * 3.55)
+    body_budget = max(512, target_chars - len(header) - len(tail_block))
+
+    parts: list[str] = [header]
+    used_chars = 0
+    turn = 0
+    while used_chars < body_budget:
+        mod_name, cls_name, fn_name, err_name = subsystems[(seed_int + turn) % len(subsystems)]
+        rev = (seed_int + turn * 2654435761) & 0xFFFF
+        file_idx = turn // 2 + 1
+        retry_idx = (turn % 4) + 1
+        chunk = (
+            f"\n--- Turn {turn + 1:03d} | [Tool Call: read_file('src/workspace/{mod_name}_{file_idx:03d}.py')] ---\n"
+            f"```python\n"
+            f"from __future__ import annotations\n"
+            f"from dataclasses import dataclass, field\n"
+            f"from typing import Any, Dict, List, Optional, Tuple\n\n"
+            f"@dataclass\n"
+            f"class {cls_name}State_{rev:04x}:\n"
+            f"    epoch: int = {turn}\n"
+            f"    retries: int = {retry_idx}\n"
+            f"    pending: List[Tuple[str, int]] = field(default_factory=list)\n"
+            f"    checkpoints: Dict[str, float] = field(default_factory=dict)\n\n"
+            f"class {cls_name}_{file_idx:03d}:\n"
+            f"    \"\"\"Subsystem {mod_name} worker rev={rev:04x} (turn {turn + 1}).\"\"\"\n"
+            f"    def __init__(self, limit: int = {64 + (rev % 192)}, strict: bool = True) -> None:\n"
+            f"        self.limit = max(1, int(limit))\n"
+            f"        self.strict = bool(strict)\n"
+            f"        self.state = {cls_name}State_{rev:04x}()\n\n"
+            f"    def {fn_name}(self, items: List[Dict[str, Any]], token: Optional[str] = None) -> Dict[str, Any]:\n"
+            f"        accepted: List[str] = []\n"
+            f"        rejected: List[str] = []\n"
+            f"        score = 0.0\n"
+            f"        for idx, entry in enumerate(items[: self.limit]):\n"
+            f"            key = str(entry.get('id', f'{mod_name}-{{idx}}'))\n"
+            f"            weight = float(entry.get('weight', {(rev % 17) + 1} / 10.0))\n"
+            f"            if self.strict and weight < 0.0:\n"
+            f"                rejected.append(key)\n"
+            f"                continue\n"
+            f"            self.state.checkpoints[key] = round(weight * (idx + 1), 6)\n"
+            f"            accepted.append(key)\n"
+            f"            score += weight\n"
+            f"        return {{'module': '{mod_name}_{file_idx:03d}', 'token': token, 'accepted': len(accepted), 'rejected': len(rejected), 'score': round(score, 4)}}\n"
+            f"```\n"
+            f"[Tool Call: run_pytest('tests/test_{mod_name}_{file_idx:03d}.py -q')]\n"
+            f"[Tool Result: FAILED tests/test_{mod_name}_{file_idx:03d}.py::test_{fn_name}_edge_{retry_idx} — "
+            f"{err_name}: expected checksum {rev:04x} after retry #{retry_idx}, got {(rev ^ 0x5a5a):04x}; "
+            f"line {18 + (rev % 25)} in {fn_name}().]\n"
+            f"[Assistant Reflection #{turn + 1}]: Wait, let me re-check `{mod_name}_{file_idx:03d}.{fn_name}` "
+            f"because retry #{retry_idx} still triggered `{err_name}`. Let me inspect the next related module "
+            f"before finalizing the patch.\n"
+        )
+        remaining = body_budget - used_chars
+        if len(chunk) > remaining:
+            if remaining > 128:
+                parts.append(chunk[:remaining].rstrip() + "\n")
+                used_chars = body_budget
+            break
+        parts.append(chunk)
+        used_chars += len(chunk)
+        turn += 1
+
+    parts.append(tail_block)
+    return "".join(parts)
+
+
 def build_run_chat_template_input(
     run_identity: EvaluationRunIdentity, item: EvaluationItem, *, chat_template_sha256: str,
 ) -> dict[str, object]:
@@ -79,17 +228,43 @@ def build_run_chat_template_input(
     kwargs = profile.qwen35_chat_template_kwargs(chat_template_sha256=chat_template_sha256)
     if item.prompt is None or len(item.prompt) > 65536:
         raise ValueError("Prompt preparation requires a bounded literal user prompt")
+    agentic_target_tokens = (
+        parse_agentic_coding_context_tokens(profile.prompt_template)
+        if (profile.task == "bigcodebench" and profile.track == "validated_repair" and not item.instructions)
+        else None
+    )
     if profile.task == "ifeval" and profile.prompt_template == "ifeval_user_v1":
         content = item.prompt
     elif profile.task == "bigcodebench" and profile.prompt_template == "coding_python_v1" and not item.instructions:
         content = build_coding_prompt(item.prompt)
+    elif agentic_target_tokens is not None:
+        content = build_agentic_coding_prompt(
+            item.prompt,
+            target_tokens=agentic_target_tokens,
+            seed_key=item.item_id,
+        )
     elif profile.task in ("math500", "gsm8k", "deepmath", "polaris") and profile.prompt_template == "math_qwen_boxed_v1" and not item.instructions:
         content = build_math_prompt(item.prompt)
     else:
         raise ValueError("Unsupported task, item instructions or declared prompt template")
-    if len(content.encode("utf-8")) > 65536:
-        raise ValueError("Prepared user prompt exceeds 64 KiB UTF-8")
+    max_content_bytes = (
+        min(2 * 1048576, max(65536, agentic_target_tokens * 8))
+        if agentic_target_tokens is not None
+        else 65536
+    )
+    if len(content.encode("utf-8")) > max_content_bytes:
+        raise ValueError(f"Prepared user prompt exceeds {max_content_bytes} bytes UTF-8")
     return {"conversation": [{"role": "user", "content": content}], **kwargs}
+
+
+def _max_prompt_token_cap(run_identity: EvaluationRunIdentity) -> int:
+    if (
+        run_identity.profile.track == "validated_repair"
+        and run_identity.profile.task == "bigcodebench"
+        and parse_agentic_coding_context_tokens(run_identity.profile.prompt_template) is not None
+    ):
+        return 262144
+    return 65536
 
 
 def tokenize_run_chat_template_input(
@@ -98,7 +273,7 @@ def tokenize_run_chat_template_input(
 ) -> tuple[int, ...]:
     """Freeze declared callback tokens without authenticating tokenizer execution."""
     prepared = build_run_chat_template_input(run_identity, item, chat_template_sha256=chat_template_sha256)
-    limit = min(65536, run_identity.profile.max_model_len - run_identity.profile.max_new_tokens)
+    limit = min(_max_prompt_token_cap(run_identity), run_identity.profile.max_model_len - run_identity.profile.max_new_tokens)
     return _tokenize_prepared_chat_input(prepared, limit, apply_chat_template)
 
 
@@ -135,7 +310,7 @@ def capture_run_prompt_contexts(
     contexts = dict(thinking_open_from_prompt)
     prepared = tuple((item.item_id, build_run_chat_template_input(run_identity, item, chat_template_sha256=chat_template_sha256))
                      for item in sorted(run_identity.dataset.items, key=lambda item: item.item_id))
-    limit = min(65536, run_identity.profile.max_model_len - run_identity.profile.max_new_tokens)
+    limit = min(_max_prompt_token_cap(run_identity), run_identity.profile.max_model_len - run_identity.profile.max_new_tokens)
     result = {}
     total_tokens = 0
     for item_id, template_input in prepared:

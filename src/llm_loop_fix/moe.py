@@ -462,10 +462,11 @@ def compute_default_probe_capture_limits(
     layer_width = max(0, int(num_layers)) * max(0, int(hidden_size))
     proj_width = max(0, int(proj_in_features_sum))
     per_token_elements = max(1024 * 1024, layer_width + proj_width)
+    chunk_factor = max(4, (max_seq // 2048) + 4)
     return {
         "max_sequences": max(16, seq_n),
         "max_sequence_tokens": max_seq,
         "max_total_tokens": tot_tok,
-        "max_summary_elements": max(65536, seq_n * per_token_elements * 4),
+        "max_summary_elements": max(65536, seq_n * per_token_elements * chunk_factor),
         "max_reduction_elements": max(262144, tot_tok * per_token_elements * 2),
     }

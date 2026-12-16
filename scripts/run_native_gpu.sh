@@ -29,6 +29,9 @@ POLARIS_MAX_PASS_RATE=${POLARIS_MAX_PASS_RATE:-0}
 LOCAL_BIGCODEBENCH_SOURCE=${LOCAL_BIGCODEBENCH_SOURCE:-}
 BIGCODEBENCH_LIBS_MODE=${BIGCODEBENCH_LIBS_MODE:-available}
 CODING_THINKING=${CODING_THINKING:-1}
+CODING_CONTEXT_TOKENS=${CODING_CONTEXT_TOKENS:-0}
+CODING_TEMPERATURE=${CODING_TEMPERATURE:-0.6}
+CODING_MAX_NEW_TOKENS=${CODING_MAX_NEW_TOKENS:-0}
 
 ITEM_COUNT=${ITEM_COUNT:-16}
 DIAG_COUNT=${DIAG_COUNT:-16}
@@ -77,6 +80,7 @@ QUANTIZE_SCOPE=${QUANTIZE_SCOPE:-screen_only}
 TENSOR_PARALLEL_SIZE=${TENSOR_PARALLEL_SIZE:-1}
 MTP_SPECULATIVE_TOKENS=${MTP_SPECULATIVE_TOKENS:-0}
 PROBE_DEVICE_MAP=${PROBE_DEVICE_MAP:-}
+PROBE_CHUNK_SIZE=${PROBE_CHUNK_SIZE:-0}
 
 usage() {
     local code=${1:-2}
@@ -107,6 +111,9 @@ Environment variables:
   LOCAL_BIGCODEBENCH_SOURCE Optional pre-downloaded Apache-2.0 BigCodeBench v0.1.4 Parquet/JSONL file
   BIGCODEBENCH_LIBS_MODE    BigCodeBench library filter: available (default), stdlib, or all
   CODING_THINKING           1 (default, <think> reasoning) or 0 (non-thinking custom models) for bigcodebench
+  CODING_CONTEXT_TOKENS     Optional agentic long-context prompt target tokens for bigcodebench (0=short default; 1024..220000, e.g. 65536, 131072, 200000)
+  CODING_TEMPERATURE        Sampling temperature for bigcodebench (0.0=greedy, 0.2=low-temp coding, 0.6=default)
+  CODING_MAX_NEW_TOKENS     Optional max_new_tokens override for bigcodebench (0=use mode default; e.g. 8192 for 64K-200K long-context runs)
   ITEM_COUNT                Pilot item count (default: 16)
   DIAG_COUNT / DEV_COUNT / CONF_COUNT  Discovery train-split sizes (default: 16/16/16)
   SAMPLES_PER_ITEM          Samples per problem (default: 2)
@@ -142,6 +149,7 @@ Environment variables:
   TENSOR_PARALLEL_SIZE      vLLM tensor parallel degree: 1 (default), 2..16 (e.g. 2 for dual RTX 3090 NVLink), or auto (uses detected gpu_count)
   MTP_SPECULATIVE_TOKENS    Optional native Qwen3.5 MTP speculative tokens for discovery: 0 (default off) or 1..8 (best for 27B/35B at low batch)
   PROBE_DEVICE_MAP          Optional HuggingFace device_map for localize-candidates / measure-perplexity (e.g. "auto" for 35B+ MoE on 2x3090/CPU offload)
+  PROBE_CHUNK_SIZE          Optional KV-cached prefill chunk size in tokens for long-context probing (0=auto: 4096 when seq_len > 36864; e.g. 2048 or 4096)
 EOF
     exit "$code"
 }
@@ -267,6 +275,11 @@ case "$QUANTIZE_SCOPE" in
         exit 2
         ;;
 esac
+
+if ! [[ "$PROBE_CHUNK_SIZE" =~ ^[0-9]+$ ]]; then
+    printf 'ERROR: PROBE_CHUNK_SIZE must be a nonnegative integer (got %s)\n' "$PROBE_CHUNK_SIZE" >&2
+    exit 2
+fi
 
 run_cli() {
     PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" \
@@ -901,12 +914,14 @@ discovery_splits_match() {
         "$EFFECTIVE_MAX_NEW" "$EFFECTIVE_MAX_LEN" "$EXCLUDE_RUN_MANIFESTS" "$CLEAN_PROFILE" \
         "${EFFECTIVE_MODEL_REPO:-}" "${EFFECTIVE_MODEL_REVISION:-}" \
         "${DATASET_TASK:-gsm8k}" "${DEEPMATH_MIN_DIFFICULTY:-}" "${DEEPMATH_MAX_DIFFICULTY:-}" \
-        "${POLARIS_MIN_PASS_RATE:-}" "${POLARIS_MAX_PASS_RATE:-}" "${BIGCODEBENCH_LIBS_MODE:-available}" "${CODING_THINKING:-1}" <<'PY'
+        "${POLARIS_MIN_PASS_RATE:-}" "${POLARIS_MAX_PASS_RATE:-}" "${BIGCODEBENCH_LIBS_MODE:-available}" "${CODING_THINKING:-1}" \
+        "${CODING_CONTEXT_TOKENS:-0}" "${CODING_TEMPERATURE:-0.6}" "${EFFECTIVE_CLEAN_MAX_LEN:-$EFFECTIVE_MAX_LEN}" <<'PY'
 import hashlib
 import json
 from pathlib import Path
 import sys
 
+from llm_loop_fix.evaluation import format_agentic_coding_prompt_template
 from llm_loop_fix.prepare import V2_CLEAN_MAX_NEW_TOKENS
 from llm_loop_fix.records import EvaluationRunIdentity
 
@@ -935,6 +950,9 @@ pol_min_raw = (sys.argv[20] if len(sys.argv) > 20 else "").strip()
 pol_max_raw = (sys.argv[21] if len(sys.argv) > 21 else "").strip()
 bcb_libs_raw = (sys.argv[22] if len(sys.argv) > 22 else "").strip()
 coding_thinking_raw = (sys.argv[23] if len(sys.argv) > 23 else "1").strip()
+coding_ctx_raw = (sys.argv[24] if len(sys.argv) > 24 else "0").strip() or "0"
+coding_temp_raw = (sys.argv[25] if len(sys.argv) > 25 else "0.6").strip() or "0.6"
+clean_max_len_raw = (sys.argv[26] if len(sys.argv) > 26 else max_len_raw).strip() or max_len_raw
 try:
     splits_dir = Path(splits_dir_raw)
     clean_dir = Path(clean_dir_raw)
@@ -948,6 +966,8 @@ try:
     }.get(dataset_task)
     if expected_srec_type is None or srec.get("record_type") != expected_srec_type or srec.get("disjoint_verified") is not True:
         raise SystemExit(1)
+    expected_coding_template = "coding_python_v1"
+    expected_coding_temp = 0.6
     if dataset_task == "deepmath":
         if dm_min_raw:
             rec_min = srec.get("min_difficulty")
@@ -969,6 +989,11 @@ try:
     elif dataset_task == "bigcodebench":
         if bcb_libs_raw and srec.get("libs_mode") != bcb_libs_raw:
             raise SystemExit(1)
+        ctx_tokens = int(coding_ctx_raw)
+        expected_coding_template = (
+            format_agentic_coding_prompt_template(ctx_tokens) if ctx_tokens > 0 else "coding_python_v1"
+        )
+        expected_coding_temp = float(coding_temp_raw)
     if crec.get("record_type") != "prepared_clean_corpus":
         raise SystemExit(1)
     if crec.get("clean_profile", "v1_thinking") != clean_profile:
@@ -1018,6 +1043,8 @@ try:
         if (
             p.task != dataset_task
             or (dataset_task == "bigcodebench" and bool(p.thinking) != (coding_thinking_raw != "0"))
+            or (dataset_task == "bigcodebench" and p.prompt_template != expected_coding_template)
+            or (dataset_task == "bigcodebench" and abs(float(p.temperature) - expected_coding_temp) > 1e-9)
             or (model_repo and p.model_repo != model_repo)
             or (model_revision and p.model_revision != model_revision)
             or p.backend != backend
@@ -1058,7 +1085,7 @@ try:
         or cp.backend_version != backend_version
         or cp.dtype != dtype
         or cp.max_new_tokens != expected_clean_max_new
-        or cp.max_model_len != int(max_len_raw)
+        or cp.max_model_len != int(clean_max_len_raw)
         or cp.thinking != expected_clean_thinking
         or cp.temperature != expected_clean_temp
     ):
@@ -1250,6 +1277,7 @@ stage_discovery() {
         printf '[Native] Unsupported DATASET_TASK=%s (expected gsm8k, deepmath, polaris, or bigcodebench)\n' "$DATASET_TASK" >&2
         exit 2
     fi
+    EFFECTIVE_CLEAN_MAX_LEN="$EFFECTIVE_MAX_LEN"
     if [[ "$DATASET_TASK" == "bigcodebench" ]]; then
         if [[ "$BIGCODEBENCH_LIBS_MODE" != "available" && "$BIGCODEBENCH_LIBS_MODE" != "stdlib" && "$BIGCODEBENCH_LIBS_MODE" != "all" ]]; then
             printf '[Native] Unsupported BIGCODEBENCH_LIBS_MODE=%s (expected available, stdlib, or all)\n' "$BIGCODEBENCH_LIBS_MODE" >&2
@@ -1258,6 +1286,34 @@ stage_discovery() {
         if [[ "$CODING_THINKING" != "0" && "$CODING_THINKING" != "1" ]]; then
             printf '[Native] Unsupported CODING_THINKING=%s (expected 0 or 1)\n' "$CODING_THINKING" >&2
             exit 2
+        fi
+        if ! [[ "$CODING_CONTEXT_TOKENS" =~ ^[0-9]+$ ]] || { (( CODING_CONTEXT_TOKENS != 0 )) && { (( CODING_CONTEXT_TOKENS < 1024 )) || (( CODING_CONTEXT_TOKENS > 220000 )); }; }; then
+            printf '[Native] Unsupported CODING_CONTEXT_TOKENS=%s (expected 0 or integer in 1024..220000)\n' "$CODING_CONTEXT_TOKENS" >&2
+            exit 2
+        fi
+        if ! [[ "$CODING_TEMPERATURE" =~ ^([01](\.[0-9]+)?|2(\.0+)?)$ ]]; then
+            printf '[Native] Unsupported CODING_TEMPERATURE=%s (expected finite number in 0.0..2.0)\n' "$CODING_TEMPERATURE" >&2
+            exit 2
+        fi
+        if ! [[ "$CODING_MAX_NEW_TOKENS" =~ ^[0-9]+$ ]]; then
+            printf '[Native] Unsupported CODING_MAX_NEW_TOKENS=%s (expected nonnegative integer)\n' "$CODING_MAX_NEW_TOKENS" >&2
+            exit 2
+        fi
+        if (( CODING_MAX_NEW_TOKENS > 0 )); then
+            EFFECTIVE_MAX_NEW="$CODING_MAX_NEW_TOKENS"
+            if (( EFFECTIVE_CLEAN_MAX_LEN <= EFFECTIVE_MAX_NEW )); then
+                EFFECTIVE_CLEAN_MAX_LEN=$(( EFFECTIVE_MAX_NEW + 2048 ))
+            fi
+        fi
+        if (( CODING_CONTEXT_TOKENS > 0 )); then
+            local _ctx_headroom=$(( CODING_CONTEXT_TOKENS / 6 ))
+            if (( _ctx_headroom < 4096 )); then
+                _ctx_headroom=4096
+            fi
+            local _needed_len=$(( CODING_CONTEXT_TOKENS + _ctx_headroom + EFFECTIVE_MAX_NEW ))
+            if (( _needed_len > EFFECTIVE_MAX_LEN )); then
+                EFFECTIVE_MAX_LEN="$_needed_len"
+            fi
         fi
     fi
     local train_jsonl="$data_dir/gsm8k_train.jsonl"
@@ -1389,6 +1445,8 @@ stage_discovery() {
                 --samples-per-item "$SAMPLES_PER_ITEM"
                 --seed "$SEED"
                 --libs-mode "$BIGCODEBENCH_LIBS_MODE"
+                --context-target-tokens "$CODING_CONTEXT_TOKENS"
+                --temperature "$CODING_TEMPERATURE"
                 --backend "$EFFECTIVE_BACKEND"
                 --backend-version "$EFFECTIVE_BACKEND_VERSION"
                 --dtype "$EFFECTIVE_DTYPE"
@@ -1451,7 +1509,7 @@ stage_discovery() {
             --backend-version "$EFFECTIVE_BACKEND_VERSION"
             --dtype "$EFFECTIVE_DTYPE"
             --max-new-tokens "$EFFECTIVE_MAX_NEW"
-            --max-model-len "$EFFECTIVE_MAX_LEN"
+            --max-model-len "$EFFECTIVE_CLEAN_MAX_LEN"
             --clean-profile "$CLEAN_PROFILE"
             --git-commit "$git_commit"
         )
@@ -1468,8 +1526,9 @@ stage_discovery() {
                 "$EFFECTIVE_MODEL_REPO" "$POLARIS_MIN_PASS_RATE" "$POLARIS_MAX_PASS_RATE" \
                 "$DIAG_COUNT" "$DEV_COUNT" "$CONF_COUNT" "$EFFECTIVE_BACKEND" "$EFFECTIVE_BACKEND_VERSION"
         elif [[ "$DATASET_TASK" == "bigcodebench" ]]; then
-            printf '[Native] prepare-bigcodebench (model=%s, libs_mode=%s, thinking=%s, diag=%s, dev=%s, conf=%s, backend=%s@%s)\n' \
+            printf '[Native] prepare-bigcodebench (model=%s, libs_mode=%s, thinking=%s, ctx=%s, temp=%s, max_new=%s, max_len=%s, diag=%s, dev=%s, conf=%s, backend=%s@%s)\n' \
                 "$EFFECTIVE_MODEL_REPO" "$BIGCODEBENCH_LIBS_MODE" "$CODING_THINKING" \
+                "$CODING_CONTEXT_TOKENS" "$CODING_TEMPERATURE" "$EFFECTIVE_MAX_NEW" "$EFFECTIVE_MAX_LEN" \
                 "$DIAG_COUNT" "$DEV_COUNT" "$CONF_COUNT" "$EFFECTIVE_BACKEND" "$EFFECTIVE_BACKEND_VERSION"
         else
             printf '[Native] prepare-gsm8k (model=%s, mode=train-splits, diag=%s, dev=%s, conf=%s, backend=%s@%s)\n' \
@@ -1573,6 +1632,9 @@ stage_discovery() {
     if [[ -n "$PROBE_DEVICE_MAP" ]]; then
         loc_args+=(--device-map "$PROBE_DEVICE_MAP")
     fi
+    if (( PROBE_CHUNK_SIZE > 0 )); then
+        loc_args+=(--probe-chunk-size "$PROBE_CHUNK_SIZE")
+    fi
     if [[ "$EXCLUDE_CAP_HIT_CLEAN" == "1" ]]; then
         loc_args+=(--exclude-cap-hit-clean)
     fi
@@ -1584,8 +1646,8 @@ stage_discovery() {
             printf '[Native] Removing incomplete trial staging directory before retry: %s\n' "$trial_dir/trials"
             rm -rf "$trial_dir/trials"
         fi
-        printf '[Native] localize-candidates device=%s target_family=%s top_k_matrices=%s matrix_score=%s column_score=%s contrastive=%s(w=%s) alphas=%s -> %s\n' \
-            "$EFFECTIVE_DEVICE" "$TARGET_FAMILY" "$TOP_K_MATRICES" "$MATRIX_SCORE" "$COLUMN_SCORE" "$CONTRASTIVE_MODE" "$ONSET_WINDOW" "$ALPHAS" "$trial_dir"
+        printf '[Native] localize-candidates device=%s target_family=%s top_k_matrices=%s matrix_score=%s column_score=%s contrastive=%s(w=%s) probe_chunk=%s alphas=%s -> %s\n' \
+            "$EFFECTIVE_DEVICE" "$TARGET_FAMILY" "$TOP_K_MATRICES" "$MATRIX_SCORE" "$COLUMN_SCORE" "$CONTRASTIVE_MODE" "$ONSET_WINDOW" "$PROBE_CHUNK_SIZE" "$ALPHAS" "$trial_dir"
         HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 run_cli "${loc_args[@]}" >/dev/null
         stage_mirror
     fi

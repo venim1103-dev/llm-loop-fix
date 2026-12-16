@@ -496,6 +496,18 @@ def main() -> None:
     prep_bcb.add_argument("--samples-per-item", type=int, default=2)
     prep_bcb.add_argument("--seed", type=int, default=0)
     prep_bcb.add_argument("--libs-mode", choices=BIGCODEBENCH_LIBS_MODES, default="available")
+    prep_bcb.add_argument(
+        "--context-target-tokens",
+        type=int,
+        default=0,
+        help="Optional agentic long-context prompt target tokens (0=short coding_python_v1; 1024..220000=agentic multi-file coding transcript)",
+    )
+    prep_bcb.add_argument(
+        "--temperature",
+        type=float,
+        default=0.6,
+        help="Sampling temperature for BigCodeBench profile (0.0=greedy, default 0.6)",
+    )
     prep_bcb.add_argument("--no-thinking", action="store_true", help="Disable thinking tags for non-thinking custom models")
     prep_bcb.add_argument("--backend", choices=("vllm", "transformers"), default="vllm")
     prep_bcb.add_argument("--backend-version", default="0.20.1+7124b12a.nv26.5.50625635")
@@ -698,6 +710,12 @@ def main() -> None:
     loc_cand.add_argument(
         "--device-map",
         help="Optional HuggingFace device_map (e.g. 'auto' for multi-GPU / CPU-offloaded 35B+ MoE checkpoints)",
+    )
+    loc_cand.add_argument(
+        "--probe-chunk-size",
+        type=int,
+        default=0,
+        help="Optional KV-cached prefill chunk size in tokens for 64K-200K long-context activation probing (0=auto: 4096 when seq_len > 36864)",
     )
     loc_cand.add_argument("--dev-generations-dir", default=".runs/wp07/dev")
     loc_cand.add_argument(
@@ -1423,6 +1441,8 @@ def main() -> None:
                 seed=args.seed,
                 samples_per_item=args.samples_per_item,
                 libs_mode=args.libs_mode,
+                context_target_tokens=args.context_target_tokens,
+                temperature=args.temperature,
                 thinking=not args.no_thinking,
                 backend=args.backend,
                 backend_version=args.backend_version,
@@ -1604,6 +1624,7 @@ def main() -> None:
                 position_convention=args.position_convention,
                 include_post_recovery_clean=not args.no_post_recovery_clean,
                 balance_by=args.balance_by,
+                prefill_chunk_size=(args.probe_chunk_size if args.probe_chunk_size > 0 else None),
                 limits=limits,
                 dev_generations_dir=args.dev_generations_dir,
                 rematerialize_missing_shards=args.rematerialize_missing_shards,

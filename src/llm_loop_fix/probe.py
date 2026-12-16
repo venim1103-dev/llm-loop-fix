@@ -452,6 +452,48 @@ def _probe_forward_kwargs(model: nn.Module) -> Dict[str, Any]:
     return kwargs
 
 
+def _supports_chunked_prefill(model: nn.Module) -> bool:
+    """Return True if model.forward accepts past_key_values and use_cache (or **kwargs)."""
+    try:
+        params = inspect.signature(model.forward).parameters
+    except (TypeError, ValueError):
+        return False
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    return has_var_kw or ("past_key_values" in params and "use_cache" in params)
+
+
+def _clip_slices_to_chunk(
+    spans: Tuple[slice, ...],
+    chunk_start: int,
+    chunk_end: int,
+) -> Tuple[slice, ...]:
+    """Project sequence-level [start, stop) slices onto a [chunk_start, chunk_end) window."""
+    clipped: List[slice] = []
+    for span in spans:
+        lo = max(span.start, chunk_start)
+        hi = min(span.stop, chunk_end)
+        if hi > lo:
+            clipped.append(slice(lo - chunk_start, hi - chunk_start))
+    return tuple(clipped)
+
+
+def _merge_span_summary(
+    store: Dict[Any, Dict[str, Tuple[torch.Tensor, int]]],
+    key: Any,
+    incoming: Dict[str, Tuple[torch.Tensor, int]],
+) -> None:
+    """Accumulate per-chunk (sum_vec, count) span statistics into store[key]."""
+    if not incoming:
+        return
+    dest = store.setdefault(key, {})
+    for label, (vec, cnt) in incoming.items():
+        if label in dest:
+            prev_vec, prev_cnt = dest[label]
+            dest[label] = (prev_vec + vec, prev_cnt + cnt)
+        else:
+            dest[label] = (vec, cnt)
+
+
 @torch.no_grad()
 def collect_contrastive_activations(
     model: nn.Module,
@@ -667,6 +709,7 @@ def collect_recorded_contrastive_activations(
     contrastive_mode: ContrastiveMode = "pooled",
     onset_window: int = 512,
     include_routed_experts: bool = False,
+    prefill_chunk_size: Optional[int] = None,
 ) -> TrajectoryActivations:
     """Reduce declared recorded spans; optional work bounds do not authenticate a run.
 
@@ -688,6 +731,10 @@ def collect_recorded_contrastive_activations(
     When `include_routed_experts=True` (or when `target_projections` names routed experts),
     hooks per-layer MoE routers alongside unfused routed experts and accumulates exact
     routing-frequency-weighted expected activations `E[g_{t,e} * x_{t,e}]`.
+    When `prefill_chunk_size` is a positive integer, sequences longer than `prefill_chunk_size`
+    are streamed through `model(..., use_cache=True, past_key_values=...)` in bounded chunks
+    (zero hook work on prompt-only chunks; exact sum/count accumulation across generated spans),
+    enabling activation probing on 64K-200K+ long-context trajectories without activation OOM.
     """
     if type(convention) is not str or convention not in ("observed_token", "predictive_next_token"):
         raise ValueError("Recorded probe requires an explicit supported position convention")
@@ -705,6 +752,8 @@ def collect_recorded_contrastive_activations(
         raise ValueError(f"Recorded probe contrastive_mode must be one of {CONTRASTIVE_MODES}")
     if type(onset_window) is not int or onset_window < 1:
         raise ValueError("Recorded probe onset_window must be a positive integer")
+    if prefill_chunk_size is not None and (type(prefill_chunk_size) is not int or prefill_chunk_size < 1):
+        raise ValueError("Recorded probe prefill_chunk_size must be a positive integer or None")
     if capture_budget is not None and type(capture_budget) is not ProbeCaptureBudget:
         raise ValueError("Probe capture budget requires a frozen ProbeCaptureBudget")
     if type(records) not in (list, tuple) or not records or any(not isinstance(r, GenerationRecord) for r in records):
@@ -898,6 +947,8 @@ def collect_recorded_contrastive_activations(
 
     def summarize_spans(hidden: torch.Tensor, *, allow_2d: bool = False) -> Dict[str, Tuple[torch.Tensor, int]]:
         nonlocal summary_elements, reduction_elements
+        if not active_cleans and not active_loops:
+            return {}
         values = _normalize_single_sequence_activation(hidden, expected_sequence_tokens, allow_2d=allow_2d)
         summary: Dict[str, Tuple[torch.Tensor, int]] = {}
         for label, spans in (("clean", active_cleans), ("loop", active_loops)):
@@ -925,6 +976,8 @@ def collect_recorded_contrastive_activations(
         hidden: torch.Tensor,
     ) -> Dict[str, Tuple[torch.Tensor, int]]:
         nonlocal summary_elements, reduction_elements
+        if active_clean_count <= 0 and active_loop_count <= 0:
+            return {}
         if not isinstance(hidden, torch.Tensor):
             raise ValueError(f"Routed expert hook requires Tensor input for {name}")
         routing_for_layer = current_layer_routing.get(layer_idx)
@@ -984,12 +1037,14 @@ def collect_recorded_contrastive_activations(
     def make_layer_hook(idx: int):
         def hook(_mod, _inp, out):
             hidden = out[0] if isinstance(out, tuple) else out
-            current_layer_outputs[idx] = summarize_spans(hidden, allow_2d=False)
+            _merge_span_summary(current_layer_outputs, idx, summarize_spans(hidden, allow_2d=False))
 
         return hook
 
     def make_router_hook(idx: int, top_k: int, norm_topk: bool):
         def hook(_mod, _inp, out):
+            if active_clean_count <= 0 and active_loop_count <= 0:
+                return
             current_layer_routing[idx] = _extract_routing_map(out, expected_sequence_tokens, top_k, norm_topk)
 
         return hook
@@ -1001,9 +1056,9 @@ def collect_recorded_contrastive_activations(
         def hook(_mod, inp, _out):
             x = inp[0] if isinstance(inp, tuple) else inp
             if is_routed:
-                current_proj_inputs[name] = summarize_routed_expert_spans(name, layer_idx, exp_idx, x)
+                _merge_span_summary(current_proj_inputs, name, summarize_routed_expert_spans(name, layer_idx, exp_idx, x))
             else:
-                current_proj_inputs[name] = summarize_spans(x, allow_2d=True)
+                _merge_span_summary(current_proj_inputs, name, summarize_spans(x, allow_2d=True))
 
         return hook
 
@@ -1027,24 +1082,65 @@ def collect_recorded_contrastive_activations(
         if device.type == "meta":
             device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
         fwd_kwargs = _probe_forward_kwargs(model)
+        can_chunk = _supports_chunked_prefill(model)
         use_item_balancing = prompt_balanced and balance_by == "item"
         for item_id, token_ids, clean_slices, loop_slices in prepared_items:
             current_layer_outputs.clear()
             current_proj_inputs.clear()
             current_layer_routing.clear()
-            active_cleans = clean_slices
-            active_loops = loop_slices
-            expected_sequence_tokens = len(token_ids)
-            if routed_projs:
-                active_clean_mask, active_clean_count = _build_span_mask(clean_slices, expected_sequence_tokens)
-                active_loop_mask, active_loop_count = _build_span_mask(loop_slices, expected_sequence_tokens)
+            seq_len = len(token_ids)
+            seq_clean_count = sum(max(0, s.stop - s.start) for s in clean_slices)
+            seq_loop_count = sum(max(0, s.stop - s.start) for s in loop_slices)
+
+            if prefill_chunk_size is not None and seq_len > prefill_chunk_size:
+                if not can_chunk:
+                    raise ValueError(
+                        "Chunked-prefill probing requires a model whose forward() accepts past_key_values and use_cache"
+                    )
+                all_spans = clean_slices + loop_slices
+                effective_len = max((s.stop for s in all_spans), default=seq_len)
+                past_kv: Any = None
+                chunk_base_kwargs = {**fwd_kwargs, "use_cache": True}
+                for chunk_start in range(0, effective_len, prefill_chunk_size):
+                    chunk_end = min(chunk_start + prefill_chunk_size, effective_len)
+                    current_layer_routing.clear()
+                    active_cleans = _clip_slices_to_chunk(clean_slices, chunk_start, chunk_end)
+                    active_loops = _clip_slices_to_chunk(loop_slices, chunk_start, chunk_end)
+                    expected_sequence_tokens = chunk_end - chunk_start
+                    if routed_projs and (active_cleans or active_loops):
+                        active_clean_mask, active_clean_count = _build_span_mask(active_cleans, expected_sequence_tokens)
+                        active_loop_mask, active_loop_count = _build_span_mask(active_loops, expected_sequence_tokens)
+                    else:
+                        active_clean_mask = None
+                        active_loop_mask = None
+                        active_clean_count = 0
+                        active_loop_count = 0
+                    chunk_tensor = torch.tensor(token_ids[chunk_start:chunk_end], dtype=torch.int64)
+                    call_kwargs = dict(chunk_base_kwargs)
+                    if past_kv is not None:
+                        call_kwargs["past_key_values"] = past_kv
+                    out = model(chunk_tensor.unsqueeze(0).to(device), **call_kwargs)
+                    past_kv = getattr(out, "past_key_values", None)
+                    if past_kv is None and isinstance(out, tuple) and len(out) > 1:
+                        past_kv = out[1]
+                    del out
+                    if past_kv is None and chunk_end < effective_len:
+                        raise ValueError("Model forward() did not return past_key_values during chunked-prefill probing")
+                del past_kv
             else:
-                active_clean_mask = None
-                active_loop_mask = None
-                active_clean_count = 0
-                active_loop_count = 0
-            seq_tensor = torch.tensor(token_ids, dtype=torch.int64)
-            model(seq_tensor.unsqueeze(0).to(device), **fwd_kwargs)
+                active_cleans = clean_slices
+                active_loops = loop_slices
+                expected_sequence_tokens = seq_len
+                if routed_projs:
+                    active_clean_mask, active_clean_count = _build_span_mask(clean_slices, expected_sequence_tokens)
+                    active_loop_mask, active_loop_count = _build_span_mask(loop_slices, expected_sequence_tokens)
+                else:
+                    active_clean_mask = None
+                    active_loop_mask = None
+                    active_clean_count = 0
+                    active_loop_count = 0
+                seq_tensor = torch.tensor(token_ids, dtype=torch.int64)
+                model(seq_tensor.unsqueeze(0).to(device), **fwd_kwargs)
             if device.type == "cuda":
                 torch.cuda.empty_cache()
             # Ensure unrouted sparse experts still contribute zero to the unbiased expected residual denominator
@@ -1052,10 +1148,10 @@ def collect_recorded_contrastive_activations(
                 for name, (_lidx, _eidx, mod) in routed_projs.items():
                     if name not in current_proj_inputs:
                         zero_summary: Dict[str, Tuple[torch.Tensor, int]] = {}
-                        if active_clean_count > 0:
-                            zero_summary["clean"] = (torch.zeros(mod.in_features, dtype=torch.float32), active_clean_count)
-                        if active_loop_count > 0:
-                            zero_summary["loop"] = (torch.zeros(mod.in_features, dtype=torch.float32), active_loop_count)
+                        if seq_clean_count > 0:
+                            zero_summary["clean"] = (torch.zeros(mod.in_features, dtype=torch.float32), seq_clean_count)
+                        if seq_loop_count > 0:
+                            zero_summary["loop"] = (torch.zeros(mod.in_features, dtype=torch.float32), seq_loop_count)
                         if zero_summary:
                             current_proj_inputs[name] = zero_summary
             if loop_slices:

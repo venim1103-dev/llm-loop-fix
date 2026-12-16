@@ -14,10 +14,13 @@ import pytest
 from llm_loop_fix.cli import main as cli_main
 from llm_loop_fix.discovery import write_wp07_budget_contract
 from llm_loop_fix.evaluation import (
+    build_agentic_coding_prompt,
     build_run_chat_template_input,
     evaluate_coding_generation,
     evaluate_generation_batch,
     extract_python_code,
+    format_agentic_coding_prompt_template,
+    parse_agentic_coding_context_tokens,
 )
 from llm_loop_fix.pilot import (
     APACHE_BIGCODEBENCH_HF_REPO,
@@ -33,6 +36,7 @@ from llm_loop_fix.records import (
     SOURCE_CHAT_TEMPLATE_SHA256,
     SOURCE_MODEL_REPO,
     SOURCE_MODEL_REVISION,
+    BatchLimits,
     DatasetManifest,
     EvaluationItem,
     EvaluationProfile,
@@ -573,3 +577,269 @@ def test_export_bigcodebench_hf_symlinked_parquet_blob(
     assert called_with == [blob.resolve()]
     assert rec.source_kind == "hf_parquet"
     assert rec.row_count == 1
+
+
+def test_agentic_long_context_prompt_template_and_builder() -> None:
+    tpl = format_agentic_coding_prompt_template(65536)
+    assert tpl == "coding_agentic_long_65536tok_v1"
+    assert parse_agentic_coding_context_tokens(tpl) == 65536
+    assert parse_agentic_coding_context_tokens("coding_python_v1") is None
+    assert parse_agentic_coding_context_tokens("coding_agentic_long_512tok_v1") is None
+    assert parse_agentic_coding_context_tokens("coding_agentic_long_300000tok_v1") is None
+    with pytest.raises(ValueError):
+        format_agentic_coding_prompt_template(512)
+    with pytest.raises(ValueError):
+        format_agentic_coding_prompt_template(250000)
+
+    spec = "Write `task_func(x: int) -> int` returning x * 2."
+    p_small = build_agentic_coding_prompt(spec, target_tokens=2048, seed_key="bigcodebench-item-1")
+    p_small_again = build_agentic_coding_prompt(spec, target_tokens=2048, seed_key="bigcodebench-item-1")
+    p_other = build_agentic_coding_prompt(spec, target_tokens=2048, seed_key="bigcodebench-item-2")
+    p_large = build_agentic_coding_prompt(spec, target_tokens=8192, seed_key="bigcodebench-item-1")
+
+    assert p_small == p_small_again
+    assert p_small != p_other
+    assert len(p_large) > len(p_small) * 3
+    assert "Tool Call: read_file(" in p_small
+    assert "ACTIVE TASK" in p_small
+    assert "FAILED tests/" in p_small
+    assert spec in p_small[-512:]
+    assert "```python" in p_small[-512:]
+
+
+def test_prepare_bigcodebench_agentic_long_context_greedy_and_200k_envelope(tmp_path: Path) -> None:
+    src = _write_synthetic_bigcodebench_jsonl(tmp_path / "raw_bcb.jsonl", count=40)
+    exported = tmp_path / "bigcodebench_train.jsonl"
+    export_apache_bigcodebench_jsonl(exported, local_source=src, libs_mode="available")
+
+    captured_lengths: list[int] = []
+
+    def _counting_renderer(prompt_text: str) -> tuple[tuple[int, ...], bool]:
+        captured_lengths.append(len(prompt_text))
+        return (101, 102, 103, 104), True
+
+    splits_dir = tmp_path / "splits_long"
+    rec = prepare_bigcodebench_train_splits(
+        exported,
+        splits_dir,
+        diagnostic_count=4,
+        development_count=4,
+        confirmation_count=4,
+        samples_per_item=2,
+        seed=0,
+        libs_mode="available",
+        context_target_tokens=65536,
+        temperature=0.0,
+        thinking=True,
+        backend="vllm",
+        backend_version="0.35.0",
+        dtype="bfloat16",
+        max_new_tokens=8192,
+        max_model_len=34816,
+        render_prompt_fn=_counting_renderer,
+    )
+    assert rec.context_target_tokens == 65536
+    assert rec.coding_temperature == 0.0
+    assert len(captured_lengths) == 12
+    assert all(length > 200_000 for length in captured_lengths)
+
+    diag_ident = EvaluationRunIdentity.from_json((splits_dir / "diagnostic" / "run.json").read_text(encoding="utf-8"))
+    expected_max_len = 65536 + (65536 // 6) + 8192
+    assert diag_ident.profile.prompt_template == "coding_agentic_long_65536tok_v1"
+    assert diag_ident.profile.max_new_tokens == 8192
+    assert diag_ident.profile.max_model_len == expected_max_len
+    assert diag_ident.profile.temperature == 0.0
+    assert diag_ident.profile.top_p == 1.0
+    assert diag_ident.profile.top_k == 1
+    vllm_kw = diag_ident.profile.vllm_sampling_kwargs(backend_version="0.35.0")
+    assert vllm_kw["temperature"] == 0.0
+    assert vllm_kw["top_p"] == 1.0
+    assert vllm_kw["top_k"] == -1
+
+    # Verify build_run_chat_template_input expands agentic prompt cleanly without hitting 64KiB cap
+    item0 = diag_ident.dataset.items[0]
+    chat_in = build_run_chat_template_input(
+        diag_ident, item0, chat_template_sha256=SOURCE_CHAT_TEMPLATE_SHA256
+    )
+    assert len(chat_in["conversation"]) == 1 and chat_in["conversation"][0]["role"] == "user"
+    assert len(chat_in["conversation"][0]["content"]) > 200_000
+    assert item0.prompt is not None and item0.prompt in chat_in["conversation"][0]["content"]
+
+    # Verify 200K validated_repair prompt snapshot + BatchLimits envelope work while source_reproduction stays capped at 65536
+    long_profile = EvaluationProfile(
+        track="validated_repair",
+        task="bigcodebench",
+        model_repo=SOURCE_MODEL_REPO,
+        model_revision=SOURCE_MODEL_REVISION,
+        tokenizer_repo=SOURCE_MODEL_REPO,
+        tokenizer_revision=SOURCE_MODEL_REVISION,
+        chat_template_sha256=SOURCE_CHAT_TEMPLATE_SHA256,
+        backend="vllm",
+        backend_version="0.35.0",
+        dtype="bfloat16",
+        thinking=True,
+        temperature=0.2,
+        top_p=0.95,
+        top_k=20,
+        presence_penalty=0.0,
+        max_new_tokens=8192,
+        max_model_len=241525,
+        grader="python-unittest",
+        grader_version="1.0",
+        prompt_template="coding_agentic_long_200000tok_v1",
+        extraction_version="code-fenced-v1",
+        dependency_lock_sha256="0" * 64,
+        eos_token_ids=QWEN35_EXPECTED_EOS_TOKEN_IDS,
+        samples_per_item=2,
+    )
+    long_run = EvaluationRunIdentity(DatasetManifest((item0,)), long_profile, "e" * 40)
+    long_limits = BatchLimits.for_run(long_run)
+    assert long_limits.max_prompt_context_bytes > 2_000_000
+    snap = long_run.snapshot_prompt_contexts(
+        {item0.item_id: (tuple(range(200_000)), True)},
+        limits=long_limits,
+    )
+    assert snap is not None and len(snap[item0.item_id][0]) == 200_000
+
+    # Verify discovery_splits_match catches CODING_CONTEXT_TOKENS and CODING_TEMPERATURE mismatches
+    clean_dir = tmp_path / "clean_reference"
+    prepare_clean_corpus(
+        clean_dir,
+        use_builtin_mit_corpus=True,
+        item_count=4,
+        backend="vllm",
+        backend_version="0.35.0",
+        dtype="bfloat16",
+        max_new_tokens=8192,
+        max_model_len=34816,
+        clean_profile="v2_greedy_nothink",
+        render_prompt_fn=_nothink_renderer,
+    )
+    repo_root = Path(__file__).resolve().parents[1]
+    script_text = (repo_root / "scripts" / "run_native_gpu.sh").read_text(encoding="utf-8")
+    match = re.search(r"(discovery_splits_match\(\) \{.*?\n\})", script_text, flags=re.DOTALL)
+    assert match is not None
+
+    def _run_long_match(ctx_tokens: int, temp: str, clean_max_len: int = 34816) -> int:
+        harness = (
+            "set -euo pipefail\n"
+            f"REPO_ROOT={json.dumps(str(repo_root))}\n"
+            f"PYTHON_BIN={json.dumps(sys.executable)}\n"
+            "DIAG_COUNT=4\nDEV_COUNT=4\nCONF_COUNT=4\nSAMPLES_PER_ITEM=2\nSEED=0\n"
+            "EFFECTIVE_BACKEND=vllm\nEFFECTIVE_BACKEND_VERSION=0.35.0\n"
+            f"EFFECTIVE_DTYPE=bfloat16\nEFFECTIVE_MAX_NEW=8192\nEFFECTIVE_MAX_LEN={expected_max_len}\n"
+            f"EFFECTIVE_CLEAN_MAX_LEN={clean_max_len}\n"
+            "EXCLUDE_RUN_MANIFESTS=\n"
+            "CLEAN_PROFILE=v2_greedy_nothink\n"
+            "DATASET_TASK=bigcodebench\n"
+            "BIGCODEBENCH_LIBS_MODE=available\n"
+            "CODING_THINKING=1\n"
+            f"CODING_CONTEXT_TOKENS={ctx_tokens}\n"
+            f"CODING_TEMPERATURE={temp}\n"
+            f"{match.group(1)}\n"
+            f"discovery_splits_match {json.dumps(str(splits_dir))} {json.dumps(str(clean_dir))}\n"
+        )
+        return subprocess.run(["bash", "-c", harness], capture_output=True, text=True, check=False).returncode
+
+    assert _run_long_match(65536, "0.0") == 0
+    assert _run_long_match(0, "0.0") != 0
+    assert _run_long_match(32768, "0.0") != 0
+    assert _run_long_match(65536, "0.6") != 0
+
+    # Verify Colab notebook exposes all long-context coding + chunked probing controls
+    nb = json.loads((repo_root / "notebooks" / "colab_l4_a100_runner.ipynb").read_text(encoding="utf-8"))
+    code_cells = ["".join(cell.get("source", [])) for cell in nb["cells"] if cell.get("cell_type") == "code"]
+    joined = "\n".join(code_cells)
+    for key in ("CODING_CONTEXT_TOKENS", "CODING_TEMPERATURE", "CODING_MAX_NEW_TOKENS", "PROBE_CHUNK_SIZE"):
+        assert key in joined
+
+
+def test_torch_chunked_prefill_matches_single_pass_exact() -> None:
+    torch = pytest.importorskip("torch")
+    nn = torch.nn
+    from types import SimpleNamespace
+
+    from llm_loop_fix.detector import observe_generation_health
+    from llm_loop_fix.probe import collect_recorded_contrastive_activations
+
+    class _CausalPrefixLayer(nn.Module):
+        def __init__(self, hidden: int):
+            super().__init__()
+            self.mlp = nn.Module()
+            self.mlp.up_proj = nn.Linear(hidden, hidden, bias=False)
+            self.mlp.down_proj = nn.Linear(hidden, hidden, bias=False)
+
+        def forward(self, x, past_sum=None):
+            # Stateful causal cumulative sum so chunked prefill strictly depends on past_key_values!
+            csum = torch.cumsum(x, dim=1)
+            if past_sum is not None:
+                csum = csum + past_sum
+            next_sum = csum[:, -1:, :].detach()
+            h = self.mlp.down_proj(torch.relu(self.mlp.up_proj(csum)))
+            return x + 0.1 * h, next_sum
+
+    class _CausalChunkableModel(nn.Module):
+        def __init__(self, vocab: int = 32, hidden: int = 8):
+            super().__init__()
+            self.config = SimpleNamespace(model_type="qwen3_5")
+            self.model = nn.Module()
+            self.model.embed_tokens = nn.Embedding(vocab, hidden)
+            self.model.layers = nn.ModuleList([_CausalPrefixLayer(hidden), _CausalPrefixLayer(hidden)])
+            self.lm_head = nn.Linear(hidden, vocab, bias=False)
+
+        def forward(self, input_ids, use_cache=False, past_key_values=None, logits_to_keep=None):
+            h = self.model.embed_tokens(input_ids)
+            next_past = []
+            for idx, layer in enumerate(self.model.layers):
+                p = None if past_key_values is None else past_key_values[idx]
+                h, new_p = layer(h, past_sum=p)
+                next_past.append(new_p)
+            logits = self.lm_head(h[:, -logits_to_keep:, :] if logits_to_keep else h)
+            return SimpleNamespace(logits=logits, past_key_values=tuple(next_past) if use_cache else None)
+
+    torch.manual_seed(7)
+    model = _CausalChunkableModel().eval()
+    profile = _make_coding_profile(thinking=True)
+    item = _make_coding_item("bigcodebench-chunk-0")
+    run_id = EvaluationRunIdentity(DatasetManifest((item,)), profile, "f" * 40)
+
+    prompt_ids = tuple((i % 15) + 1 for i in range(18))
+    clean_gen = (16, 17, 18, 19, 20, 21, QWEN35_EXPECTED_EOS_TOKEN_IDS[0])
+    loop_gen = (16, 17, 18, 19) + (22, 23, 24) * 5
+
+    def _mk_rec(s_idx: int, gen_ids: tuple[int, ...], finish: str) -> GenerationRecord:
+        base = GenerationRecord(
+            experiment_id=run_id.sha256,
+            candidate_id="base",
+            profile_id=profile.sha256,
+            key=SampleKey(item.item_id, s_idx, 0),
+            prompt_tokens=len(prompt_ids),
+            generated_token_ids=gen_ids,
+            generated_text="ok",
+            finish_reason=finish,
+            thinking_open_from_prompt=True,
+            prompt_token_ids=prompt_ids,
+        )
+        health = observe_generation_health(base, thinking_required=True, profile=profile)
+        return GenerationRecord(
+            **{**base.__dict__, "health": health}
+        )
+
+    records = (
+        _mk_rec(0, clean_gen, "stop"),
+        _mk_rec(1, loop_gen, "length"),
+    )
+
+    ref = collect_recorded_contrastive_activations(model, records, prefill_chunk_size=None)
+    chunked = collect_recorded_contrastive_activations(model, records, prefill_chunk_size=5)
+
+    assert chunked.module_input_clean_count == ref.module_input_clean_count
+    assert chunked.module_input_loop_count == ref.module_input_loop_count
+    assert chunked.residual_clean_count == ref.residual_clean_count
+    assert chunked.residual_loop_count == ref.residual_loop_count
+    for name in ref.module_input_loop_sum:
+        assert torch.allclose(chunked.module_input_loop_sum[name], ref.module_input_loop_sum[name], atol=1e-5)
+        assert torch.allclose(chunked.module_input_clean_sum[name], ref.module_input_clean_sum[name], atol=1e-5)
+    for layer_idx in ref.residual_loop_sum:
+        assert torch.allclose(chunked.residual_loop_sum[layer_idx], ref.residual_loop_sum[layer_idx], atol=1e-5)
+        assert torch.allclose(chunked.residual_clean_sum[layer_idx], ref.residual_clean_sum[layer_idx], atol=1e-5)

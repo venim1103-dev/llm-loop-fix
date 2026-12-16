@@ -11,7 +11,13 @@ import tempfile
 from typing import Any, Callable, Literal, Sequence
 import unicodedata
 
-from .evaluation import build_coding_prompt, build_math_prompt
+from .evaluation import (
+    build_agentic_coding_prompt,
+    build_coding_prompt,
+    build_math_prompt,
+    format_agentic_coding_prompt_template,
+    parse_agentic_coding_context_tokens,
+)
 from .records import (
     BatchLimits,
     DatasetManifest,
@@ -217,6 +223,10 @@ def _format_item_prompt_for_profile(identity: EvaluationRunIdentity, item: Evalu
         return build_math_prompt(item.prompt)
     if profile.task == "bigcodebench" and profile.prompt_template == "coding_python_v1" and not item.instructions:
         return build_coding_prompt(item.prompt)
+    if profile.task == "bigcodebench" and profile.track == "validated_repair" and not item.instructions:
+        agentic_tokens = parse_agentic_coding_context_tokens(profile.prompt_template)
+        if agentic_tokens is not None:
+            return build_agentic_coding_prompt(item.prompt, target_tokens=agentic_tokens, seed_key=item.item_id)
     if profile.task == "ifeval" and profile.prompt_template == "ifeval_user_v1":
         return item.prompt
     raise ValueError(f"Unsupported task/prompt_template combination: {profile.task}/{profile.prompt_template}")
@@ -322,6 +332,8 @@ class PreparedTrainSplitsReceipt:
     min_pass_rate: int | None = None
     max_pass_rate: int | None = None
     libs_mode: str | None = None
+    context_target_tokens: int | None = None
+    coding_temperature: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -336,6 +348,10 @@ class PreparedTrainSplitsReceipt:
             payload.pop("max_pass_rate", None)
         if self.libs_mode is None:
             payload.pop("libs_mode", None)
+        if self.context_target_tokens is None:
+            payload.pop("context_target_tokens", None)
+        if self.coding_temperature is None:
+            payload.pop("coding_temperature", None)
         return payload
 
 
@@ -1221,6 +1237,8 @@ def prepare_bigcodebench_train_splits(
     seed: int = 0,
     samples_per_item: int = 2,
     libs_mode: str = "available",
+    context_target_tokens: int = 0,
+    temperature: float = 0.6,
     thinking: bool = True,
     backend: str = "vllm",
     backend_version: str = "0.20.1+7124b12a.nv26.5.50625635",
@@ -1251,6 +1269,30 @@ def prepare_bigcodebench_train_splits(
             raise ValueError(f"{name} must be a positive integer")
     if type(samples_per_item) is not int or not 1 <= samples_per_item <= 16:
         raise ValueError("samples_per_item must be an integer between 1 and 16")
+    if type(context_target_tokens) is not int or context_target_tokens < 0:
+        raise ValueError("context_target_tokens must be 0 or an integer in 1024..220000")
+    if context_target_tokens > 0:
+        prompt_template = format_agentic_coding_prompt_template(context_target_tokens)
+        effective_max_model_len = max(
+            max_model_len,
+            context_target_tokens + max(4096, context_target_tokens // 6) + max_new_tokens,
+        )
+    else:
+        prompt_template = "coding_python_v1"
+        effective_max_model_len = max_model_len
+    if (
+        type(temperature) not in (int, float)
+        or not math.isfinite(temperature)
+        or not 0.0 <= float(temperature) <= 2.0
+    ):
+        raise ValueError("temperature must be a finite float in 0.0..2.0")
+    resolved_temperature = float(temperature)
+    if resolved_temperature == 0.0:
+        resolved_top_p = 1.0
+        resolved_top_k = 1
+    else:
+        resolved_top_p = 0.95
+        resolved_top_k = 20
     if type(thinking) is not bool:
         raise ValueError("thinking must be a boolean")
 
@@ -1364,12 +1406,15 @@ def prepare_bigcodebench_train_splits(
         backend_version=backend_version,
         dtype=dtype,
         thinking=thinking,
+        temperature=resolved_temperature,
+        top_p=resolved_top_p,
+        top_k=resolved_top_k,
         presence_penalty=0.0,
         max_new_tokens=max_new_tokens,
-        max_model_len=max_model_len,
+        max_model_len=effective_max_model_len,
         grader="python-unittest",
         grader_version="1.0",
-        prompt_template="coding_python_v1",
+        prompt_template=prompt_template,
         extraction_version="code-fenced-v1",
         dependency_lock_sha256=dependency_lock_sha256,
         eos_token_ids=eos_token_ids,
@@ -1404,6 +1449,8 @@ def prepare_bigcodebench_train_splits(
         excluded_manifest_sha256s=excluded_manifest_shas,
         record_type="prepared_bigcodebench_train_splits",
         libs_mode=libs_mode,
+        context_target_tokens=context_target_tokens if context_target_tokens > 0 else None,
+        coding_temperature=resolved_temperature if resolved_temperature != 0.6 else None,
     )
     _atomic_write_utf8(
         out / "splits_receipt.json",

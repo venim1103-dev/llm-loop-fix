@@ -31,9 +31,9 @@ _MAX_BATCH_SAMPLES = 16384
 _MAX_BATCH_TOKENS = 512 * 1024 * 1024
 _MAX_BATCH_TEXT_BYTES = 2 * 1024 * 1024 * 1024
 _MAX_JSONL_BYTES = 4 * 1024 * 1024 * 1024
-_MAX_JSONL_LINE_BYTES = 64 * 1048576
+_MAX_JSONL_LINE_BYTES = 128 * 1048576
 _MAX_RUN_MANIFEST_BYTES = 64 * 1048576
-_MAX_PROMPT_CONTEXT_BYTES = 64 * 1048576
+_MAX_PROMPT_CONTEXT_BYTES = 256 * 1048576
 _VLLM_FINISH_REASONS: dict[str, Literal["stop", "length", "cancelled", "error"]] = {
     "stop": "stop", "length": "length", "abort": "cancelled", "error": "error"
 }
@@ -1144,7 +1144,13 @@ class EvaluationRunIdentity:
                 or set(expected_prompt_contexts) != {item.item_id for item in self.dataset.items}):
             raise ValueError("Independent prompt/context expectations require complete plain item mappings")
         prompt_contexts = {}
-        limit = min(65536, self.profile.max_model_len - self.profile.max_new_tokens)
+        is_long_coding = (
+            self.profile.track == "validated_repair"
+            and self.profile.task == "bigcodebench"
+            and self.profile.prompt_template.startswith("coding_agentic_long_")
+        )
+        max_prompt_cap = 262144 if is_long_coding else 65536
+        limit = min(max_prompt_cap, self.profile.max_model_len - self.profile.max_new_tokens)
         max_tokens = 262144 if limits is None else limits.max_total_tokens
         total_tokens = 0
         for item_id, context in expected_prompt_contexts.items():
@@ -1305,7 +1311,9 @@ class BatchLimits:
         max_line_bytes = min(_MAX_JSONL_LINE_BYTES, max(1048576, run_identity.profile.max_model_len * 192))
         max_jsonl_bytes = min(_MAX_JSONL_BYTES, max(4194304, sample_count * max_line_bytes))
         max_run_manifest_bytes = min(_MAX_RUN_MANIFEST_BYTES, max(1048576, item_count * 32768))
-        max_prompt_context_bytes = min(_MAX_PROMPT_CONTEXT_BYTES, max(1048576, item_count * 65536))
+        prompt_budget_tokens = max(0, run_identity.profile.max_model_len - run_identity.profile.max_new_tokens)
+        per_item_prompt_bytes = max(65536, prompt_budget_tokens * 10)
+        max_prompt_context_bytes = min(_MAX_PROMPT_CONTEXT_BYTES, max(1048576, item_count * per_item_prompt_bytes))
         return cls(
             max_samples=max(16, sample_count),
             max_total_tokens=max_total_tokens,
