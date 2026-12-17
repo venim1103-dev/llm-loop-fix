@@ -33,6 +33,7 @@ from llm_loop_fix.quant_patch import (
     GGUF_TYPE_UINT32,
     HF_QUANT_PATCH_RECEIPT_SCHEMA,
     QUANT_PATCH_CLAIM_SCOPE,
+    _decode_fp8_tensor_with_scale,
     _encode_fp8_tensor_with_scale,
     _read_tensor_bytes,
     apply_functional_patch_to_gguf,
