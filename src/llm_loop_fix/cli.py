@@ -68,6 +68,13 @@ from .prepare import (
     prepare_polaris_train_splits,
 )
 from .quant_audit import DEFAULT_QUANT_FORMATS, audit_checkpoint_quantization_survival
+from .quant_eval import (
+    QuantSurvivalGateG2Policy,
+    admit_llama_server_runtime,
+    evaluate_quant_survival_gate_g2,
+    measure_llama_server_clean_perplexity,
+    run_resumable_llama_server_generation,
+)
 from .quant_patch import (
     SUPPORTED_GGUF_PROMOTE_MODES,
     apply_functional_patch_to_gguf,
@@ -1129,6 +1136,90 @@ def main() -> None:
     )
     app_hfq.add_argument("--expected-spec-sha256", help="Optional pinned spec_sha256 of functional_patch_spec.json")
 
+    adm_llama = subparsers.add_parser(
+        "admit-llama-server",
+        help="WP13 zero-trust runtime admission for a live llama-server GGUF endpoint (/health, /props, template audit)",
+    )
+    adm_llama.add_argument("--server-url", required=True, help="Base HTTP/HTTPS URL of llama-server (e.g. http://127.0.0.1:8080)")
+    adm_llama.add_argument("--expected-min-ctx", type=int, help="Minimum required n_ctx reported by /props")
+    adm_llama.add_argument("--expected-model-substring", help="Required substring in model_path or model_alias")
+    adm_llama.add_argument("--expected-chat-template-sha256", help="Optional pinned SHA-256 of embedded chat_template")
+    adm_llama.add_argument(
+        "--reject-suspicious-embedded-template",
+        action="store_true",
+        help="Fail closed if the GGUF embeds an oversized (>64 KiB) or in-band control marker template",
+    )
+    adm_llama.add_argument("--probe-tokenize-text", help="Optional sentinel string to probe POST /tokenize")
+    adm_llama.add_argument("--timeout-seconds", type=float, default=15.0, help="HTTP request timeout in seconds (default: 15)")
+    adm_llama.add_argument("--output-json", help="Optional atomic output path for llama_server_admission_receipt.json")
+
+    gen_gguf = subparsers.add_parser(
+        "generate-gguf-records",
+        help="WP13 resumable GGUF generation via llama-server POST /completion using raw pinned prompt_token_ids",
+    )
+    gen_gguf.add_argument("--run-manifest", required=True, help="Frozen EvaluationRunIdentity JSON (backend='llama_server')")
+    gen_gguf.add_argument("--expected-run-sha256", required=True, help="Pinned SHA-256 of the run manifest")
+    gen_gguf.add_argument("--expected-prompt-contexts", required=True, help="Pinned prompt_contexts.json")
+    gen_gguf.add_argument("--expected-prompt-contexts-sha256", required=True, help="Pinned SHA-256 of prompt_contexts.json")
+    gen_gguf.add_argument("--candidate-id", required=True, help="Candidate label (e.g. q4_base, q4_pinned_q8)")
+    gen_gguf.add_argument("--server-url", required=True, help="Base HTTP/HTTPS URL of llama-server")
+    gen_gguf.add_argument("--backend-version", required=True, help="Expected llama-server backend_version matching the run profile")
+    gen_gguf.add_argument("--output-jsonl", required=True, help="Resumable fsync-checkpointed GenerationRecord JSONL path")
+    gen_gguf.add_argument("--telemetry-out", help="Optional atomic JSON telemetry path")
+    gen_gguf.add_argument("--timeout-seconds", type=float, default=120.0, help="Per-request HTTP timeout in seconds (default: 120)")
+
+    ppl_gguf = subparsers.add_parser(
+        "measure-gguf-perplexity",
+        help="WP13 clean-corpus perplexity measurement via llama-server prompt log-probabilities (n_predict=0)",
+    )
+    ppl_gguf.add_argument("--run-manifest", required=True, help="Frozen clean_reference EvaluationRunIdentity JSON")
+    ppl_gguf.add_argument("--expected-run-sha256", required=True, help="Pinned SHA-256 of the clean run manifest")
+    ppl_gguf.add_argument("--expected-prompt-contexts", required=True, help="Pinned prompt_contexts.json for clean corpus")
+    ppl_gguf.add_argument("--expected-prompt-contexts-sha256", required=True, help="Pinned SHA-256 of prompt_contexts.json")
+    ppl_gguf.add_argument("--server-url", required=True, help="Base HTTP/HTTPS URL of llama-server")
+    ppl_gguf.add_argument("--model-label", default="gguf_llama_server", help="Human-readable label recorded in the receipt")
+    ppl_gguf.add_argument("--dtype", default="gguf", help="Quantization/dtype label recorded in the receipt (default: gguf)")
+    ppl_gguf.add_argument("--envelope", choices=("profile", "strict"), default="profile")
+    ppl_gguf.add_argument("--timeout-seconds", type=float, default=120.0, help="Per-request HTTP timeout in seconds (default: 120)")
+    ppl_gguf.add_argument("--output-json", help="Optional atomic output path for clean_perplexity_receipt.json")
+
+    conf_q = subparsers.add_parser(
+        "confirm-quant-survival",
+        help="WP13 Empirical Gate G2: confirm quantized pinned repair retains >=95%% of confirmed BF16 rescue with clean PPL & tail guards",
+    )
+    conf_q.add_argument("--bf16-confirmation-report", required=True, help="Confirmed BF16 WP07 confirmation report JSON")
+    conf_q.add_argument("--expected-bf16-report-sha256", help="Optional pinned report_sha256 of the BF16 confirmation report")
+    conf_q.add_argument("--quant-confirmation-run-manifest", required=True, help="Frozen confirmation-role run manifest for quantized eval")
+    conf_q.add_argument("--expected-quant-confirmation-run-sha256", required=True, help="Pinned SHA-256 of quantized confirmation run manifest")
+    conf_q.add_argument("--quant-baseline-generations", required=True, help="Graded quantized baseline GenerationRecord JSONL")
+    conf_q.add_argument("--baseline-candidate-id", required=True, help="Baseline quantized candidate_id")
+    conf_q.add_argument("--quant-pinned-generations", required=True, help="Graded quantized pinned/patched GenerationRecord JSONL")
+    conf_q.add_argument("--pinned-candidate-id", required=True, help="Pinned/patched quantized candidate_id")
+    conf_q.add_argument("--quant-format-label", default="quantized_q8_0_pinned", help="Label for the quantized build under test")
+    conf_q.add_argument("--quant-prompt-contexts", help="Optional pinned prompt_contexts.json for quantized confirmation")
+    conf_q.add_argument("--quant-prompt-contexts-sha256", help="Optional pinned SHA-256 of quantized prompt_contexts.json")
+    conf_q.add_argument("--quant-unpinned-generations", help="Optional graded unpinned quantized JSONL for ablation comparison")
+    conf_q.add_argument("--unpinned-candidate-id", help="Candidate ID for optional unpinned ablation arm")
+    conf_q.add_argument("--baseline-clean-perplexity", type=float, help="Numeric baseline clean-corpus perplexity")
+    conf_q.add_argument("--baseline-clean-perplexity-json", help="Path to baseline clean_perplexity_receipt.json")
+    conf_q.add_argument("--candidate-clean-perplexity", type=float, help="Numeric candidate clean-corpus perplexity")
+    conf_q.add_argument("--candidate-clean-perplexity-json", help="Path to candidate clean_perplexity_receipt.json")
+    conf_q.add_argument("--envelope", choices=("profile", "strict"), default="profile")
+    conf_q.add_argument("--min-problems", type=int, default=32)
+    conf_q.add_argument("--min-bf16-rescue-retention-ratio", type=float, default=0.95)
+    conf_q.add_argument("--max-permutation-p-value", type=float, default=0.05)
+    conf_q.add_argument("--min-ci-lower-bound", type=float, default=0.0)
+    conf_q.add_argument("--max-usability-regressions", type=int, default=0)
+    conf_q.add_argument("--max-new-tail-degenerations", type=int, default=0)
+    conf_q.add_argument("--allow-unavailable-tail-health", action="store_true")
+    conf_q.add_argument("--require-clean-perplexity", action="store_true")
+    conf_q.add_argument("--max-clean-perplexity-ratio", type=float, default=1.03)
+    conf_q.add_argument("--min-backtrack-reduction-fraction", type=float, default=None)
+    conf_q.add_argument("--unpinned-collapse-retention-threshold", type=float, default=0.75)
+    conf_q.add_argument("--permutation-replicates", type=int, default=4096)
+    conf_q.add_argument("--permutation-seed", type=int, default=0)
+    conf_q.add_argument("--output-json", help="Optional atomic output path for quant_survival_gate_g2_report.json")
+
     for cmd in ("diagnose", "run"):
         sub = subparsers.add_parser(cmd)
         sub.add_argument("--model", required=True, help="Hugging Face model ID or path")
@@ -2174,6 +2265,177 @@ def main() -> None:
             )
             print(json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False))
         except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "admit-llama-server":
+        try:
+            receipt = admit_llama_server_runtime(
+                args.server_url,
+                expected_min_ctx=args.expected_min_ctx,
+                expected_model_substring=args.expected_model_substring,
+                expected_chat_template_sha256=args.expected_chat_template_sha256,
+                reject_suspicious_embedded_template=args.reject_suspicious_embedded_template,
+                probe_tokenize_text=args.probe_tokenize_text,
+                timeout_seconds=args.timeout_seconds,
+                output_json=args.output_json,
+            )
+            print(receipt.to_json())
+        except (OSError, UnicodeError, ValueError, RuntimeError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "generate-gguf-records":
+        try:
+            run_text = _read_record_input(args.run_manifest, _MAX_PROFILE_MANIFEST_BYTES)
+            identity = EvaluationRunIdentity.from_json(
+                run_text,
+                expected_sha256=args.expected_run_sha256,
+                max_bytes=_MAX_PROFILE_MANIFEST_BYTES,
+            )
+            limits = BatchLimits.for_run(identity)
+            if len(run_text.encode("utf-8")) > limits.max_run_manifest_bytes:
+                raise ValueError("Recorded input exceeds its byte budget")
+            prompt_contexts = _load_prompt_contexts(
+                args.expected_prompt_contexts,
+                args.expected_prompt_contexts_sha256,
+                identity,
+                limits=limits,
+            )
+            summary = run_resumable_llama_server_generation(
+                identity,
+                candidate_id=args.candidate_id,
+                expected_prompt_contexts=prompt_contexts,
+                output_jsonl_path=args.output_jsonl,
+                server_url=args.server_url,
+                backend_version=args.backend_version,
+                telemetry_path=args.telemetry_out,
+                limits=limits,
+                timeout_seconds=args.timeout_seconds,
+            )
+            print(json.dumps(summary.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RuntimeError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "measure-gguf-perplexity":
+        try:
+            identity, limits = _load_run_manifest(
+                args.run_manifest, args.expected_run_sha256, envelope=args.envelope
+            )
+            prompt_contexts = _load_prompt_contexts(
+                args.expected_prompt_contexts,
+                args.expected_prompt_contexts_sha256,
+                identity,
+                limits=limits,
+            )
+            receipt = measure_llama_server_clean_perplexity(
+                identity,
+                prompt_contexts,
+                server_url=args.server_url,
+                model_label=args.model_label,
+                dtype=args.dtype,
+                prompts_sha256=args.expected_prompt_contexts_sha256,
+                limits=limits,
+                timeout_seconds=args.timeout_seconds,
+                output_json=args.output_json,
+            )
+            print(receipt.to_json())
+        except (OSError, UnicodeError, ValueError, RuntimeError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "confirm-quant-survival":
+        try:
+            if (args.quant_prompt_contexts is None) != (args.quant_prompt_contexts_sha256 is None):
+                raise ValueError("Quantized prompt contexts require both file and SHA-256 arguments")
+            if (args.quant_unpinned_generations is None) != (args.unpinned_candidate_id is None):
+                raise ValueError("--quant-unpinned-generations and --unpinned-candidate-id must be provided together")
+            if args.baseline_clean_perplexity is not None and args.baseline_clean_perplexity_json is not None:
+                raise ValueError("Provide at most one of --baseline-clean-perplexity or --baseline-clean-perplexity-json")
+            if args.candidate_clean_perplexity is not None and args.candidate_clean_perplexity_json is not None:
+                raise ValueError("Provide at most one of --candidate-clean-perplexity or --candidate-clean-perplexity-json")
+
+            bf16_report = json.loads(
+                _read_record_input(args.bf16_confirmation_report, 4 * 1048576),
+                object_pairs_hook=_unique_object,
+                parse_constant=_reject_constant,
+            )
+            quant_run, quant_limits = _load_run_manifest(
+                args.quant_confirmation_run_manifest,
+                args.expected_quant_confirmation_run_sha256,
+                envelope=args.envelope,
+            )
+            quant_contexts = None
+            if args.quant_prompt_contexts is not None:
+                quant_contexts = _load_prompt_contexts(
+                    args.quant_prompt_contexts,
+                    args.quant_prompt_contexts_sha256,
+                    quant_run,
+                    limits=quant_limits,
+                )
+            quant_base = _read_generation_records(args.quant_baseline_generations, limits=quant_limits)
+            quant_pinned = _read_generation_records(args.quant_pinned_generations, limits=quant_limits)
+            quant_unpinned = (
+                _read_generation_records(args.quant_unpinned_generations, limits=quant_limits)
+                if args.quant_unpinned_generations is not None
+                else None
+            )
+
+            base_ppl = args.baseline_clean_perplexity
+            if args.baseline_clean_perplexity_json is not None:
+                ppl_obj = json.loads(
+                    _read_record_input(args.baseline_clean_perplexity_json, 1048576),
+                    object_pairs_hook=_unique_object,
+                    parse_constant=_reject_constant,
+                )
+                base_ppl = ppl_obj.get("clean_perplexity")
+            cand_ppl = args.candidate_clean_perplexity
+            if args.candidate_clean_perplexity_json is not None:
+                ppl_obj = json.loads(
+                    _read_record_input(args.candidate_clean_perplexity_json, 1048576),
+                    object_pairs_hook=_unique_object,
+                    parse_constant=_reject_constant,
+                )
+                cand_ppl = ppl_obj.get("clean_perplexity")
+
+            policy = QuantSurvivalGateG2Policy(
+                min_problems=args.min_problems,
+                min_bf16_rescue_retention_ratio=args.min_bf16_rescue_retention_ratio,
+                max_permutation_p_value=args.max_permutation_p_value,
+                min_ci_lower_bound=args.min_ci_lower_bound,
+                max_usability_regressions=args.max_usability_regressions,
+                max_new_tail_degenerations=args.max_new_tail_degenerations,
+                allow_unavailable_tail_health=args.allow_unavailable_tail_health,
+                require_clean_perplexity=args.require_clean_perplexity,
+                max_clean_perplexity_ratio=args.max_clean_perplexity_ratio,
+                min_backtrack_reduction_fraction=args.min_backtrack_reduction_fraction,
+                unpinned_collapse_retention_threshold=args.unpinned_collapse_retention_threshold,
+                permutation_replicates=args.permutation_replicates,
+                permutation_seed=args.permutation_seed,
+            )
+            report = evaluate_quant_survival_gate_g2(
+                bf16_report,
+                quant_confirmation_run=quant_run,
+                quant_baseline_records=quant_base,
+                quant_pinned_records=quant_pinned,
+                baseline_candidate_id=args.baseline_candidate_id,
+                pinned_candidate_id=args.pinned_candidate_id,
+                quant_format_label=args.quant_format_label,
+                policy=policy,
+                expected_bf16_report_sha256=args.expected_bf16_report_sha256,
+                quant_prompt_contexts=quant_contexts,
+                limits=quant_limits,
+                baseline_clean_perplexity=base_ppl,
+                candidate_clean_perplexity=cand_ppl,
+                quant_unpinned_records=quant_unpinned,
+                unpinned_candidate_id=args.unpinned_candidate_id,
+            )
+            output_text = report.to_json()
+            if args.output_json:
+                _write_json_atomic(args.output_json, output_text + "\n")
+            print(output_text)
+        except (OSError, UnicodeError, ValueError, RuntimeError, RecursionError, KeyError) as error:
             parser.error(str(error))
         return
 

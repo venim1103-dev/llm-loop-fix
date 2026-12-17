@@ -4,7 +4,7 @@ from importlib import import_module as _import_module
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from . import cloud as cloud, detector as detector, discovery as discovery, evaluation as evaluation, export as export, localize as localize, manifest as manifest, patch as patch, pilot as pilot, prepare as prepare, probe as probe, quant_audit as quant_audit, quant_patch as quant_patch, records as records, report as report, runner as runner, selection as selection, staging as staging, verify as verify
+    from . import cloud as cloud, detector as detector, discovery as discovery, evaluation as evaluation, export as export, localize as localize, manifest as manifest, patch as patch, pilot as pilot, prepare as prepare, probe as probe, quant_audit as quant_audit, quant_eval as quant_eval, quant_patch as quant_patch, records as records, report as report, runner as runner, selection as selection, staging as staging, verify as verify
     from .cloud import (
         DOCTOR_MODES,
         READINESS_TIERS,
@@ -83,6 +83,22 @@ if TYPE_CHECKING:
         hf_tensor_to_gguf_name,
         simulate_quantize_matrix,
         validate_quantization_recipe,
+    )
+    from .quant_eval import (
+        DEFAULT_BACKTRACK_PATTERN,
+        LLAMA_SERVER_ADMISSION_SCHEMA,
+        LLAMA_SERVER_PERPLEXITY_SCHEMA,
+        QUANT_EVAL_CLAIM_SCOPE,
+        QUANT_SURVIVAL_GATE_G2_SCHEMA,
+        LlamaServerAdmissionReceipt,
+        LlamaServerCleanPerplexityReceipt,
+        QuantSurvivalGateG2Policy,
+        QuantSurvivalGateG2Report,
+        admit_llama_server_runtime,
+        evaluate_quant_survival_gate_g2,
+        measure_llama_server_clean_perplexity,
+        run_resumable_llama_server_generation,
+        validate_quant_survival_gate_g2_report,
     )
     from .quant_patch import (
         FUNCTIONAL_PATCH_SPEC_FILENAME,
@@ -357,6 +373,20 @@ __all__ = [
     "write_gguf_file",
     "apply_functional_patch_to_gguf",
     "apply_functional_patch_to_safetensors",
+    "DEFAULT_BACKTRACK_PATTERN",
+    "LLAMA_SERVER_ADMISSION_SCHEMA",
+    "LLAMA_SERVER_PERPLEXITY_SCHEMA",
+    "QUANT_EVAL_CLAIM_SCOPE",
+    "QUANT_SURVIVAL_GATE_G2_SCHEMA",
+    "LlamaServerAdmissionReceipt",
+    "LlamaServerCleanPerplexityReceipt",
+    "QuantSurvivalGateG2Policy",
+    "QuantSurvivalGateG2Report",
+    "admit_llama_server_runtime",
+    "evaluate_quant_survival_gate_g2",
+    "measure_llama_server_clean_perplexity",
+    "run_resumable_llama_server_generation",
+    "validate_quant_survival_gate_g2_report",
 ]
 
 _EXPORT_MODULES = {
@@ -545,6 +575,20 @@ _EXPORT_MODULES = {
     "write_gguf_file": "quant_patch",
     "apply_functional_patch_to_gguf": "quant_patch",
     "apply_functional_patch_to_safetensors": "quant_patch",
+    "DEFAULT_BACKTRACK_PATTERN": "quant_eval",
+    "LLAMA_SERVER_ADMISSION_SCHEMA": "quant_eval",
+    "LLAMA_SERVER_PERPLEXITY_SCHEMA": "quant_eval",
+    "QUANT_EVAL_CLAIM_SCOPE": "quant_eval",
+    "QUANT_SURVIVAL_GATE_G2_SCHEMA": "quant_eval",
+    "LlamaServerAdmissionReceipt": "quant_eval",
+    "LlamaServerCleanPerplexityReceipt": "quant_eval",
+    "QuantSurvivalGateG2Policy": "quant_eval",
+    "QuantSurvivalGateG2Report": "quant_eval",
+    "admit_llama_server_runtime": "quant_eval",
+    "evaluate_quant_survival_gate_g2": "quant_eval",
+    "measure_llama_server_clean_perplexity": "quant_eval",
+    "run_resumable_llama_server_generation": "quant_eval",
+    "validate_quant_survival_gate_g2_report": "quant_eval",
 }
 _SUBMODULES = frozenset(_EXPORT_MODULES.values())
 
