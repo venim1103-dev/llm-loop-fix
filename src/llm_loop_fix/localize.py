@@ -63,6 +63,7 @@ class LocalizationReport:
     target_family: str = "all"
     matrix_score_mode: str = "all_pos_sum"
     column_score_mode: str = "contrastive_delta"
+    column_block_size: Optional[int] = None
 
     def to_summary_dict(self, top_k: int = 5) -> dict:
         """Serialize a lightweight diagnostic summary suitable for JSON or LLM inspection."""
@@ -93,6 +94,8 @@ class LocalizationReport:
                 for c in self.ranked_culprits[:top_k]
             ],
         }
+        if self.column_block_size is not None:
+            summary["column_block_size"] = self.column_block_size
         if self.abstention_reason is not None:
             summary["abstention_reason"] = self.abstention_reason
         return summary
@@ -174,6 +177,7 @@ def localize_loop_culprits(
     target_family: TargetFamily = "all",
     matrix_score_mode: MatrixScoreMode = "all_pos_sum",
     column_score_mode: ColumnScoreMode = "contrastive_delta",
+    column_block_size: Optional[int] = None,
 ) -> LocalizationReport:
     """Compute per-layer repetition unit vectors `u` and rank output matrices by signed loop contribution."""
     if type(top_columns_per_matrix) is not int or top_columns_per_matrix < 1:
@@ -190,6 +194,8 @@ def localize_loop_culprits(
         raise ValueError(f"matrix_score_mode must be one of {MATRIX_SCORE_MODES}")
     if type(column_score_mode) is not str or column_score_mode not in COLUMN_SCORE_MODES:
         raise ValueError(f"column_score_mode must be one of {COLUMN_SCORE_MODES}")
+    if column_block_size is not None and (type(column_block_size) is not int or column_block_size < 1):
+        raise ValueError("column_block_size must be a positive integer or None")
 
     norm_threshold = max(1e-8, float(min_direction_norm))
     layer_directions: Dict[int, torch.Tensor] = {}
@@ -229,6 +235,7 @@ def localize_loop_culprits(
             target_family=target_family,
             matrix_score_mode=matrix_score_mode,
             column_score_mode=column_score_mode,
+            column_block_size=column_block_size,
         )
 
     include_routed = target_family_includes_routed_experts(target_family)
@@ -248,6 +255,7 @@ def localize_loop_culprits(
             target_family=target_family,
             matrix_score_mode=matrix_score_mode,
             column_score_mode=column_score_mode,
+            column_block_size=column_block_size,
         )
     culprits: List[CulpritMatrix] = []
 
@@ -312,13 +320,28 @@ def localize_loop_culprits(
             continue
 
         pos_scores = col_contributions[pos_indices]
-        k = min(top_columns_per_matrix, pos_count)
-        top_vals, rel_idxs = torch.topk(pos_scores, k=k)
-        top_idxs = pos_indices[rel_idxs]
+        if column_block_size is not None:
+            from .cvec_export import select_block_aligned_columns
+
+            selected_indices, selected_scores, _blk_meta = select_block_aligned_columns(
+                col_contributions.tolist(),
+                top_k_columns=top_columns_per_matrix,
+                block_size=column_block_size,
+            )
+            if not selected_indices:
+                continue
+            top_k_score_sum = float(sum(s for s in selected_scores if s > 0.0))
+        else:
+            k = min(top_columns_per_matrix, pos_count)
+            top_vals, rel_idxs = torch.topk(pos_scores, k=k)
+            top_idxs = pos_indices[rel_idxs]
+            selected_indices = [int(i) for i in top_idxs.tolist()]
+            selected_scores = [float(v) for v in top_vals.tolist()]
+            top_k_score_sum = float(top_vals.sum().item())
 
         if estimator == "signed_writer":
             combined = (
-                float(top_vals.sum().item())
+                top_k_score_sum
                 if matrix_score_mode == "top_k_sum"
                 else float(pos_scores.sum().item())
             )
@@ -334,8 +357,8 @@ def localize_loop_culprits(
                 static_alignment_score=static_score,
                 activation_contribution_score=act_score,
                 combined_score=combined,
-                top_column_indices=[int(i) for i in top_idxs.tolist()],
-                top_column_scores=[float(v) for v in top_vals.tolist()],
+                top_column_indices=selected_indices,
+                top_column_scores=selected_scores,
                 positive_column_count=pos_count,
                 total_column_count=int(col_contributions.numel()),
                 writer_family=classify_residual_writer(name),
@@ -353,6 +376,7 @@ def localize_loop_culprits(
             target_family=target_family,
             matrix_score_mode=matrix_score_mode,
             column_score_mode=column_score_mode,
+            column_block_size=column_block_size,
         )
 
     culprits.sort(key=lambda c: c.combined_score, reverse=True)
@@ -366,6 +390,7 @@ def localize_loop_culprits(
         target_family=target_family,
         matrix_score_mode=matrix_score_mode,
         column_score_mode=column_score_mode,
+        column_block_size=column_block_size,
     )
 
 

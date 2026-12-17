@@ -4,7 +4,7 @@ from importlib import import_module as _import_module
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from . import cloud as cloud, detector as detector, discovery as discovery, evaluation as evaluation, export as export, localize as localize, manifest as manifest, patch as patch, pilot as pilot, prepare as prepare, probe as probe, quant_audit as quant_audit, quant_eval as quant_eval, quant_patch as quant_patch, records as records, report as report, runner as runner, selection as selection, staging as staging, verify as verify
+    from . import cloud as cloud, cvec_export as cvec_export, detector as detector, discovery as discovery, evaluation as evaluation, export as export, localize as localize, manifest as manifest, patch as patch, pilot as pilot, prepare as prepare, probe as probe, quant_audit as quant_audit, quant_eval as quant_eval, quant_patch as quant_patch, records as records, report as report, runner as runner, selection as selection, staging as staging, verify as verify
     from .cloud import (
         DOCTOR_MODES,
         READINESS_TIERS,
@@ -13,6 +13,22 @@ if TYPE_CHECKING:
         diagnose_environment,
         format_doctor_report,
         sync_run_checkpoints,
+    )
+    from .cvec_export import (
+        CVEC_CLAIM_SCOPE,
+        CVEC_EXPORT_SCHEMA,
+        CVEC_GGUF_FILENAME,
+        CVEC_MANIFEST_FILENAME,
+        CVEC_ORIGIN_LOCAL,
+        EASYSTEER_BUNDLE_SCHEMA,
+        EASYSTEER_CONFIG_FILENAME,
+        EASYSTEER_SAFETENSORS_FILENAME,
+        SUPPORTED_CVEC_COMBINE_MODES,
+        audit_control_vector_anti_idh,
+        export_control_vectors,
+        gram_schmidt_orthogonalize,
+        select_block_aligned_columns,
+        validate_control_vector_export,
     )
     from .detector import LoopAnalysis, detect_loop_onset
     from .discovery import (
@@ -387,6 +403,20 @@ __all__ = [
     "measure_llama_server_clean_perplexity",
     "run_resumable_llama_server_generation",
     "validate_quant_survival_gate_g2_report",
+    "CVEC_EXPORT_SCHEMA",
+    "EASYSTEER_BUNDLE_SCHEMA",
+    "CVEC_CLAIM_SCOPE",
+    "CVEC_ORIGIN_LOCAL",
+    "CVEC_GGUF_FILENAME",
+    "EASYSTEER_SAFETENSORS_FILENAME",
+    "EASYSTEER_CONFIG_FILENAME",
+    "CVEC_MANIFEST_FILENAME",
+    "SUPPORTED_CVEC_COMBINE_MODES",
+    "select_block_aligned_columns",
+    "gram_schmidt_orthogonalize",
+    "audit_control_vector_anti_idh",
+    "export_control_vectors",
+    "validate_control_vector_export",
 ]
 
 _EXPORT_MODULES = {
@@ -589,6 +619,20 @@ _EXPORT_MODULES = {
     "measure_llama_server_clean_perplexity": "quant_eval",
     "run_resumable_llama_server_generation": "quant_eval",
     "validate_quant_survival_gate_g2_report": "quant_eval",
+    "CVEC_EXPORT_SCHEMA": "cvec_export",
+    "EASYSTEER_BUNDLE_SCHEMA": "cvec_export",
+    "CVEC_CLAIM_SCOPE": "cvec_export",
+    "CVEC_ORIGIN_LOCAL": "cvec_export",
+    "CVEC_GGUF_FILENAME": "cvec_export",
+    "EASYSTEER_SAFETENSORS_FILENAME": "cvec_export",
+    "EASYSTEER_CONFIG_FILENAME": "cvec_export",
+    "CVEC_MANIFEST_FILENAME": "cvec_export",
+    "SUPPORTED_CVEC_COMBINE_MODES": "cvec_export",
+    "select_block_aligned_columns": "cvec_export",
+    "gram_schmidt_orthogonalize": "cvec_export",
+    "audit_control_vector_anti_idh": "cvec_export",
+    "export_control_vectors": "cvec_export",
+    "validate_control_vector_export": "cvec_export",
 }
 _SUBMODULES = frozenset(_EXPORT_MODULES.values())
 

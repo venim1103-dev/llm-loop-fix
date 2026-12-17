@@ -18,6 +18,11 @@ from .cloud import (
     format_doctor_report,
     sync_run_checkpoints,
 )
+from .cvec_export import (
+    SUPPORTED_CVEC_COMBINE_MODES,
+    export_control_vectors,
+    validate_control_vector_export,
+)
 from .detector import TokenTailSpec, diagnose_generation_batch
 from .evaluation import grade_and_observe_batch
 from .export import apply_validated_patch, export_validated_repair
@@ -680,6 +685,12 @@ def main() -> None:
     loc_cand.add_argument("--top-k-columns", type=int, default=64)
     loc_cand.add_argument("--min-positive-columns", type=int)
     loc_cand.add_argument(
+        "--column-block-size",
+        type=int,
+        default=None,
+        help="Optional quantization block width (e.g. 32 for Q4_0/Q4_K, 128 for INT4_G128) for zero-spillover aligned column selection",
+    )
+    loc_cand.add_argument(
         "--target-family",
         choices=DISCOVERY_TARGET_FAMILIES,
         default="all",
@@ -1219,6 +1230,37 @@ def main() -> None:
     conf_q.add_argument("--permutation-replicates", type=int, default=4096)
     conf_q.add_argument("--permutation-seed", type=int, default=0)
     conf_q.add_argument("--output-json", help="Optional atomic output path for quant_survival_gate_g2_report.json")
+
+    exp_cv = subparsers.add_parser(
+        "export-cvec",
+        help="WP13 export zero-weight-edit GGUF + EasySteer/CAST runtime control vectors with anti-IDH audit from functional_patch_spec.json",
+    )
+    exp_cv.add_argument("--functional-patch-spec", required=True, help="Path to validated functional_patch_spec.json")
+    exp_cv.add_argument("--output-dir", required=True, help="Destination directory for control_vector.gguf + EasySteer/CAST bundle (must not exist)")
+    exp_cv.add_argument("--architecture", default="qwen35", help="GGUF general.architecture string (default: qwen35)")
+    exp_cv.add_argument("--model-hint", help="Optional GGUF controlvector.model_hint string")
+    exp_cv.add_argument("--layer-index-offset", type=int, choices=(0, 1), default=1, help="GGUF direction.<il> layer index offset (default: 1 for 1-based llama.cpp)")
+    exp_cv.add_argument("--combine-mode", choices=sorted(SUPPORTED_CVEC_COMBINE_MODES), default="alpha_weighted")
+    exp_cv.add_argument("--sign", type=float, choices=(-1.0, 1.0), default=-1.0, help="Steering direction sign (-1.0 suppresses loop direction)")
+    exp_cv.add_argument("--strength-scale", type=float, default=1.0, help="Scalar multiplier for exported steering vectors (default: 1.0)")
+    exp_cv.add_argument("--no-cast-condition", action="store_true", help="Omit CAST +u condition trigger tensors from easysteer_cvec.safetensors")
+    exp_cv.add_argument("--cast-condition-threshold", type=float, default=0.35, help="CAST cosine trigger threshold in [-1, 1] (default: 0.35)")
+    exp_cv.add_argument("--max-peak-to-l2-ratio", type=float, default=0.50, help="Anti-IDH maximum max(|v_i|)/||v||_2 spike bound (default: 0.50)")
+    exp_cv.add_argument("--min-l2-norm", type=float, default=0.05)
+    exp_cv.add_argument("--max-l2-norm", type=float, default=10.0)
+    exp_cv.add_argument("--expected-spec-sha256", help="Optional pinned spec_sha256 of functional_patch_spec.json")
+    exp_cv.add_argument("--confirmation-report", help="Optional WP07 BF16 confirmation report JSON to bind into cvec_manifest.json")
+    exp_cv.add_argument("--expected-confirmation-report-sha256", help="Optional pinned report_sha256 of confirmation report")
+
+    ver_cv = subparsers.add_parser(
+        "verify-cvec",
+        help="WP13 fail-closed supply-chain & anti-IDH verifier for an exported control vector directory",
+    )
+    ver_cv.add_argument("--cvec-dir", required=True, help="Directory containing cvec_manifest.json, control_vector.gguf, and EasySteer bundle")
+    ver_cv.add_argument("--expected-manifest-sha256", help="Optional pinned manifest_sha256")
+    ver_cv.add_argument("--max-peak-to-l2-ratio", type=float, default=None, help="Optional stricter anti-IDH peak-to-L2 ratio override")
+    ver_cv.add_argument("--min-l2-norm", type=float, default=None)
+    ver_cv.add_argument("--max-l2-norm", type=float, default=None)
 
     for cmd in ("diagnose", "run"):
         sub = subparsers.add_parser(cmd)
@@ -1788,6 +1830,7 @@ def main() -> None:
                 include_post_recovery_clean=not args.no_post_recovery_clean,
                 balance_by=args.balance_by,
                 prefill_chunk_size=(args.probe_chunk_size if args.probe_chunk_size > 0 else None),
+                column_block_size=args.column_block_size,
                 limits=limits,
                 dev_generations_dir=args.dev_generations_dir,
                 rematerialize_missing_shards=args.rematerialize_missing_shards,
@@ -2435,6 +2478,46 @@ def main() -> None:
             if args.output_json:
                 _write_json_atomic(args.output_json, output_text + "\n")
             print(output_text)
+        except (OSError, UnicodeError, ValueError, RuntimeError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "export-cvec":
+        try:
+            manifest = export_control_vectors(
+                functional_patch_spec_path=args.functional_patch_spec,
+                output_dir=args.output_dir,
+                architecture=args.architecture,
+                model_hint=args.model_hint,
+                layer_index_offset=args.layer_index_offset,
+                combine_mode=args.combine_mode,
+                sign=args.sign,
+                strength_scale=args.strength_scale,
+                include_cast_condition=not args.no_cast_condition,
+                cast_condition_threshold=args.cast_condition_threshold,
+                max_peak_to_l2_ratio=args.max_peak_to_l2_ratio,
+                min_l2_norm=args.min_l2_norm,
+                max_l2_norm=args.max_l2_norm,
+                expected_spec_sha256=args.expected_spec_sha256,
+                confirmation_report_path=args.confirmation_report,
+                expected_confirmation_report_sha256=args.expected_confirmation_report_sha256,
+            )
+            print(json.dumps(manifest, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RuntimeError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "verify-cvec":
+        try:
+            receipt = validate_control_vector_export(
+                args.cvec_dir,
+                expected_manifest_sha256=args.expected_manifest_sha256,
+                max_peak_to_l2_ratio=args.max_peak_to_l2_ratio,
+                min_l2_norm=args.min_l2_norm,
+                max_l2_norm=args.max_l2_norm,
+                require_local_origin=True,
+            )
+            print(json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False))
         except (OSError, UnicodeError, ValueError, RuntimeError, RecursionError, KeyError) as error:
             parser.error(str(error))
         return
