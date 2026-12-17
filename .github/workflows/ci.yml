@@ -243,7 +243,7 @@ jobs:
           assert QUANTIZATION_RECIPE_SCHEMA == "llm-loop-fix/quantization-recipe/1"
           assert FUNCTIONAL_PATCH_SPEC_SCHEMA == "llm-loop-fix/functional-patch-spec/1"
           assert QUANT_SURVIVAL_GATE_G2_SCHEMA == "llm-loop-fix/quant-survival-gate-g2/1"
-          assert CVEC_EXPORT_SCHEMA == "llm-loop-fix/cvec-export/1"
+          assert CVEC_EXPORT_SCHEMA == "llm-loop-fix/control-vector-export/1"
           print("Wheel smoke passed:", llm_loop_fix.__file__)
           '
           )
