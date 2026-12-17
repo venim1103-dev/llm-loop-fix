@@ -875,3 +875,85 @@ def test_wp13_slice3_cli_end_to_end() -> None:
         assert g2_payload["empirical_quant_gate_g2_passed"] is True
         assert g2_out.is_file()
         validate_quant_survival_gate_g2_report(json.loads(g2_out.read_text(encoding="utf-8")))
+
+
+def test_perplexity_rejects_mismatched_top1_token_id() -> None:
+    profile = _make_profile(backend="llama_server", backend_version="llama.cpp-b13024")
+    clean_run, clean_ctx = _make_run_and_contexts(
+        role="clean_reference", count=1, prefix="clean_mismatch", profile=profile
+    )
+
+    class _Resp:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._raw = json.dumps(payload).encode("utf-8")
+
+        def read(self, _n: int = -1) -> bytes:
+            return self._raw
+
+        def __enter__(self) -> "_Resp":
+            return self
+
+        def __exit__(self, *_args: object) -> bool:
+            return False
+
+    def _mismatched_opener(req, timeout=0):
+        body = json.loads(req.data.decode("utf-8"))
+        prompt = body["prompt"]
+        # Return only a single top_logprobs entry whose token id != target token id
+        series = [{"top_logprobs": [{"id": tok + 9999, "logprob": -0.05}]} for tok in prompt]
+        return _Resp({"completion_probabilities": series})
+
+    try:
+        measure_llama_server_clean_perplexity(
+            clean_run,
+            clean_ctx,
+            server_url="http://127.0.0.1:8080",
+            http_opener=_mismatched_opener,
+        )
+        raise AssertionError("Expected mismatched top-1 token id to fail closed")
+    except ValueError as exc:
+        assert "not target prompt token" in str(exc)
+
+
+def test_prepare_cli_accepts_llama_server_backend(tmp_path: Path) -> None:
+    from llm_loop_fix.prepare import prepare_gsm8k_pilot
+
+    for subcmd in (
+        "prepare-gsm8k",
+        "prepare-deepmath",
+        "prepare-polaris",
+        "prepare-bigcodebench",
+        "prepare-clean-corpus",
+    ):
+        stdout = io.StringIO()
+        old_argv = sys.argv
+        try:
+            sys.argv = ["llm-loop-fix", subcmd, "--help"]
+            with contextlib.redirect_stdout(stdout):
+                try:
+                    cli_main()
+                except SystemExit as exc:
+                    assert exc.code == 0
+        finally:
+            sys.argv = old_argv
+        assert "llama_server" in stdout.getvalue(), f"{subcmd} --help missing llama_server"
+
+    gsm_jsonl = tmp_path / "gsm.jsonl"
+    gsm_jsonl.write_text(
+        json.dumps({"question": "What is 2 + 2?", "answer": "2 + 2 = 4.\n#### 4"}) + "\n",
+        encoding="utf-8",
+    )
+    receipt = prepare_gsm8k_pilot(
+        gsm_jsonl,
+        tmp_path / "pilot_llama",
+        render_prompt_fn=lambda _text: ([1, 2, 3], True),
+        backend="llama_server",
+        backend_version="llama.cpp-b13024",
+        track="validated_repair",
+        item_count=1,
+        samples_per_item=1,
+    )
+    assert "generate-gguf-records" in receipt.commands["ngc_generate_base"]
+    assert "generate-gguf-records" in receipt.commands["ngc_generate_edit"]
+    assert "--server-url" in receipt.commands["ngc_generate_base"]
+

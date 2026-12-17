@@ -651,6 +651,12 @@ def _extract_prompt_token_logprobs(response: Mapping[str, Any], token_ids: tuple
                                 raise ValueError("Non-positive token probability in llama-server response")
                             return math.log(prob)
                 if len(top) == 1 and isinstance(top[0], dict):
+                    top_id = top[0].get("id")
+                    if top_id is not None and top_id != target_id:
+                        raise ValueError(
+                            f"llama-server returned logprob for token id={top_id!r}, "
+                            f"not target prompt token id={target_id!r}"
+                        )
                     if _is_plain_finite(top[0].get("logprob")):
                         return float(top[0]["logprob"])
                     if _is_plain_finite(top[0].get("prob")):

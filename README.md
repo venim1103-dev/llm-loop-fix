@@ -206,6 +206,15 @@ bash scripts/run_native_gpu.sh pilot       # stages: doctor | hydrate | stage | 
 
 Live GPU admission, WP02a pilot, WP05–WP07 confirmation (`Qwen/Qwen3.5-0.8B` GSM8K and `Qwen/Qwen3.5-2B` DeepMath-103K), and WP08/WP09 compact exact-patch exports are verified on Colab L4/A100 GPUs (see [docs/PLAN.md](docs/PLAN.md) for committed evidence receipts); monolithic CLI `run` remains disabled.
 
+### Quantization-Survival & Control-Vector Extension (WP13)
+
+Applying surgical BF16 weight edits before converting to 3–4-bit block-quantized formats (or ternary PTQ) can lose the intended delta to block rounding and spillover. WP13 adds pure-Python, fail-closed tooling (implemented and offline-tested; live GPU Gate G2 confirmation remains pending) for four quantization-survival paths:
+
+- **Pre-quantization audit & selective pinning recipes (`audit-quant-survival`):** simulates quantization survival across `Q8_0`, `FP8_E4M3`, `Q6_K`, `Q4_K_M`, `INT4_G128`, `IQ3_XXS`, and `TERNARY_PTQ1`, reports directional retention / cosine / SQNR / off-support drift, and emits `quantization_recipe.json` with exact `llama-quantize --tensor-type ...=q8_0` pinning flags and HuggingFace/vLLM ignore-module lists (also auto-emitted during `export-validated`).
+- **Portable functional patching of already-quantized models (`extract-functional-patch`, `apply-gguf-patch`, `apply-hf-quant-patch`):** extracts a scale-independent rank-1 `functional_patch_spec.json` and surgically patches only the 2–4 edited tensors inside existing GGUF v2/v3 or HF FP8/BF16 checkpoints—promoting edited tensors to `Q8_0` (GGUF) or `BF16` (HF FP8, updating `config.json` and `model.safetensors.index.json`) while copying all untouched tensors verbatim with fresh-load SHA-256 verification.
+- **Zero-trust `llama-server` evaluation & Empirical Gate G2 (`admit-llama-server`, `generate-gguf-records`, `measure-gguf-perplexity`, `confirm-quant-survival`):** audits `llama-server` `/health` & `/props` (rejecting suspicious embedded publisher templates), evaluates frozen `--backend llama_server` manifests strictly via raw `prompt_token_ids`, and verifies quantized rescue retention (`>= 95%` of BF16 net gain, `p < 0.05`, `0` new tail degenerations, clean PPL ratio `<= 1.03`, plus optional unpinned ablation).
+- **Block-aligned localization & zero-weight-edit control vectors (`localize-candidates --column-block-size`, `export-cvec`, `verify-cvec`):** aligns selected columns to GGUF/FP8 block boundaries (`32`/`64`/`128`) and exports locally generated, cryptographically hash-bound `control_vector.gguf` (`llama.cpp` / Strata) + `easysteer_cvec.safetensors` / `easysteer_cvec.json` (EasySteer + CAST) bundles guarded by fail-closed anti-IDH supply-chain verification.
+
 ## Implementation Owners
 
 The separate [replay utility](src/llm_loop_fix/replay.py) reconstructs the pinned sparse BF16 artifact without inference; [its report](docs/wp01-replay-report.json) establishes tensor parity only. Core pipeline modules and their ownership:
@@ -216,7 +225,7 @@ The separate [replay utility](src/llm_loop_fix/replay.py) reconstructs the pinne
 | [prepare.py](src/llm_loop_fix/prepare.py) | Deterministic MIT GSM8K, MIT DeepMath-103K, Apache-2.0 Polaris-53K, Apache-2.0 BigCodeBench (including agentic long-context), and clean-reference split builders |
 | [pilot.py](src/llm_loop_fix/pilot.py) | Lock-safe open-licensed benchmark exporters, prospective WP02a budget contract, and feasibility summarizer |
 | [discovery.py](src/llm_loop_fix/discovery.py) | Prospective WP05–WP07 discovery budget, candidate assembly, causal-control comparator, fail-closed trial pruner, and run summarizer |
-| [cloud.py](src/llm_loop_fix/cloud.py) | Container-free Colab/native CUDA/CPU environment doctor (`doctor-env`) and metadata-only Google Drive checkpoint mirror/hydrate (`sync-checkpoints`, including `.html` dashboards and compact validated patches) |
+| [cloud.py](src/llm_loop_fix/cloud.py) | Container-free Colab/native CUDA/CPU environment doctor (`doctor-env`) and metadata-only Google Drive checkpoint mirror/hydrate (`sync-checkpoints`, including `.html` dashboards, compact validated patches, and compact cvec bundles) |
 | [staging.py](src/llm_loop_fix/staging.py) | Hash-pinned model acquisition and idempotent bit-exact WP01 sparse BF16 replay staging (`stage-wp01`) |
 | [report.py](src/llm_loop_fix/report.py) | Self-contained offline HTML + Markdown paired comparison dashboard with inline SVG charts (`render-report`) |
 | [runner.py](src/llm_loop_fix/runner.py) | Runtime admission checks, early-stop loop termination, FP8/BF16 vLLM, and resumable `vllm` / `transformers` generation runner |
@@ -224,11 +233,15 @@ The separate [replay utility](src/llm_loop_fix/replay.py) reconstructs the pinne
 | [evaluation.py](src/llm_loop_fix/evaluation.py) | Pinned math grading (`math-verify`), isolated Python unittest grading (`BigCodeBench`), and `grade-records` health+grading bridge |
 | [moe.py](src/llm_loop_fix/moe.py) | Pure-Python Sparse MoE & residual-writer taxonomy (`dense_mlp`, `shared_mlp`, `attn`, `routed_expert`), model presets, and dynamic probe budget scaling |
 | [probe.py](src/llm_loop_fix/probe.py) | Explicit dense/MoE model adapters, CPU-offload resolution, chunked-prefill probing, and bounded matched-context statistics |
-| [localize.py](src/llm_loop_fix/localize.py) | Candidate directions, signed attribution, post-cast norm-matched controls, and abstention |
+| [localize.py](src/llm_loop_fix/localize.py) | Candidate directions, signed attribution, optional block-aligned column selection, post-cast norm-matched controls, and abstention |
 | [patch.py](src/llm_loop_fix/patch.py) | Validated numerical edits, actual-dtype auditing, and exact rollback |
 | [selection.py](src/llm_loop_fix/selection.py) | Pure-Python WP07 development selection, calibrated problem-clustered confirmation, and preservation gating |
 | [verify.py](src/llm_loop_fix/verify.py) | Complete paired utility evaluation, norm-certified control auditing, clean perplexity receipts, and transactional trials |
 | [export.py](src/llm_loop_fix/export.py) | Pure-Python WP08/WP09 confirmation-bound atomic validated checkpoint & compact BF16 exact-patch export/apply |
+| [quant_audit.py](src/llm_loop_fix/quant_audit.py) | Pure-Python WP13 quantization-survival simulator, HF-to-GGUF tensor mapper, and `quantization_recipe.json` generator |
+| [quant_patch.py](src/llm_loop_fix/quant_patch.py) | Pure-Python WP13 portable `functional_patch_spec.json` extractor and surgical streaming GGUF v2/v3 & HF FP8/BF16 patchers |
+| [quant_eval.py](src/llm_loop_fix/quant_eval.py) | Pure-Python WP13 zero-trust `llama-server` admission/generation/perplexity backend and Empirical Gate G2 confirmation evaluator |
+| [cvec_export.py](src/llm_loop_fix/cvec_export.py) | Pure-Python WP13 zero-weight-edit GGUF + EasySteer/CAST control-vector exporter and fail-closed anti-IDH supply-chain verifier |
 | [manifest.py](src/llm_loop_fix/manifest.py) | Strict provenance bound to the actual accepted artifact and hardlinked multi-shard trial materialization |
 | [cli.py](src/llm_loop_fix/cli.py) | Structured profiles/records, explicit outcomes, and atomic orchestration |
 | [test_pipeline.py](tests/test_pipeline.py) | Synthetic numerical/lifecycle checks, distinct from empirical repair evidence |

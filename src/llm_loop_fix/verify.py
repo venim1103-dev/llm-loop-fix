@@ -1630,6 +1630,7 @@ def build_trial_candidate_grid(
 
     baseline = capture_model_baseline(model)
     max_entry_scale = max(16384, hidden_size)
+    effective_cols_per_matrix = max(top_k_columns, column_block_size or 0)
     effective_patch_budget = (
         patch_budget
         if patch_budget is not None
@@ -1637,14 +1638,16 @@ def build_trial_candidate_grid(
             max_alpha=6.0,
             max_matrices=max(top_k_matrices, 4),
             max_distinct_layers=max(top_k_matrices, 4),
-            max_touched_entries=max(1024 * 1024, top_k_matrices * top_k_columns * max_entry_scale),
-            max_bitwise_changed_entries=max(1024 * 1024, top_k_matrices * top_k_columns * max_entry_scale),
+            max_touched_entries=max(1024 * 1024, top_k_matrices * effective_cols_per_matrix * max_entry_scale),
+            max_bitwise_changed_entries=max(1024 * 1024, top_k_matrices * effective_cols_per_matrix * max_entry_scale),
             max_matrix_relative_frobenius_change=1.0,
             max_model_relative_frobenius_change=1.0,
         )
     )
     freeze_mode: Literal["top_k_columns", "declared_columns"] = (
-        "declared_columns" if min_positive_columns is not None else "top_k_columns"
+        "declared_columns"
+        if (min_positive_columns is not None or column_block_size is not None)
+        else "top_k_columns"
     )
 
     from .manifest import materialize_trial_checkpoint

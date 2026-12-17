@@ -3825,7 +3825,7 @@ def test_patch_proposal_refuses_baseline_mismatch_and_mutable_targets(numerical_
 
 
 def test_patch_proposal_applies_different_exact_supports(numerical_patch_case):
-    model, report = numerical_patch_case
+    model, _ = numerical_patch_case
     baseline = capture_model_baseline(model)
     identities = {tensor.name: tensor for tensor in baseline.tensors}
     targets = (patch_module.PatchTarget(identities["layers.1.mlp.down_proj.weight"], 1, (1.0, 0.0), (0,)), patch_module.PatchTarget(identities["layers.0.mlp.down_proj.weight"], 0, (1.0, 0.0), (1, 0)))

@@ -412,3 +412,69 @@ def test_cli_export_and_verify_cvec_end_to_end(tmp_path: Path) -> None:
         check=False,
     )
     assert bad.returncode != 0
+
+
+def test_cvec_zero_based_layer_index_offset_sets_accurate_layer_count(tmp_path: Path) -> None:
+    u0 = _make_dense_unit_vector(64, seed=21)
+    spec_l0 = build_functional_patch_spec(
+        [
+            {
+                "checkpoint_name": "model.language_model.layers.0.mlp.down_proj.weight",
+                "shape": [64, 64],
+                "selected_columns": list(range(32)),
+                "direction_u": u0,
+                "alpha": 3.0,
+            }
+        ],
+        base_model_repo="Qwen/Qwen3.5-0.8B",
+    )
+    spec_path = tmp_path / "spec_l0.json"
+    spec_path.write_text(json.dumps(spec_l0), encoding="utf-8")
+    out_dir = tmp_path / "cvec_l0"
+    manifest = export_control_vectors(
+        functional_patch_spec_path=spec_path,
+        output_dir=out_dir,
+        architecture="qwen35",
+        layer_index_offset=0,
+        include_cast_condition=False,
+    )
+    assert manifest["gguf_layer_count"] == 1
+    assert manifest["llama_server_cli_args"][-2:] == ["0", "0"]
+    layout = read_gguf_layout(out_dir / CVEC_GGUF_FILENAME)
+    kv_map = {k: v for k, _vt, v in layout["kv_entries"]}
+    assert kv_map["controlvector.layer_count"] == 1
+    assert "direction.0" in layout["tensor_map"]
+    verified = validate_control_vector_export(out_dir, expected_manifest_sha256=manifest["manifest_sha256"])
+    assert verified["verified"] is True
+    assert verified["cast_enabled"] is False
+
+
+def test_cloud_sync_mirrors_compact_cvec_bundle_only_when_manifested(tmp_path: Path) -> None:
+    from llm_loop_fix.cloud import sync_run_checkpoints
+
+    local_runs = tmp_path / "local_runs"
+    mirror_runs = tmp_path / "mirror_runs"
+    spec_path, _ = _make_functional_spec_file(tmp_path)
+    cvec_dir = local_runs / "cvec_bundle"
+    export_control_vectors(
+        functional_patch_spec_path=spec_path,
+        output_dir=cvec_dir,
+        architecture="qwen35",
+    )
+    # Also place an unmanifested heavy GGUF in another subfolder; it must remain skipped.
+    unmanifested_gguf = local_runs / "raw_models" / "model.gguf"
+    unmanifested_gguf.parent.mkdir(parents=True, exist_ok=True)
+    unmanifested_gguf.write_bytes(b"GGUF" + b"\x00" * 64)
+
+    receipt = sync_run_checkpoints(local_runs, mirror_runs, direction="mirror")
+    copied_rels = {entry["relative_path"] for entry in receipt.copied_files}
+    assert f"cvec_bundle/{CVEC_GGUF_FILENAME}" in copied_rels
+    assert f"cvec_bundle/{EASYSTEER_SAFETENSORS_FILENAME}" in copied_rels
+    assert f"cvec_bundle/{EASYSTEER_CONFIG_FILENAME}" in copied_rels
+    assert f"cvec_bundle/{CVEC_MANIFEST_FILENAME}" in copied_rels
+    assert "raw_models/model.gguf" in receipt.skipped_heavy_files
+    assert not (mirror_runs / "raw_models" / "model.gguf").exists()
+    # Mirrored cvec bundle must pass full cryptographic verification!
+    verified = validate_control_vector_export(mirror_runs / "cvec_bundle")
+    assert verified["verified"] is True
+

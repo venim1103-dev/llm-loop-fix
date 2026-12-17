@@ -574,9 +574,9 @@ def export_control_vectors(
             }
         )
 
-    gguf_layer_count = max(l_idx + layer_index_offset for l_idx in sorted_layers)
+    gguf_layer_count = max(sorted_layers) + 1
     min_gguf_layer = min(l_idx + layer_index_offset for l_idx in sorted_layers)
-    max_gguf_layer = gguf_layer_count
+    max_gguf_layer = max(l_idx + layer_index_offset for l_idx in sorted_layers)
 
     gguf_kvs: list[tuple[str, int, Any]] = [
         ("general.architecture", GGUF_TYPE_STRING, architecture.strip()),
