@@ -68,6 +68,12 @@ from .prepare import (
     prepare_polaris_train_splits,
 )
 from .quant_audit import DEFAULT_QUANT_FORMATS, audit_checkpoint_quantization_survival
+from .quant_patch import (
+    SUPPORTED_GGUF_PROMOTE_MODES,
+    apply_functional_patch_to_gguf,
+    apply_functional_patch_to_safetensors,
+    extract_functional_patch_spec,
+)
 from .report import build_paired_comparison_report
 from .runner import (
     EarlyStopLoopConfig,
@@ -1053,6 +1059,11 @@ def main() -> None:
         action="store_true",
         help="Skip emitting companion WP13 quantization_recipe.json inside exported directories",
     )
+    exp_val.add_argument(
+        "--no-functional-patch-spec",
+        action="store_true",
+        help="Skip emitting companion WP13 functional_patch_spec.json inside exported directories",
+    )
 
     app_pat = subparsers.add_parser(
         "apply-validated-patch",
@@ -1077,6 +1088,46 @@ def main() -> None:
         help="Comma-separated quantization formats to audit (default: Q8_0,FP8_E4M3,Q6_K,Q4_K_M,INT4_G128,IQ3_XXS,PTQ1_0)",
     )
     q_aud.add_argument("--output-json", help="Optional atomic output path for quantization_recipe.json")
+
+    ext_fp = subparsers.add_parser(
+        "extract-functional-patch",
+        help="WP13 extract portable functional_patch_spec.json (unit direction u, selected_columns, alpha) from an edited checkpoint or WP09 patch",
+    )
+    ext_fp.add_argument("--base-model-dir", required=True, help="Immutable base safetensors checkpoint directory")
+    ext_fp.add_argument("--edited-model-dir", help="Edited trial or validated checkpoint directory (mutually exclusive with --patch-dir)")
+    ext_fp.add_argument("--patch-dir", help="WP09 validated patch directory (mutually exclusive with --edited-model-dir)")
+    ext_fp.add_argument("--manifest-path", help="Optional explicit manifest JSON path override")
+    ext_fp.add_argument("--output-json", help="Optional atomic output path for functional_patch_spec.json")
+
+    app_gguf = subparsers.add_parser(
+        "apply-gguf-patch",
+        help="WP13 surgically patch an already-quantized GGUF file (copies 99.5%%+ untouched tensors verbatim; promotes edited tensors to Q8_0)",
+    )
+    app_gguf.add_argument("--input-gguf", required=True, help="Source immutable GGUF file")
+    app_gguf.add_argument("--functional-patch-spec", required=True, help="Path to functional_patch_spec.json")
+    app_gguf.add_argument("--output-gguf", required=True, help="Destination patched GGUF path (must not exist)")
+    app_gguf.add_argument(
+        "--promote-dtype",
+        choices=sorted(SUPPORTED_GGUF_PROMOTE_MODES),
+        default="auto_q8_0",
+        help="Precision for edited GGUF tensors (default: auto_q8_0 promotes sub-8-bit to Q8_0 while preserving Q8_0/F16/BF16/F32)",
+    )
+    app_gguf.add_argument("--expected-spec-sha256", help="Optional pinned spec_sha256 of functional_patch_spec.json")
+    app_gguf.add_argument("--receipt-out", help="Optional atomic JSON output path for gguf_patch_apply_receipt.json")
+
+    app_hfq = subparsers.add_parser(
+        "apply-hf-quant-patch",
+        help="WP13 surgically patch an HF BF16/F16/F32 or FP8 (F8_E4M3) safetensors checkpoint using functional_patch_spec.json",
+    )
+    app_hfq.add_argument("--input-model-dir", required=True, help="Source immutable HF safetensors checkpoint directory")
+    app_hfq.add_argument("--functional-patch-spec", required=True, help="Path to functional_patch_spec.json")
+    app_hfq.add_argument("--output-dir", required=True, help="Destination patched checkpoint directory (must not exist)")
+    app_hfq.add_argument(
+        "--keep-fp8",
+        action="store_true",
+        help="Keep edited F8_E4M3 tensors in FP8 instead of promoting them to BF16 and updating config.json ignore list",
+    )
+    app_hfq.add_argument("--expected-spec-sha256", help="Optional pinned spec_sha256 of functional_patch_spec.json")
 
     for cmd in ("diagnose", "run"):
         sub = subparsers.add_parser(cmd)
@@ -2045,6 +2096,7 @@ def main() -> None:
                 patch_license=args.patch_license,
                 attribution=args.attribution,
                 emit_quantization_recipe=not args.no_quantization_recipe,
+                emit_functional_patch_spec=not args.no_functional_patch_spec,
             )
             print(json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False))
         except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
@@ -2076,6 +2128,51 @@ def main() -> None:
                 output_json=args.output_json,
             )
             print(json.dumps(recipe, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "extract-functional-patch":
+        try:
+            spec = extract_functional_patch_spec(
+                base_model_dir=args.base_model_dir,
+                edited_model_dir=args.edited_model_dir,
+                patch_dir=args.patch_dir,
+                manifest_path=args.manifest_path,
+                output_json=args.output_json,
+            )
+            print(json.dumps(spec, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "apply-gguf-patch":
+        try:
+            receipt = apply_functional_patch_to_gguf(
+                input_gguf=args.input_gguf,
+                functional_patch_spec_path=args.functional_patch_spec,
+                output_gguf=args.output_gguf,
+                promote_dtype=args.promote_dtype,
+                expected_spec_sha256=args.expected_spec_sha256,
+            )
+            receipt_text = json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            if args.receipt_out:
+                _write_json_atomic(args.receipt_out, receipt_text + "\n")
+            print(receipt_text)
+        except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "apply-hf-quant-patch":
+        try:
+            receipt = apply_functional_patch_to_safetensors(
+                input_model_dir=args.input_model_dir,
+                functional_patch_spec_path=args.functional_patch_spec,
+                output_dir=args.output_dir,
+                promote_fp8_to_bf16=not args.keep_fp8,
+                expected_spec_sha256=args.expected_spec_sha256,
+            )
+            print(json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False))
         except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
             parser.error(str(error))
         return

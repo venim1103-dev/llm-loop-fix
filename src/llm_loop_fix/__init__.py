@@ -4,7 +4,7 @@ from importlib import import_module as _import_module
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from . import cloud as cloud, detector as detector, discovery as discovery, evaluation as evaluation, export as export, localize as localize, manifest as manifest, patch as patch, pilot as pilot, prepare as prepare, probe as probe, quant_audit as quant_audit, records as records, report as report, runner as runner, selection as selection, staging as staging, verify as verify
+    from . import cloud as cloud, detector as detector, discovery as discovery, evaluation as evaluation, export as export, localize as localize, manifest as manifest, patch as patch, pilot as pilot, prepare as prepare, probe as probe, quant_audit as quant_audit, quant_patch as quant_patch, records as records, report as report, runner as runner, selection as selection, staging as staging, verify as verify
     from .cloud import (
         DOCTOR_MODES,
         READINESS_TIERS,
@@ -83,6 +83,27 @@ if TYPE_CHECKING:
         hf_tensor_to_gguf_name,
         simulate_quantize_matrix,
         validate_quantization_recipe,
+    )
+    from .quant_patch import (
+        FUNCTIONAL_PATCH_SPEC_FILENAME,
+        FUNCTIONAL_PATCH_SPEC_SCHEMA,
+        GGML_NAME_TO_TYPE,
+        GGML_TYPE_INFO,
+        GGUF_PATCH_RECEIPT_SCHEMA,
+        HF_QUANT_PATCH_RECEIPT_SCHEMA,
+        QUANT_PATCH_CLAIM_SCOPE,
+        SUPPORTED_GGUF_DEQUANT_TYPES,
+        SUPPORTED_GGUF_PROMOTE_MODES,
+        apply_functional_patch_to_gguf,
+        apply_functional_patch_to_safetensors,
+        build_functional_patch_spec,
+        dequantize_ggml_2d,
+        extract_functional_patch_spec,
+        ggml_tensor_nbytes,
+        quantize_ggml_2d,
+        read_gguf_layout,
+        validate_functional_patch_spec,
+        write_gguf_file,
     )
     from .records import BatchLimits, iter_generation_records_jsonl, load_generation_records_jsonl, record_transformers_generations
     from .prepare import (
@@ -317,6 +338,25 @@ __all__ = [
     "build_quantization_recipe_from_tensor_audits",
     "validate_quantization_recipe",
     "audit_checkpoint_quantization_survival",
+    "FUNCTIONAL_PATCH_SPEC_SCHEMA",
+    "FUNCTIONAL_PATCH_SPEC_FILENAME",
+    "GGUF_PATCH_RECEIPT_SCHEMA",
+    "HF_QUANT_PATCH_RECEIPT_SCHEMA",
+    "QUANT_PATCH_CLAIM_SCOPE",
+    "GGML_TYPE_INFO",
+    "GGML_NAME_TO_TYPE",
+    "SUPPORTED_GGUF_DEQUANT_TYPES",
+    "SUPPORTED_GGUF_PROMOTE_MODES",
+    "build_functional_patch_spec",
+    "validate_functional_patch_spec",
+    "extract_functional_patch_spec",
+    "ggml_tensor_nbytes",
+    "dequantize_ggml_2d",
+    "quantize_ggml_2d",
+    "read_gguf_layout",
+    "write_gguf_file",
+    "apply_functional_patch_to_gguf",
+    "apply_functional_patch_to_safetensors",
 ]
 
 _EXPORT_MODULES = {
@@ -486,6 +526,25 @@ _EXPORT_MODULES = {
     "build_quantization_recipe_from_tensor_audits": "quant_audit",
     "validate_quantization_recipe": "quant_audit",
     "audit_checkpoint_quantization_survival": "quant_audit",
+    "FUNCTIONAL_PATCH_SPEC_SCHEMA": "quant_patch",
+    "FUNCTIONAL_PATCH_SPEC_FILENAME": "quant_patch",
+    "GGUF_PATCH_RECEIPT_SCHEMA": "quant_patch",
+    "HF_QUANT_PATCH_RECEIPT_SCHEMA": "quant_patch",
+    "QUANT_PATCH_CLAIM_SCOPE": "quant_patch",
+    "GGML_TYPE_INFO": "quant_patch",
+    "GGML_NAME_TO_TYPE": "quant_patch",
+    "SUPPORTED_GGUF_DEQUANT_TYPES": "quant_patch",
+    "SUPPORTED_GGUF_PROMOTE_MODES": "quant_patch",
+    "build_functional_patch_spec": "quant_patch",
+    "validate_functional_patch_spec": "quant_patch",
+    "extract_functional_patch_spec": "quant_patch",
+    "ggml_tensor_nbytes": "quant_patch",
+    "dequantize_ggml_2d": "quant_patch",
+    "quantize_ggml_2d": "quant_patch",
+    "read_gguf_layout": "quant_patch",
+    "write_gguf_file": "quant_patch",
+    "apply_functional_patch_to_gguf": "quant_patch",
+    "apply_functional_patch_to_safetensors": "quant_patch",
 }
 _SUBMODULES = frozenset(_EXPORT_MODULES.values())
 
