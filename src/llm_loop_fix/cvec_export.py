@@ -22,8 +22,10 @@ Provides two quantization-survival mechanisms complementary to Slices 1-3:
 
 2. **Opt-In Block-Aligned Column Selection** (``select_block_aligned_columns``): selects
    complete quantization-aligned column blocks ``[b * B, (b + 1) * B)`` (e.g. ``B=32`` for
-   ``Q4_0``/``Q4_K`` or ``B=128`` for ``INT4_G128``) so unpinned low-bit quantizers incur
-   zero collateral scale-factor spillover into unedited columns.
+   independent 32-weight block formats like ``Q4_0``/``Q8_0``, ``B=128`` for ``INT4_G128``/
+   ``FP8_E4M3``, or ``B=256`` for ``Q4_K``/``Q6_K`` 256-weight superblocks whose shared
+   ``d``/``dmin`` couple eight 32-weight subgroups) so unpinned quantizers matching block width
+   ``B`` incur zero collateral scale-factor spillover into unedited columns.
 
 All helpers in this module are 100% pure-Python stdlib (zero torch/numpy dependency).
 Scope boundary: exported control vectors are labeled
@@ -52,6 +54,7 @@ from .export import (
     validate_wp07_confirmation_report,
     write_safetensors_pure,
 )
+from .moe import classify_residual_writer
 from .quant_audit import _write_json_atomic
 from .quant_patch import (
     GGUF_TYPE_BOOL,
@@ -94,10 +97,12 @@ def select_block_aligned_columns(
 ) -> tuple[list[int], list[float], dict[str, Any]]:
     """Select complete quantization-aligned column blocks ``[b * B, (b + 1) * B)``.
 
-    In row-major block-quantized tensors (``Q4_0``/``Q4_K`` with ``B=32``, ``INT4_G128`` with
-    ``B=128``), every block shares one scale factor across ``B`` contiguous columns. Selecting
-    complete aligned blocks ensures zero unedited columns share a quantization block with
-    edited columns (zero collateral block-scale spillover).
+    In row-major block-quantized tensors with independent ``B``-column quantization blocks
+    (``Q4_0``/``Q8_0`` with ``B=32``, ``INT4_G128``/``FP8_E4M3`` with ``B=128``, or
+    ``Q4_K``/``Q6_K`` 256-weight superblocks with ``B=256``), selecting complete aligned
+    blocks ensures zero unedited columns share a scale or superblock parameter with edited
+    columns. Note that GGUF ``Q4_K`` couples eight 32-weight subgroups via shared superblock
+    ``d``/``dmin`` scales, so ``B=32`` does NOT isolate ``Q4_K``—use ``B=256`` for ``Q4_K``.
 
     Returns ``(selected_column_indices, selected_column_scores, metadata)``. If no eligible
     positive blocks exist, returns ``([], [], metadata)``.
@@ -143,6 +148,19 @@ def select_block_aligned_columns(
             continue
         block_candidates.append((pos_sum, net_sum, -b, pos_count))
 
+    isolated_formats = [
+        name
+        for name, width in (
+            ("Q4_0", 32),
+            ("Q8_0", 32),
+            ("FP8_E4M3", 128),
+            ("INT4_G128", 128),
+            ("Q4_K_M", 256),
+            ("Q6_K", 256),
+        )
+        if block_size % width == 0
+    ]
+
     if not block_candidates:
         meta = {
             "block_size": block_size,
@@ -154,6 +172,7 @@ def select_block_aligned_columns(
             "positive_columns_in_selected_blocks": 0,
             "nonpositive_columns_in_selected_blocks": 0,
             "ignored_tail_columns": ignored_tail,
+            "isolated_quant_formats": isolated_formats,
             "zero_spillover_aligned": True,
         }
         return [], [], meta
@@ -189,6 +208,7 @@ def select_block_aligned_columns(
         "positive_columns_in_selected_blocks": pos_in_sel,
         "nonpositive_columns_in_selected_blocks": nonpos_in_sel,
         "ignored_tail_columns": ignored_tail,
+        "isolated_quant_formats": isolated_formats,
         "zero_spillover_aligned": True,
     }
     return selected_indices, selected_scores, meta
@@ -424,6 +444,7 @@ def export_control_vectors(
     min_l2_norm: float = 0.05,
     max_l2_norm: float = 10.0,
     expected_spec_sha256: str | None = None,
+    expected_hidden_size: int | None = None,
     confirmation_report_path: str | Path | None = None,
     expected_confirmation_report_sha256: str | None = None,
 ) -> dict[str, Any]:
@@ -462,6 +483,8 @@ def export_control_vectors(
         or not (-1.0 <= float(cast_condition_threshold) <= 1.0)
     ):
         raise ValueError("cast_condition_threshold must be in [-1.0, 1.0]")
+    if expected_hidden_size is not None and (type(expected_hidden_size) is not int or expected_hidden_size <= 0):
+        raise ValueError("expected_hidden_size must be a positive integer or None")
 
     out_dir = Path(output_dir)
     if out_dir.exists() or out_dir.is_symlink():
@@ -488,16 +511,27 @@ def export_control_vectors(
         confirmed_report_sha = conf_sha
         bf16_validated = True
 
-    # Group targets by layer index and validate consistent hidden_size.
+    # Group targets by layer index and validate residual-stream writer family & hidden_size.
     targets_by_layer: dict[int, list[dict[str, Any]]] = {}
     hidden_size: int | None = None
     for t in spec["targets"]:
+        ckpt_name = str(t["checkpoint_name"])
+        writer_family = classify_residual_writer(ckpt_name)
+        if writer_family == "other":
+            raise ValueError(
+                "Control vector export only accepts residual-stream writer targets "
+                f"(down_proj/o_proj/out_proj/w2/c_proj); rejected non-residual target {ckpt_name!r}"
+            )
         rows, _cols = t["shape"]
+        if expected_hidden_size is not None and int(rows) != expected_hidden_size:
+            raise ValueError(
+                f"Target {ckpt_name} output rows ({rows}) do not match expected_hidden_size ({expected_hidden_size})"
+            )
         if hidden_size is None:
             hidden_size = int(rows)
         elif int(rows) != hidden_size:
             raise ValueError(
-                f"Inconsistent hidden_size across targets: {rows} != {hidden_size} on {t['checkpoint_name']}"
+                f"Inconsistent hidden_size across targets: {rows} != {hidden_size} on {ckpt_name}"
             )
         l_idx = _extract_layer_index(t)
         targets_by_layer.setdefault(l_idx, []).append(t)
@@ -702,6 +736,9 @@ def validate_control_vector_export(
     cvec_dir: str | Path,
     *,
     expected_manifest_sha256: str | None = None,
+    trusted_functional_patch_spec_path: str | Path | None = None,
+    expected_spec_sha256: str | None = None,
+    expected_hidden_size: int | None = None,
     max_peak_to_l2_ratio: float | None = None,
     min_l2_norm: float | None = None,
     max_l2_norm: float | None = None,
@@ -711,12 +748,31 @@ def validate_control_vector_export(
 
     Refuses:
     - symlinks, missing artifacts, or tampered ``cvec_manifest.json``
+    - unauthenticated provenance when ``require_local_origin=True`` without an external
+      cryptographic pin (``expected_manifest_sha256`` or ``trusted_functional_patch_spec_path``)
     - unverified / third-party ``origin`` when ``require_local_origin=True``
+    - non-residual-stream source targets or ``hidden_size`` mismatches
     - SHA-256 mismatch on ``control_vector.gguf``, ``easysteer_cvec.safetensors``, or
       ``easysteer_cvec.json``
     - GGUF metadata or tensor byte tampering
     - any vector violating finite/norm/peak-to-L2 anti-IDH bounds
     """
+    if type(require_local_origin) is not bool:
+        raise ValueError("require_local_origin must be a boolean")
+    if expected_hidden_size is not None and (type(expected_hidden_size) is not int or expected_hidden_size <= 0):
+        raise ValueError("expected_hidden_size must be a positive integer or None")
+
+    has_external_pin = (
+        expected_manifest_sha256 is not None
+        or trusted_functional_patch_spec_path is not None
+    )
+    if require_local_origin and not has_external_pin:
+        raise ValueError(
+            "Cannot authenticate local control vector provenance without a trusted external pin: "
+            "provide expected_manifest_sha256 or trusted_functional_patch_spec_path "
+            "(or pass require_local_origin=False for an unauthenticated structural self-check)"
+        )
+
     root = Path(cvec_dir)
     if root.is_symlink() or not root.is_dir():
         raise ValueError(f"cvec_dir must be a real non-symlink directory: {root}")
@@ -748,6 +804,10 @@ def validate_control_vector_export(
         manifest.get("source_functional_patch_spec_sha256"),
         "source_functional_patch_spec_sha256",
     )
+    if expected_spec_sha256 is not None:
+        exp_spec = _validate_sha256(expected_spec_sha256, "expected_spec_sha256")
+        if spec_sha != exp_spec:
+            raise ValueError(f"source_functional_patch_spec_sha256 {spec_sha} does not match expected {exp_spec}")
     policy = manifest.get("anti_idh_policy")
     if not isinstance(policy, Mapping):
         raise ValueError("Missing anti_idh_policy in cvec_manifest.json")
@@ -774,10 +834,76 @@ def validate_control_vector_export(
     hidden_size = manifest.get("hidden_size")
     if type(hidden_size) is not int or hidden_size <= 0:
         raise ValueError(f"Invalid hidden_size in cvec_manifest.json: {hidden_size!r}")
+    if expected_hidden_size is not None and hidden_size != expected_hidden_size:
+        raise ValueError(
+            f"Control vector hidden_size ({hidden_size}) does not match expected_hidden_size ({expected_hidden_size})"
+        )
 
     layers = manifest.get("layers")
     if not isinstance(layers, list) or not layers:
         raise ValueError("cvec_manifest.json must contain nonempty layers")
+
+    for entry in layers:
+        src_names = entry.get("source_checkpoint_names")
+        if not isinstance(src_names, list) or not src_names:
+            raise ValueError("cvec_manifest.json layer entry missing source_checkpoint_names")
+        for ckpt_name in src_names:
+            if type(ckpt_name) is not str or classify_residual_writer(ckpt_name) == "other":
+                raise ValueError(
+                    f"Rejected non-residual source target {ckpt_name!r} in control vector manifest"
+                )
+
+    trusted_layer_hashes: dict[int, tuple[str, str | None]] | None = None
+    if trusted_functional_patch_spec_path is not None:
+        trusted_spec = validate_functional_patch_spec(
+            _load_json_strict(trusted_functional_patch_spec_path),
+            expected_spec_sha256=expected_spec_sha256,
+        )
+        if trusted_spec["spec_sha256"] != spec_sha:
+            raise ValueError(
+                f"Trusted functional_patch_spec SHA-256 ({trusted_spec['spec_sha256']}) "
+                f"does not match bundle source_functional_patch_spec_sha256 ({spec_sha})"
+            )
+        combine_mode = manifest.get("combine_mode")
+        if combine_mode not in SUPPORTED_CVEC_COMBINE_MODES:
+            raise ValueError(f"Unsupported combine_mode in cvec_manifest.json: {combine_mode!r}")
+        sign_val = manifest.get("sign")
+        if isinstance(sign_val, bool) or not isinstance(sign_val, (int, float)) or float(sign_val) not in (-1.0, 1.0):
+            raise ValueError(f"Invalid sign in cvec_manifest.json: {sign_val!r}")
+        strength_val = manifest.get("strength_scale")
+        if (
+            isinstance(strength_val, bool)
+            or not isinstance(strength_val, (int, float))
+            or not math.isfinite(float(strength_val))
+            or float(strength_val) <= 0.0
+        ):
+            raise ValueError(f"Invalid strength_scale in cvec_manifest.json: {strength_val!r}")
+        cast_enabled = bool(manifest.get("cast_enabled"))
+
+        trusted_by_layer: dict[int, list[dict[str, Any]]] = {}
+        for t in trusted_spec["targets"]:
+            ckpt_name = str(t["checkpoint_name"])
+            if classify_residual_writer(ckpt_name) == "other":
+                raise ValueError(f"Trusted functional_patch_spec contains non-residual target {ckpt_name!r}")
+            rows, _cols = t["shape"]
+            if int(rows) != hidden_size:
+                raise ValueError(
+                    f"Trusted functional_patch_spec target {ckpt_name} rows ({rows}) != manifest hidden_size ({hidden_size})"
+                )
+            trusted_by_layer.setdefault(_extract_layer_index(t), []).append(t)
+
+        trusted_layer_hashes = {}
+        for l_idx, l_targets in trusted_by_layer.items():
+            unit_u = _combine_layer_directions(l_targets, combine_mode=str(combine_mode))
+            v_steer = [_f32_round(float(sign_val) * float(strength_val) * x) for x in unit_u]
+            cond_hash = _vector_f32_sha256([_f32_round(x) for x in unit_u]) if cast_enabled else None
+            trusted_layer_hashes[l_idx] = (_vector_f32_sha256(v_steer), cond_hash)
+        manifest_layer_indices = sorted(int(entry["layer_idx"]) for entry in layers)
+        if manifest_layer_indices != sorted(trusted_layer_hashes.keys()):
+            raise ValueError(
+                f"Bundle layer indices {manifest_layer_indices} do not match trusted spec layers "
+                f"{sorted(trusted_layer_hashes.keys())}"
+            )
 
     # 1. Verify GGUF file layout, provenance KVs, and every direction.<il> tensor payload.
     gguf_path = root / CVEC_GGUF_FILENAME
@@ -840,6 +966,13 @@ def validate_control_vector_export(
             )
             if g_audit["vector_sha256"] != expected_steer_sha:
                 raise ValueError(f"GGUF vector SHA-256 mismatch for {g_name}")
+            if trusted_layer_hashes is not None:
+                l_idx = int(entry["layer_idx"])
+                exp_trusted_steer_sha, exp_trusted_cond_sha = trusted_layer_hashes[l_idx]
+                if g_audit["vector_sha256"] != exp_trusted_steer_sha:
+                    raise ValueError(
+                        f"GGUF vector {g_name} does not match vector recomputed from trusted functional_patch_spec"
+                    )
             verified_gguf_tensors += 1
 
             st_steer_name = entry["easysteer_steering_tensor_name"]
@@ -870,10 +1003,19 @@ def validate_control_vector_export(
                 )
                 if cond_audit["vector_sha256"] != expected_cond_sha:
                     raise ValueError(f"CAST condition vector SHA-256 mismatch for {st_cond_name}")
+                if trusted_layer_hashes is not None:
+                    exp_trusted_cond_sha = trusted_layer_hashes[int(entry["layer_idx"])][1]
+                    if cond_audit["vector_sha256"] != exp_trusted_cond_sha:
+                        raise ValueError(
+                            f"CAST condition vector {st_cond_name} does not match trusted functional_patch_spec"
+                        )
                 verified_easysteer_tensors += 1
+            elif trusted_layer_hashes is not None and trusted_layer_hashes[int(entry["layer_idx"])][1] is not None:
+                raise ValueError(f"Missing expected CAST condition tensor for layer {entry['layer_idx']}")
 
     return {
         "verified": True,
+        "provenance_authenticated": has_external_pin,
         "schema": CVEC_EXPORT_SCHEMA,
         "claim_scope": manifest.get("claim_scope"),
         "origin": manifest.get("origin"),

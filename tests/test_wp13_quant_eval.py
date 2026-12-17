@@ -56,7 +56,9 @@ def _make_profile(
     dtype: str = "gguf_q4_k_m_q8_pinned",
     samples_per_item: int = 1,
     temperature: float = 0.0,
+    presence_penalty: float | None = None,
 ) -> EvaluationProfile:
+    eff_penalty = (0.0 if temperature == 0.0 else 1.5) if presence_penalty is None else presence_penalty
     return EvaluationProfile(
         track="validated_repair",
         task="gsm8k",
@@ -75,7 +77,7 @@ def _make_profile(
         temperature=temperature,
         top_p=1.0 if temperature == 0.0 else 0.95,
         top_k=1 if temperature == 0.0 else 20,
-        presence_penalty=0.0 if temperature == 0.0 else 1.5,
+        presence_penalty=eff_penalty,
         max_new_tokens=64,
         max_model_len=256,
         samples_per_item=samples_per_item,
@@ -88,13 +90,14 @@ def _make_run_and_contexts(
     count: int,
     prefix: str,
     profile: EvaluationProfile,
+    prompt_template: str | None = None,
 ) -> tuple[EvaluationRunIdentity, dict[str, tuple[tuple[int, ...], bool]]]:
     role_templates = {
         "development": "Algebraic development drill #{idx}: evaluate the sum {a} plus {b} and show intermediate steps.",
         "confirmation": "Held-out arithmetic verification task {idx} ({prefix}): find the exact total of {a} apples and {b} oranges.",
         "clean_reference": "Clean reference benchmark question {idx}: calculate {a} added to {b} concisely.",
     }
-    template = role_templates.get(
+    template = prompt_template or role_templates.get(
         role,
         "Standalone synthetic exercise {prefix}-{idx}: sum integers {a} and {b}.",
     )
@@ -500,6 +503,36 @@ def test_llama_server_resumable_generation_and_crash_recovery() -> None:
         assert telem["raw_token_id_prompting_enforced"] is True
 
 
+def test_llama_server_greedy_preserves_nonzero_presence_penalty() -> None:
+    profile = _make_profile(
+        backend="llama_server",
+        backend_version="llama.cpp-b13024",
+        samples_per_item=1,
+        temperature=0.0,
+        presence_penalty=1.5,
+    )
+    run, contexts = _make_run_and_contexts(role="confirmation", count=2, prefix="greedy_pp", profile=profile)
+    state: dict[str, Any] = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        out_jsonl = Path(tmp) / "greedy_pp.jsonl"
+        with _MockLlamaServer(state) as srv:
+            run_resumable_llama_server_generation(
+                run,
+                candidate_id="greedy_pp_cand",
+                expected_prompt_contexts=contexts,
+                output_jsonl_path=out_jsonl,
+                server_url=srv.url,
+                backend_version="llama.cpp-b13024",
+            )
+            comp_reqs = [r["body"] for r in srv.requests_seen if r["path"] == "/completion"]
+            assert len(comp_reqs) == 2
+            for req in comp_reqs:
+                assert req["temperature"] == 0.0
+                assert req["top_p"] == 1.0
+                assert req["top_k"] == 1
+                assert math.isclose(req["presence_penalty"], 1.5, rel_tol=1e-9)
+
+
 def test_llama_server_clean_perplexity_exact_math() -> None:
     profile = _make_profile(backend="llama_server", backend_version="llama.cpp-b13024", samples_per_item=1)
     clean_run, clean_ctx = _make_run_and_contexts(role="clean_reference", count=3, prefix="clean", profile=profile)
@@ -534,10 +567,22 @@ def test_llama_server_clean_perplexity_exact_math() -> None:
         assert math.isclose(receipt2.clean_perplexity, 4.5, rel_tol=1e-9)
 
 
+_FRESH_QUANT_CONFIRM_TEMPLATE = (
+    "Fresh quantized survival geometry problem #{idx} [{prefix}]: "
+    "a warehouse stacks {a} steel beams beside {b} copper pipes; compute the combined inventory count."
+)
+
+
 def test_gate_g2_pass_with_unpinned_ablation() -> None:
-    bf16_report, _, _ = _build_confirmed_bf16_report(num_problems=32, bf16_rescues=8)
+    bf16_report, bf16_conf_run, _ = _build_confirmed_bf16_report(num_problems=32, bf16_rescues=8)
     quant_profile = _make_profile(backend="llama_server", backend_version="llama.cpp-b13024", dtype="IQ3_XXS+Q8_0")
-    quant_run, quant_ctx = _make_run_and_contexts(role="confirmation", count=32, prefix="qconf", profile=quant_profile)
+    quant_run, quant_ctx = _make_run_and_contexts(
+        role="confirmation",
+        count=32,
+        prefix="qconf",
+        profile=quant_profile,
+        prompt_template=_FRESH_QUANT_CONFIRM_TEMPLATE,
+    )
 
     # Quantized baseline: 24/32 correct, 8 looping with repeated "Wait, but wait..." backtracks
     q_base = [
@@ -597,6 +642,7 @@ def test_gate_g2_pass_with_unpinned_ablation() -> None:
     )
     report = evaluate_quant_survival_gate_g2(
         bf16_report,
+        bf16_confirmation_run=bf16_conf_run,
         quant_confirmation_run=quant_run,
         quant_baseline_records=q_base,
         quant_pinned_records=q_pinned,
@@ -613,6 +659,10 @@ def test_gate_g2_pass_with_unpinned_ablation() -> None:
     assert report.schema == QUANT_SURVIVAL_GATE_G2_SCHEMA
     assert report.outcome == "confirmed_quant_survival", report.failure_reasons
     assert report.empirical_quant_gate_g2_passed is True
+    assert report.overlap_disjoint is True
+    assert report.bf16_confirmation_run_sha256 == bf16_conf_run.sha256
+    assert report.bf16_confirmation_dataset_sha256 == bf16_conf_run.dataset.sha256
+    assert report.quant_confirmation_dataset_sha256 == quant_run.dataset.sha256
     assert report.failure_reasons == ()
     assert math.isclose(report.bf16_rescue_retention_ratio or 0.0, 1.0, rel_tol=1e-9)
     assert report.clean_perplexity_ratio is not None and math.isclose(report.clean_perplexity_ratio, 1.01, rel_tol=1e-9)
@@ -641,9 +691,15 @@ def test_gate_g2_pass_with_unpinned_ablation() -> None:
 
 
 def test_gate_g2_fail_closed_rejections() -> None:
-    bf16_report, _, _ = _build_confirmed_bf16_report(num_problems=32, bf16_rescues=8)
+    bf16_report, bf16_conf_run, _ = _build_confirmed_bf16_report(num_problems=32, bf16_rescues=8)
     quant_profile = _make_profile(backend="llama_server", backend_version="llama.cpp-b13024")
-    quant_run, quant_ctx = _make_run_and_contexts(role="confirmation", count=32, prefix="qfail", profile=quant_profile)
+    quant_run, quant_ctx = _make_run_and_contexts(
+        role="confirmation",
+        count=32,
+        prefix="qfail",
+        profile=quant_profile,
+        prompt_template=_FRESH_QUANT_CONFIRM_TEMPLATE,
+    )
 
     q_base = [
         _make_graded_record(
@@ -679,6 +735,7 @@ def test_gate_g2_fail_closed_rejections() -> None:
     )
     report = evaluate_quant_survival_gate_g2(
         bf16_report,
+        bf16_confirmation_run=bf16_conf_run,
         quant_confirmation_run=quant_run,
         quant_baseline_records=q_base,
         quant_pinned_records=q_weak,
@@ -702,6 +759,7 @@ def test_gate_g2_fail_closed_rejections() -> None:
     try:
         evaluate_quant_survival_gate_g2(
             bad_bf16,
+            bf16_confirmation_run=bf16_conf_run,
             quant_confirmation_run=quant_run,
             quant_baseline_records=q_base,
             quant_pinned_records=q_weak,
@@ -713,7 +771,13 @@ def test_gate_g2_fail_closed_rejections() -> None:
         pass
 
     # Insufficient problem count
-    small_run, small_ctx = _make_run_and_contexts(role="confirmation", count=8, prefix="qsmall", profile=quant_profile)
+    small_run, small_ctx = _make_run_and_contexts(
+        role="confirmation",
+        count=8,
+        prefix="qsmall",
+        profile=quant_profile,
+        prompt_template=_FRESH_QUANT_CONFIRM_TEMPLATE,
+    )
     small_base = [
         _make_graded_record(small_run, item, candidate_id="q_base", prompt_ids=small_ctx[item.item_id][0], correct=False)
         for item in small_run.dataset.items
@@ -724,6 +788,7 @@ def test_gate_g2_fail_closed_rejections() -> None:
     ]
     insuff = evaluate_quant_survival_gate_g2(
         bf16_report,
+        bf16_confirmation_run=bf16_conf_run,
         quant_confirmation_run=small_run,
         quant_baseline_records=small_base,
         quant_pinned_records=small_cand,
@@ -733,6 +798,96 @@ def test_gate_g2_fail_closed_rejections() -> None:
     )
     assert insuff.outcome == "insufficient_evidence"
     assert "below_min_quant_confirmation_problems" in insuff.failure_reasons
+
+
+def test_gate_g2_rejects_spent_or_overlapping_bf16_holdout() -> None:
+    bf16_report, bf16_conf_run, _ = _build_confirmed_bf16_report(num_problems=32, bf16_rescues=8)
+    quant_profile = _make_profile(backend="llama_server", backend_version="llama.cpp-b13024", dtype="Q4_K_M+Q8_0")
+
+    def _run_g2_with_run(q_run: EvaluationRunIdentity) -> Any:
+        q_ctx = {
+            item.item_id: ((100 + idx, 200 + idx, 300 + idx, 400 + idx), True)
+            for idx, item in enumerate(q_run.dataset.items)
+        }
+        q_base = [
+            _make_graded_record(q_run, item, candidate_id="q_base", prompt_ids=q_ctx[item.item_id][0], correct=(idx >= 8))
+            for idx, item in enumerate(q_run.dataset.items)
+        ]
+        q_pin = [
+            _make_graded_record(q_run, item, candidate_id="q_pin", prompt_ids=q_ctx[item.item_id][0], correct=True)
+            for item in q_run.dataset.items
+        ]
+        return evaluate_quant_survival_gate_g2(
+            bf16_report,
+            bf16_confirmation_run=bf16_conf_run,
+            quant_confirmation_run=q_run,
+            quant_baseline_records=q_base,
+            quant_pinned_records=q_pin,
+            baseline_candidate_id="q_base",
+            pinned_candidate_id="q_pin",
+            quant_prompt_contexts=q_ctx,
+        )
+
+    # 1. Exact reuse of the spent BF16 confirmation dataset under a different quantized backend profile
+    # (quant_run.sha256 != bf16_conf_run.sha256, but dataset.sha256 is identical!).
+    reused_dataset_run = EvaluationRunIdentity(bf16_conf_run.dataset, quant_profile, "2" * 40)
+    assert reused_dataset_run.sha256 != bf16_conf_run.sha256
+    rep_reused = _run_g2_with_run(reused_dataset_run)
+    assert rep_reused.outcome == "validation_failed"
+    assert rep_reused.empirical_quant_gate_g2_passed is False
+    assert rep_reused.overlap_disjoint is False
+    assert "bf16_quant_confirmation_dataset_reused" in rep_reused.failure_reasons
+
+    # 2. Item-ID overlap (fresh prompts, but reuses item_id from BF16 confirmation split)
+    fresh_run, _ = _make_run_and_contexts(
+        role="confirmation",
+        count=32,
+        prefix="qfresh_id",
+        profile=quant_profile,
+        prompt_template=_FRESH_QUANT_CONFIRM_TEMPLATE,
+    )
+    id_overlap_items = (
+        EvaluationItem(
+            item_id=bf16_conf_run.dataset.items[0].item_id,
+            source="unit-test/synthetic-gsm8k",
+            source_revision="1" * 40,
+            role="confirmation",
+            prompt="Completely new distinct question about 19 bicycles and 23 helmets.",
+            reference_answer="42",
+            evaluator_id="math-verify",
+        ),
+    ) + fresh_run.dataset.items[1:]
+    rep_id = _run_g2_with_run(EvaluationRunIdentity(DatasetManifest(id_overlap_items), quant_profile, "2" * 40))
+    assert rep_id.outcome == "validation_failed"
+    assert rep_id.overlap_disjoint is False
+    assert "bf16_quant_confirmation_item_id_overlap" in rep_id.failure_reasons
+
+    # 3. Near-duplicate prompt overlap with brand-new item IDs (default template differs only by prefix)
+    near_dup_run, _ = _make_run_and_contexts(
+        role="confirmation",
+        count=32,
+        prefix="qnear",
+        profile=quant_profile,
+    )
+    rep_near = _run_g2_with_run(near_dup_run)
+    assert rep_near.outcome == "validation_failed"
+    assert rep_near.overlap_disjoint is False
+    assert "bf16_quant_confirmation_prompt_overlap" in rep_near.failure_reasons
+
+    # 4. Passing a mismatched bf16_confirmation_run (does not match report.confirmation_run_sha256) fails closed
+    try:
+        evaluate_quant_survival_gate_g2(
+            bf16_report,
+            bf16_confirmation_run=fresh_run,
+            quant_confirmation_run=near_dup_run,
+            quant_baseline_records=[],
+            quant_pinned_records=[],
+            baseline_candidate_id="q_base",
+            pinned_candidate_id="q_pin",
+        )
+        raise AssertionError("Expected mismatched bf16_confirmation_run rejection")
+    except ValueError as exc:
+        assert "does not match" in str(exc)
 
 
 def _run_cli(argv: list[str]) -> dict[str, Any]:
@@ -748,11 +903,17 @@ def _run_cli(argv: list[str]) -> dict[str, Any]:
 
 
 def test_wp13_slice3_cli_end_to_end() -> None:
-    bf16_report, _, _ = _build_confirmed_bf16_report(num_problems=32, bf16_rescues=8)
+    bf16_report, bf16_conf_run, _ = _build_confirmed_bf16_report(num_problems=32, bf16_rescues=8)
     profile = _make_profile(backend="llama_server", backend_version="llama.cpp-b13024")
     gen_run, gen_ctx = _make_run_and_contexts(role="confirmation", count=2, prefix="cligen", profile=profile)
     clean_run, clean_ctx = _make_run_and_contexts(role="clean_reference", count=2, prefix="clicln", profile=profile)
-    q_run, q_ctx = _make_run_and_contexts(role="confirmation", count=32, prefix="clig2", profile=profile)
+    q_run, q_ctx = _make_run_and_contexts(
+        role="confirmation",
+        count=32,
+        prefix="clig2",
+        profile=profile,
+        prompt_template=_FRESH_QUANT_CONFIRM_TEMPLATE,
+    )
 
     state: dict[str, Any] = {"n_ctx": 8192, "fixed_logprob": -math.log(3.0)}
     with tempfile.TemporaryDirectory() as tmp, _MockLlamaServer(state) as srv:
@@ -827,6 +988,8 @@ def test_wp13_slice3_cli_end_to_end() -> None:
         # 4. confirm-quant-survival using the PPL JSON receipts
         bf16_path = tmp_path / "bf16_confirm.json"
         bf16_path.write_text(json.dumps(bf16_report), encoding="utf-8")
+        bf16_run_manifest = tmp_path / "bf16_conf_run.json"
+        bf16_run_manifest.write_text(bf16_conf_run.to_json(), encoding="utf-8")
         q_manifest = tmp_path / "q_run.json"
         q_manifest.write_text(q_run.to_json(), encoding="utf-8")
         q_base_jsonl = tmp_path / "q_base.jsonl"
@@ -859,6 +1022,7 @@ def test_wp13_slice3_cli_end_to_end() -> None:
         g2_payload = _run_cli([
             "confirm-quant-survival",
             "--bf16-confirmation-report", str(bf16_path),
+            "--bf16-confirmation-run-manifest", str(bf16_run_manifest),
             "--quant-confirmation-run-manifest", str(q_manifest),
             "--expected-quant-confirmation-run-sha256", q_run.sha256,
             "--quant-baseline-generations", str(q_base_jsonl),

@@ -203,6 +203,58 @@ def test_quantization_survival_cliff_low_alpha_and_sparse_block_spillover():
     assert 15.5 <= four_overhead_mib <= 16.5
 
 
+def test_q4_k_superblock_256_shared_scale_spillover_and_isolation():
+    assert QUANT_FORMAT_SPECS["Q4_K_M"].block_size == 256
+    rows, cols = 16, 512  # Two complete 256-weight Q4_K superblocks
+    w_base = _make_gaussian_matrix(rows, cols, seed=31, std=0.05)
+    rng = random.Random(32)
+    raw_u = [rng.gauss(0.0, 1.0) for _ in range(rows)]
+    u_norm = math.sqrt(sum(x * x for x in raw_u))
+    u = [x / u_norm for x in raw_u]
+
+    # Editing a single 32-col subgroup [64..95] inside superblock 0 [0..255]:
+    # Q8_0 (independent 32-weight blocks) has zero collateral drift,
+    # whereas Q4_K_M shares FP16 d/dmin across all 8 subgroups of superblock 0 -> collateral drift!
+    sub_cols = list(range(64, 96))
+    w_edit_sub = _apply_rank1_edit(w_base, u, sub_cols, alpha=3.0)
+    aud_sub = audit_tensor_quantization_survival(
+        checkpoint_name="model.layers.19.mlp.down_proj.weight",
+        w_base=w_base,
+        w_edit=w_edit_sub,
+        selected_columns=sub_cols,
+        formats=("Q8_0", "Q4_K_M"),
+        direction_u=u,
+        use_numpy=False,
+    )
+    assert aud_sub["formats"]["Q8_0"]["off_support_changed_entries"] == 0
+    assert aud_sub["formats"]["Q4_K_M"]["off_support_changed_entries"] > 0
+    assert aud_sub["formats"]["Q4_K_M"]["off_support_collateral_drift_ratio"] > 0.0
+
+    # Editing a complete 256-col superblock [256..511] leaves superblock 0 [0..255] bitwise untouched!
+    sb_cols = list(range(256, 512))
+    w_edit_sb = _apply_rank1_edit(w_base, u, sb_cols, alpha=3.0)
+    aud_sb = audit_tensor_quantization_survival(
+        checkpoint_name="model.layers.19.mlp.down_proj.weight",
+        w_base=w_base,
+        w_edit=w_edit_sb,
+        selected_columns=sb_cols,
+        formats=("Q4_K_M",),
+        direction_u=u,
+        use_numpy=False,
+    )
+    assert aud_sb["formats"]["Q4_K_M"]["off_support_changed_entries"] == 0
+    assert aud_sb["formats"]["Q4_K_M"]["off_support_collateral_drift_ratio"] == 0.0
+
+    # Verify exact Python vs NumPy parity across a full superblock + partial tail (cols=300).
+    np = pytest.importorskip("numpy")
+    w_300 = _make_gaussian_matrix(8, 300, seed=33, std=0.06)
+    q_py = simulate_quantize_matrix(w_300, "Q4_K_M", use_numpy=False)
+    q_np = simulate_quantize_matrix(np.asarray(w_300), "Q4_K_M", use_numpy=True)
+    for r in range(8):
+        for c in range(300):
+            assert abs(q_py[r][c] - float(q_np[r, c])) < 1e-10
+
+
 def test_pure_python_and_numpy_exact_parity():
     np = pytest.importorskip("numpy")
     rows, cols = 16, 50  # intentionally non-multiple of 16/32/128 to exercise tail-block parity

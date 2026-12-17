@@ -33,6 +33,7 @@ from llm_loop_fix.quant_patch import (
     GGUF_TYPE_UINT32,
     HF_QUANT_PATCH_RECEIPT_SCHEMA,
     QUANT_PATCH_CLAIM_SCOPE,
+    _decode_fp8_tensor_with_scale,
     _encode_fp8_tensor_with_scale,
     _read_tensor_bytes,
     apply_functional_patch_to_gguf,
@@ -498,6 +499,125 @@ def test_surgical_hf_fp8_patcher_promotes_to_bf16_and_updates_config(tmp_path):
     s1_kept = audit_safetensors_pure(out_kept / s1)
     assert s1_kept["tensors"][k_target]["dtype"] == "F8_E4M3"
     assert k_target_scale in s1_kept["tensors"]
+
+
+def test_apply_hf_quant_patch_fp8_scale_across_shard_boundary(tmp_path):
+    """Companion FP8 scale tensors stored in a different shard (earlier or later) must be resolved and updated/removed."""
+    in_dir = tmp_path / "hf_fp8_cross_shard"
+    in_dir.mkdir()
+    rows, cols = 16, 64
+    # Small std so FP8 scale_inv is ~0.0005 (unscaled decoding would be off by ~2000x!)
+    w_mat = _make_gaussian_matrix(rows, cols, seed=71, std=0.05)
+    u = _make_unit_vector(rows, seed=72)
+    sel_cols = [2, 19, 45]
+
+    fp8_raw, scale_raw = _encode_fp8_tensor_with_scale(w_mat, "F32", [1, 1])
+    w_decoded_base = _decode_fp8_tensor_with_scale(fp8_raw, rows, cols, scale_raw, "F32", [1, 1])
+    w_expected = _apply_rank1_edit(w_decoded_base, u, sel_cols, alpha=3.0)
+    untouched_bf16 = quantize_ggml_2d(_make_gaussian_matrix(4, 8, seed=73), "BF16")
+
+    k_target = "model.layers.19.mlp.down_proj.weight"
+    k_target_scale = "model.layers.19.mlp.down_proj.weight_scale_inv"
+    k_untouched = "mtp.layers.0.fc.weight"
+
+    # Put the companion scale in shard 1 (alphabetically EARLIER than the weight in shard 2!)
+    s1 = "model-00001-of-00002.safetensors"
+    s2 = "model-00002-of-00002.safetensors"
+    write_safetensors_pure(
+        in_dir / s1,
+        {
+            k_target_scale: ("F32", [1, 1], scale_raw),
+            k_untouched: ("BF16", [4, 8], untouched_bf16),
+        },
+    )
+    write_safetensors_pure(
+        in_dir / s2,
+        {
+            k_target: ("F8_E4M3", [rows, cols], fp8_raw),
+        },
+    )
+    (in_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3_5",
+                "quantization_config": {"quant_method": "fp8", "modules_to_not_convert": ["lm_head"]},
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (in_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"total_size": 1000},
+                "weight_map": {
+                    k_target_scale: s1,
+                    k_untouched: s1,
+                    k_target: s2,
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    spec = build_functional_patch_spec(
+        [
+            {
+                "checkpoint_name": k_target,
+                "shape": [rows, cols],
+                "selected_columns": sel_cols,
+                "alpha": 3.0,
+                "direction_u": u,
+            }
+        ],
+        candidate_id="targeted_fp8_cross_shard",
+    )
+    spec_path = tmp_path / "cross_shard_spec.json"
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+
+    # Mode 1: promote_fp8_to_bf16=True -> removes scale from shard 1, promotes weight in shard 2 with true scale
+    out_promoted = tmp_path / "cross_shard_promoted"
+    rec1 = apply_functional_patch_to_safetensors(
+        input_model_dir=in_dir,
+        functional_patch_spec_path=spec_path,
+        output_dir=out_promoted,
+        promote_fp8_to_bf16=True,
+    )
+    assert rec1["removed_scale_tensors"] == [k_target_scale]
+    s1_aud = audit_safetensors_pure(out_promoted / s1)
+    s2_aud = audit_safetensors_pure(out_promoted / s2)
+    assert k_target_scale not in s1_aud["tensors"]
+    assert s1_aud["tensors"][k_untouched]["sha256"] == hashlib.sha256(untouched_bf16).hexdigest()
+    assert s2_aud["tensors"][k_target]["dtype"] == "BF16"
+    idx_out = json.loads((out_promoted / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    assert k_target_scale not in idx_out["weight_map"]
+
+    # Verify promoted BF16 values decoded using the true cross-shard scale (not unscaled FP8!)
+    hdr2, ds2, _ = read_safetensors_layout(out_promoted / s2)
+    got_bf16 = dequantize_ggml_2d(_read_tensor_bytes(out_promoted / s2, hdr2, ds2, k_target), "BF16", rows, cols)
+    max_err_bf16 = max(abs(got_bf16[r][c] - w_expected[r][c]) for r in range(rows) for c in range(cols))
+    assert max_err_bf16 < 5e-3
+
+    # Mode 2: promote_fp8_to_bf16=False -> updates scale in shard 1 & re-encodes FP8 in shard 2
+    out_kept = tmp_path / "cross_shard_kept"
+    rec2 = apply_functional_patch_to_safetensors(
+        input_model_dir=in_dir,
+        functional_patch_spec_path=spec_path,
+        output_dir=out_kept,
+        promote_fp8_to_bf16=False,
+    )
+    assert rec2["removed_scale_tensors"] == []
+    s1_kept_aud = audit_safetensors_pure(out_kept / s1)
+    assert k_target_scale in s1_kept_aud["tensors"]
+    assert s1_kept_aud["tensors"][k_untouched]["sha256"] == hashlib.sha256(untouched_bf16).hexdigest()
+    hdr1k, ds1k, _ = read_safetensors_layout(out_kept / s1)
+    hdr2k, ds2k, _ = read_safetensors_layout(out_kept / s2)
+    new_scale_raw = _read_tensor_bytes(out_kept / s1, hdr1k, ds1k, k_target_scale)
+    new_fp8_raw = _read_tensor_bytes(out_kept / s2, hdr2k, ds2k, k_target)
+    got_fp8 = _decode_fp8_tensor_with_scale(new_fp8_raw, rows, cols, new_scale_raw, "F32", [1, 1])
+    max_err_fp8 = max(abs(got_fp8[r][c] - w_expected[r][c]) for r in range(rows) for c in range(cols))
+    assert max_err_fp8 < 2e-2
 
 
 def test_wp13_slice2_export_auto_spec_drive_sync_and_cli_roundtrip(tmp_path):

@@ -101,9 +101,9 @@ QUANT_FORMAT_SPECS: dict[str, QuantFormatSpec] = {
     "Q4_K_M": QuantFormatSpec(
         name="Q4_K_M",
         bits_per_weight=4.5,
-        block_size=32,
+        block_size=256,
         family="gguf",
-        description="GGUF 4-bit K-quant asymmetric sub-block-32 (~4.50 bpw)",
+        description="GGUF 4-bit K-quant 256-weight superblock (8 x 32-weight subgroups sharing FP16 d/dmin, ~4.50 bpw)",
     ),
     "INT4_G128": QuantFormatSpec(
         name="INT4_G128",
@@ -329,6 +329,46 @@ def _round_half_away_or_even(x: float) -> int:
     return int(round(x))
 
 
+def _f16_round_py(x: float) -> float:
+    clamped = max(-65504.0, min(65504.0, float(x)))
+    return float(struct.unpack("<e", struct.pack("<e", clamped))[0])
+
+
+def _simulate_quantize_q4_k_superblock_py(block: Sequence[float]) -> list[float]:
+    """Simulate GGML Q4_K 256-weight superblock (eight 32-weight subgroups sharing FP16 d/dmin)."""
+    n = len(block)
+    if n == 0:
+        return []
+    subgroups = [block[start : min(start + 32, n)] for start in range(0, n, 32)]
+    raw_scales: list[float] = []
+    raw_mins: list[float] = []
+    for sub in subgroups:
+        sub_min = min(sub)
+        sub_max = max(sub)
+        sub_floor = min(0.0, sub_min)
+        raw_mins.append(-sub_floor)
+        raw_scales.append((sub_max - sub_floor) / 15.0)
+
+    max_scale = max(raw_scales)
+    max_min = max(raw_mins)
+    d = _f16_round_py(max_scale / 63.0) if max_scale > 0.0 else 0.0
+    dmin = _f16_round_py(max_min / 63.0) if max_min > 0.0 else 0.0
+
+    out: list[float] = []
+    for sub, rs, rm in zip(subgroups, raw_scales, raw_mins):
+        sc = max(0, min(63, _round_half_away_or_even(rs / d))) if d > 0.0 else 0
+        mn = max(0, min(63, _round_half_away_or_even(rm / dmin))) if dmin > 0.0 else 0
+        d_eff = d * sc
+        min_eff = dmin * mn
+        if d_eff > 0.0:
+            for x in sub:
+                q = max(0, min(15, _round_half_away_or_even((x + min_eff) / d_eff)))
+                out.append(d_eff * q - min_eff)
+        else:
+            out.extend([-min_eff] * len(sub))
+    return out
+
+
 def _simulate_quantize_block_py(block: Sequence[float], fmt_name: str) -> list[float]:
     n = len(block)
     if n == 0:
@@ -347,7 +387,9 @@ def _simulate_quantize_block_py(block: Sequence[float], fmt_name: str) -> list[f
         scale = amax / 31.0
         inv = 31.0 / amax
         return [max(-31, min(31, _round_half_away_or_even(x * inv))) * scale for x in block]
-    if fmt_name in ("Q4_K_M", "INT4_G128"):
+    if fmt_name == "Q4_K_M":
+        return _simulate_quantize_q4_k_superblock_py(block)
+    if fmt_name == "INT4_G128":
         mn = min(block)
         mx = max(block)
         span = mx - mn
@@ -412,7 +454,42 @@ def _simulate_quantize_blocks_np(blocks: Any, fmt_name: str, np: Any) -> Any:
         scale = amax / 31.0
         q = np.clip(np.rint(x * (31.0 / safe_amax)), -31.0, 31.0)
         return np.where(amax == 0.0, 0.0, q * scale)
-    if fmt_name in ("Q4_K_M", "INT4_G128"):
+    if fmt_name == "Q4_K_M":
+        width = x.shape[-1]
+        slices = [x[..., start : min(start + 32, width)] for start in range(0, width, 32)]
+        raw_scales = []
+        raw_mins = []
+        for sub in slices:
+            sub_min = np.min(sub, axis=-1)
+            sub_max = np.max(sub, axis=-1)
+            sub_floor = np.minimum(0.0, sub_min)
+            raw_mins.append(-sub_floor)
+            raw_scales.append((sub_max - sub_floor) / 15.0)
+        max_scale = np.max(np.stack(raw_scales, axis=-1), axis=-1)
+        max_min = np.max(np.stack(raw_mins, axis=-1), axis=-1)
+        d = np.where(
+            max_scale > 0.0,
+            np.clip(max_scale / 63.0, -65504.0, 65504.0).astype(np.float16).astype(np.float64),
+            0.0,
+        )
+        dmin = np.where(
+            max_min > 0.0,
+            np.clip(max_min / 63.0, -65504.0, 65504.0).astype(np.float16).astype(np.float64),
+            0.0,
+        )
+        safe_d = np.where(d > 0.0, d, 1.0)
+        safe_dmin = np.where(dmin > 0.0, dmin, 1.0)
+        out_parts = []
+        for sub, rs, rm in zip(slices, raw_scales, raw_mins):
+            sc = np.where(d > 0.0, np.clip(np.rint(rs / safe_d), 0.0, 63.0), 0.0)
+            mn = np.where(dmin > 0.0, np.clip(np.rint(rm / safe_dmin), 0.0, 63.0), 0.0)
+            d_eff = (d * sc)[..., None]
+            min_eff = (dmin * mn)[..., None]
+            safe_deff = np.where(d_eff > 0.0, d_eff, 1.0)
+            q = np.where(d_eff > 0.0, np.clip(np.rint((sub + min_eff) / safe_deff), 0.0, 15.0), 0.0)
+            out_parts.append(d_eff * q - min_eff)
+        return np.concatenate(out_parts, axis=-1)
+    if fmt_name == "INT4_G128":
         mn = np.min(x, axis=-1, keepdims=True)
         mx = np.max(x, axis=-1, keepdims=True)
         span = mx - mn

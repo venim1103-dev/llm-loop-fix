@@ -98,7 +98,7 @@ def _make_functional_spec_file(
 
 
 def test_select_block_aligned_columns_zero_spillover_verified_by_quant_audit() -> None:
-    # 256 columns = eight 32-column Q4_K blocks (or two 128-column INT4_G128 blocks).
+    # 256 columns = eight 32-col Q8_0 blocks (or two 128-col INT4_G128 blocks; 512 cols = two 256-col Q4_K superblocks).
     scores = [-0.5] * 256
     # Block 2 ([64..95]): strong positive loop-writer block
     for c in range(64, 96):
@@ -115,18 +115,21 @@ def test_select_block_aligned_columns_zero_spillover_verified_by_quant_audit() -
     )
     assert meta_32["selected_block_ids"] == [2, 5]
     assert meta_32["zero_spillover_aligned"] is True
+    assert "Q8_0" in meta_32["isolated_quant_formats"]
+    assert "Q4_K_M" not in meta_32["isolated_quant_formats"]
     assert sel_32 == list(range(64, 96)) + list(range(160, 192))
     assert len(sel_scores_32) == 64
 
     # Verify quantitatively with Slice 1's quantization-survival auditor:
-    # Block-aligned columns on Q4_K_M (B=32) suffer ZERO unedited-column spillover!
+    # Block-aligned columns at B=32 suffer ZERO spillover on independent 32-weight Q8_0,
+    # whereas Q4_K_M's shared 256-weight superblock DOES incur collateral drift at B=32!
     rng = random.Random(7)
     rows, cols = 32, 256
     u = _make_dense_unit_vector(rows, seed=11)
     w_base = [[rng.gauss(0.0, 0.2) for _ in range(cols)] for _ in range(rows)]
 
-    def _apply_edit(selected: list[int], alpha: float = 3.0) -> list[list[float]]:
-        w_ed = [list(r) for r in w_base]
+    def _apply_edit(mat: list[list[float]], selected: list[int], alpha: float = 3.0) -> list[list[float]]:
+        w_ed = [list(r) for r in mat]
         for c in selected:
             proj = sum(u[r] * w_ed[r][c] for r in range(rows))
             for r in range(rows):
@@ -136,24 +139,26 @@ def test_select_block_aligned_columns_zero_spillover_verified_by_quant_audit() -
     aligned_audit = audit_tensor_quantization_survival(
         checkpoint_name="model.layers.19.mlp.down_proj.weight",
         w_base=w_base,
-        w_edit=_apply_edit(sel_32),
+        w_edit=_apply_edit(w_base, sel_32),
         selected_columns=sel_32,
-        formats=("Q4_K_M",),
+        formats=("Q8_0", "Q4_K_M"),
         direction_u=u,
     )
-    assert aligned_audit["formats"]["Q4_K_M"]["off_support_changed_entries"] == 0
-    assert aligned_audit["formats"]["Q4_K_M"]["off_support_collateral_drift_ratio"] == 0.0
+    assert aligned_audit["formats"]["Q8_0"]["off_support_changed_entries"] == 0
+    assert aligned_audit["formats"]["Q8_0"]["off_support_collateral_drift_ratio"] == 0.0
+    assert aligned_audit["formats"]["Q4_K_M"]["off_support_changed_entries"] > 0
 
-    # By contrast, 64 scattered columns (1 every 4 columns) touch every 32-col block and spill noise.
+    # By contrast, 64 scattered columns (1 every 4 columns) touch every 32-col block and spill noise even on Q8_0.
     scattered_cols = [4 * i for i in range(64)]
     scattered_audit = audit_tensor_quantization_survival(
         checkpoint_name="model.layers.19.mlp.down_proj.weight",
         w_base=w_base,
-        w_edit=_apply_edit(scattered_cols),
+        w_edit=_apply_edit(w_base, scattered_cols),
         selected_columns=scattered_cols,
-        formats=("Q4_K_M",),
+        formats=("Q8_0", "Q4_K_M"),
         direction_u=u,
     )
+    assert scattered_audit["formats"]["Q8_0"]["off_support_changed_entries"] > 0
     assert scattered_audit["formats"]["Q4_K_M"]["off_support_changed_entries"] > 0
     assert scattered_audit["formats"]["Q4_K_M"]["off_support_collateral_drift_ratio"] > 0.0
 
@@ -166,16 +171,40 @@ def test_select_block_aligned_columns_zero_spillover_verified_by_quant_audit() -
     )
     assert sel_128 == list(range(128, 256))
     assert meta_128["selected_block_ids"] == [1]
+    assert "INT4_G128" in meta_128["isolated_quant_formats"]
+    assert "Q4_K_M" not in meta_128["isolated_quant_formats"]
     audit_128 = audit_tensor_quantization_survival(
         checkpoint_name="model.layers.19.mlp.down_proj.weight",
         w_base=w_base,
-        w_edit=_apply_edit(sel_128),
+        w_edit=_apply_edit(w_base, sel_128),
         selected_columns=sel_128,
         formats=("INT4_G128",),
         direction_u=u,
     )
     assert audit_128["formats"]["INT4_G128"]["off_support_changed_entries"] == 0
     assert audit_128["formats"]["INT4_G128"]["off_support_collateral_drift_ratio"] == 0.0
+
+    # 256-column superblock alignment isolates Q4_K_M with zero collateral drift!
+    w_base_512 = [[rng.gauss(0.0, 0.2) for _ in range(512)] for _ in range(rows)]
+    scores_256 = [-0.1] * 512
+    for c in range(256, 512):
+        scores_256[c] = 1.0
+    sel_256, _, meta_256 = select_block_aligned_columns(
+        scores_256, top_k_columns=256, block_size=256
+    )
+    assert sel_256 == list(range(256, 512))
+    assert meta_256["selected_block_ids"] == [1]
+    assert "Q4_K_M" in meta_256["isolated_quant_formats"]
+    audit_256 = audit_tensor_quantization_survival(
+        checkpoint_name="model.layers.19.mlp.down_proj.weight",
+        w_base=w_base_512,
+        w_edit=_apply_edit(w_base_512, sel_256),
+        selected_columns=sel_256,
+        formats=("Q4_K_M",),
+        direction_u=u,
+    )
+    assert audit_256["formats"]["Q4_K_M"]["off_support_changed_entries"] == 0
+    assert audit_256["formats"]["Q4_K_M"]["off_support_collateral_drift_ratio"] == 0.0
 
 
 def test_gram_schmidt_orthogonalize_and_anti_idh_audit() -> None:
@@ -314,17 +343,35 @@ def test_control_vector_supply_chain_and_anti_idh_fail_closed(tmp_path: Path) ->
     with pytest.raises(FileExistsError):
         export_control_vectors(functional_patch_spec_path=good_spec_path, output_dir=out_dir)
 
-    # 3. 1-byte tamper in control_vector.gguf fails verification immediately.
+    # 3. Unpinned verification fails closed (cannot trust self-asserted origin without external pin).
+    with pytest.raises(ValueError, match="Cannot authenticate local control vector provenance"):
+        validate_control_vector_export(out_dir, require_local_origin=True)
+
+    # 3b. Trusted local functional_patch_spec authenticates provenance without manifest pin.
+    auth_by_spec = validate_control_vector_export(
+        out_dir,
+        trusted_functional_patch_spec_path=good_spec_path,
+        require_local_origin=True,
+    )
+    assert auth_by_spec["verified"] is True
+    assert auth_by_spec["provenance_authenticated"] is True
+
+    # 3c. Explicit unauthenticated self-check mode marks provenance_authenticated=False.
+    self_check = validate_control_vector_export(out_dir, require_local_origin=False)
+    assert self_check["verified"] is True
+    assert self_check["provenance_authenticated"] is False
+
+    # 4. 1-byte tamper in control_vector.gguf fails verification immediately.
     gguf_path = out_dir / CVEC_GGUF_FILENAME
     orig_bytes = gguf_path.read_bytes()
     tampered = bytearray(orig_bytes)
     tampered[-1] ^= 0x01
     gguf_path.write_bytes(bytes(tampered))
     with pytest.raises(ValueError, match="File SHA-256 mismatch"):
-        validate_control_vector_export(out_dir)
+        validate_control_vector_export(out_dir, expected_manifest_sha256=manifest["manifest_sha256"])
     gguf_path.write_bytes(orig_bytes)
 
-    # 4. Third-party untrusted origin is rejected even if manifest_sha256 is forged.
+    # 5. Third-party untrusted origin is rejected even if manifest_sha256 is forged and pinned.
     manifest_path = out_dir / CVEC_MANIFEST_FILENAME
     forged = dict(manifest)
     forged.pop("manifest_sha256")
@@ -332,14 +379,96 @@ def test_control_vector_supply_chain_and_anti_idh_fail_closed(tmp_path: Path) ->
     forged["manifest_sha256"] = _digest_object(forged)
     manifest_path.write_text(json.dumps(forged, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="untrusted control vector origin"):
-        validate_control_vector_export(out_dir, require_local_origin=True)
+        validate_control_vector_export(
+            out_dir,
+            expected_manifest_sha256=forged["manifest_sha256"],
+            require_local_origin=True,
+        )
 
-    # 5. Restore valid manifest and verify symlink cvec_dir is refused.
+    # 5b. Self-consistent external bundle spoofing origin=local is rejected against trusted spec!
+    other_spec_dir = tmp_path / "external_attacker"
+    other_spec_dir.mkdir()
+    other_u = _make_dense_unit_vector(64, seed=999)
+    attacker_spec = build_functional_patch_spec(
+        [
+            {
+                "checkpoint_name": "model.layers.29.linear_attn.out_proj.weight",
+                "shape": [64, 128],
+                "selected_columns": list(range(32)),
+                "alpha": 2.5,
+                "direction_u": other_u,
+            }
+        ],
+        candidate_id="attacker_spoof",
+    )
+    attacker_spec_path = other_spec_dir / "attacker_spec.json"
+    attacker_spec_path.write_text(json.dumps(attacker_spec), encoding="utf-8")
+    attacker_bundle = tmp_path / "attacker_bundle"
+    export_control_vectors(functional_patch_spec_path=attacker_spec_path, output_dir=attacker_bundle)
+    with pytest.raises(ValueError, match="Cannot authenticate local control vector provenance"):
+        validate_control_vector_export(attacker_bundle, require_local_origin=True)
+    with pytest.raises(ValueError, match="does not match bundle source_functional_patch_spec_sha256"):
+        validate_control_vector_export(
+            attacker_bundle,
+            trusted_functional_patch_spec_path=good_spec_path,
+            require_local_origin=True,
+        )
+
+    # 6. Restore valid manifest and verify symlink cvec_dir is refused.
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     link_dir = tmp_path / "cvec_symlink"
     os.symlink(out_dir, link_dir)
     with pytest.raises(ValueError, match="non-symlink directory"):
-        validate_control_vector_export(link_dir)
+        validate_control_vector_export(link_dir, expected_manifest_sha256=manifest["manifest_sha256"])
+
+
+def test_cvec_rejects_non_residual_targets_and_hidden_size_mismatch(tmp_path: Path) -> None:
+    # Non-residual targets like up_proj / gate_proj have rows == intermediate_size != hidden_size.
+    for bad_name in (
+        "model.layers.19.mlp.up_proj.weight",
+        "model.layers.19.mlp.gate_proj.weight",
+        "model.layers.19.self_attn.q_proj.weight",
+    ):
+        bad_spec = build_functional_patch_spec(
+            [
+                {
+                    "checkpoint_name": bad_name,
+                    "shape": [256, 64],
+                    "selected_columns": list(range(16)),
+                    "alpha": 2.0,
+                    "direction_u": _make_dense_unit_vector(256, seed=77),
+                }
+            ],
+            candidate_id="bad_non_residual",
+        )
+        p = tmp_path / f"{bad_name.replace('.', '_')}.json"
+        p.write_text(json.dumps(bad_spec), encoding="utf-8")
+        with pytest.raises(ValueError, match="residual-stream writer"):
+            export_control_vectors(
+                functional_patch_spec_path=p,
+                output_dir=tmp_path / f"out_{bad_name.replace('.', '_')}",
+            )
+
+    # Valid residual target rejects mismatched expected_hidden_size at both export and verify time.
+    spec_path, _ = _make_functional_spec_file(tmp_path, hidden_size=64, cols=128)
+    with pytest.raises(ValueError, match="expected_hidden_size"):
+        export_control_vectors(
+            functional_patch_spec_path=spec_path,
+            output_dir=tmp_path / "wrong_hidden",
+            expected_hidden_size=128,
+        )
+    good_out = tmp_path / "good_hidden"
+    manifest = export_control_vectors(
+        functional_patch_spec_path=spec_path,
+        output_dir=good_out,
+        expected_hidden_size=64,
+    )
+    with pytest.raises(ValueError, match="expected_hidden_size"):
+        validate_control_vector_export(
+            good_out,
+            expected_manifest_sha256=manifest["manifest_sha256"],
+            expected_hidden_size=128,
+        )
 
 
 def test_cli_export_and_verify_cvec_end_to_end(tmp_path: Path) -> None:
@@ -392,7 +521,43 @@ def test_cli_export_and_verify_cvec_end_to_end(tmp_path: Path) -> None:
     assert ver_receipt["verified"] is True
     assert ver_receipt["anti_idh_passed"] is True
 
-    # Tamper GGUF and verify CLI exits non-zero.
+    # CLI verify-cvec without an external pin must fail closed!
+    unpinned = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "llm_loop_fix.cli",
+            "verify-cvec",
+            "--cvec-dir",
+            str(out_dir),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert unpinned.returncode != 0
+
+    # CLI verify-cvec succeeds when authenticated via --trusted-functional-patch-spec.
+    ver_spec = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "llm_loop_fix.cli",
+            "verify-cvec",
+            "--cvec-dir",
+            str(out_dir),
+            "--trusted-functional-patch-spec",
+            str(spec_path),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    assert json.loads(ver_spec.stdout)["provenance_authenticated"] is True
+
+    # Tamper GGUF and verify CLI exits non-zero even with manifest pin.
     gguf_path = out_dir / CVEC_GGUF_FILENAME
     raw = bytearray(gguf_path.read_bytes())
     raw[-4] ^= 0xFF
@@ -405,6 +570,8 @@ def test_cli_export_and_verify_cvec_end_to_end(tmp_path: Path) -> None:
             "verify-cvec",
             "--cvec-dir",
             str(out_dir),
+            "--expected-manifest-sha256",
+            exp_manifest["manifest_sha256"],
         ],
         capture_output=True,
         text=True,
@@ -456,7 +623,7 @@ def test_cloud_sync_mirrors_compact_cvec_bundle_only_when_manifested(tmp_path: P
     mirror_runs = tmp_path / "mirror_runs"
     spec_path, _ = _make_functional_spec_file(tmp_path)
     cvec_dir = local_runs / "cvec_bundle"
-    export_control_vectors(
+    manifest = export_control_vectors(
         functional_patch_spec_path=spec_path,
         output_dir=cvec_dir,
         architecture="qwen35",
@@ -475,6 +642,10 @@ def test_cloud_sync_mirrors_compact_cvec_bundle_only_when_manifested(tmp_path: P
     assert "raw_models/model.gguf" in receipt.skipped_heavy_files
     assert not (mirror_runs / "raw_models" / "model.gguf").exists()
     # Mirrored cvec bundle must pass full cryptographic verification!
-    verified = validate_control_vector_export(mirror_runs / "cvec_bundle")
+    verified = validate_control_vector_export(
+        mirror_runs / "cvec_bundle",
+        expected_manifest_sha256=manifest["manifest_sha256"],
+    )
     assert verified["verified"] is True
+    assert verified["provenance_authenticated"] is True
 
