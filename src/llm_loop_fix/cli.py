@@ -25,7 +25,7 @@ from .cvec_export import (
 )
 from .detector import TokenTailSpec, diagnose_generation_batch
 from .evaluation import grade_and_observe_batch
-from .export import apply_validated_patch, export_validated_repair
+from .export import apply_validated_patch, export_validated_repair, validate_wp07_confirmation_report
 from .moe import detect_local_checkpoint_eos_token_ids
 from .records import (
     BatchLimits,
@@ -688,7 +688,7 @@ def main() -> None:
         "--column-block-size",
         type=int,
         default=None,
-        help="Optional quantization block width (e.g. 32 for Q4_0/Q4_K, 128 for INT4_G128) for zero-spillover aligned column selection",
+        help="Optional quantization block width (e.g. 32 for Q4_0/Q8_0, 128 for INT4_G128, 256 for Q4_K superblocks) for aligned column selection",
     )
     loc_cand.add_argument(
         "--target-family",
@@ -1200,6 +1200,8 @@ def main() -> None:
     )
     conf_q.add_argument("--bf16-confirmation-report", required=True, help="Confirmed BF16 WP07 confirmation report JSON")
     conf_q.add_argument("--expected-bf16-report-sha256", help="Optional pinned report_sha256 of the BF16 confirmation report")
+    conf_q.add_argument("--bf16-confirmation-run-manifest", required=True, help="Prior BF16 WP07 confirmation run manifest (verified against report and checked for disjointness)")
+    conf_q.add_argument("--expected-bf16-confirmation-run-sha256", help="Optional pinned SHA-256 of prior BF16 confirmation run manifest (defaults to report's confirmation_run_sha256)")
     conf_q.add_argument("--quant-confirmation-run-manifest", required=True, help="Frozen confirmation-role run manifest for quantized eval")
     conf_q.add_argument("--expected-quant-confirmation-run-sha256", required=True, help="Pinned SHA-256 of quantized confirmation run manifest")
     conf_q.add_argument("--quant-baseline-generations", required=True, help="Graded quantized baseline GenerationRecord JSONL")
@@ -1249,6 +1251,7 @@ def main() -> None:
     exp_cv.add_argument("--min-l2-norm", type=float, default=0.05)
     exp_cv.add_argument("--max-l2-norm", type=float, default=10.0)
     exp_cv.add_argument("--expected-spec-sha256", help="Optional pinned spec_sha256 of functional_patch_spec.json")
+    exp_cv.add_argument("--expected-hidden-size", type=int, default=None, help="Optional expected model residual hidden_size to verify target output width")
     exp_cv.add_argument("--confirmation-report", help="Optional WP07 BF16 confirmation report JSON to bind into cvec_manifest.json")
     exp_cv.add_argument("--expected-confirmation-report-sha256", help="Optional pinned report_sha256 of confirmation report")
 
@@ -1257,7 +1260,11 @@ def main() -> None:
         help="WP13 fail-closed supply-chain & anti-IDH verifier for an exported control vector directory",
     )
     ver_cv.add_argument("--cvec-dir", required=True, help="Directory containing cvec_manifest.json, control_vector.gguf, and EasySteer bundle")
-    ver_cv.add_argument("--expected-manifest-sha256", help="Optional pinned manifest_sha256")
+    ver_cv.add_argument("--expected-manifest-sha256", help="Trusted pinned manifest_sha256 from local export receipt (required unless --trusted-functional-patch-spec or --allow-unauthenticated-self-check is given)")
+    ver_cv.add_argument("--trusted-functional-patch-spec", help="Optional local trusted functional_patch_spec.json to cryptographically re-derive and authenticate exported vectors")
+    ver_cv.add_argument("--expected-spec-sha256", help="Optional pinned spec_sha256 for --trusted-functional-patch-spec")
+    ver_cv.add_argument("--expected-hidden-size", type=int, default=None, help="Optional expected model residual hidden_size to validate against manifest")
+    ver_cv.add_argument("--allow-unauthenticated-self-check", action="store_true", help="Disable authenticated local-origin requirement for offline integrity/anti-IDH self-checks only")
     ver_cv.add_argument("--max-peak-to-l2-ratio", type=float, default=None, help="Optional stricter anti-IDH peak-to-L2 ratio override")
     ver_cv.add_argument("--min-l2-norm", type=float, default=None)
     ver_cv.add_argument("--max-l2-norm", type=float, default=None)
@@ -2404,6 +2411,20 @@ def main() -> None:
                 object_pairs_hook=_unique_object,
                 parse_constant=_reject_constant,
             )
+            validated_bf16 = validate_wp07_confirmation_report(
+                bf16_report,
+                expected_report_sha256=args.expected_bf16_report_sha256,
+            )
+            expected_bf16_run_sha = (
+                args.expected_bf16_confirmation_run_sha256
+                if args.expected_bf16_confirmation_run_sha256 is not None
+                else str(validated_bf16["confirmation_run_sha256"])
+            )
+            bf16_run, _bf16_limits = _load_run_manifest(
+                args.bf16_confirmation_run_manifest,
+                expected_bf16_run_sha,
+                envelope=args.envelope,
+            )
             quant_run, quant_limits = _load_run_manifest(
                 args.quant_confirmation_run_manifest,
                 args.expected_quant_confirmation_run_sha256,
@@ -2459,6 +2480,7 @@ def main() -> None:
             )
             report = evaluate_quant_survival_gate_g2(
                 bf16_report,
+                bf16_confirmation_run=bf16_run,
                 quant_confirmation_run=quant_run,
                 quant_baseline_records=quant_base,
                 quant_pinned_records=quant_pinned,
@@ -2499,6 +2521,7 @@ def main() -> None:
                 min_l2_norm=args.min_l2_norm,
                 max_l2_norm=args.max_l2_norm,
                 expected_spec_sha256=args.expected_spec_sha256,
+                expected_hidden_size=args.expected_hidden_size,
                 confirmation_report_path=args.confirmation_report,
                 expected_confirmation_report_sha256=args.expected_confirmation_report_sha256,
             )
@@ -2512,10 +2535,13 @@ def main() -> None:
             receipt = validate_control_vector_export(
                 args.cvec_dir,
                 expected_manifest_sha256=args.expected_manifest_sha256,
+                trusted_functional_patch_spec_path=args.trusted_functional_patch_spec,
+                expected_spec_sha256=args.expected_spec_sha256,
+                expected_hidden_size=args.expected_hidden_size,
                 max_peak_to_l2_ratio=args.max_peak_to_l2_ratio,
                 min_l2_norm=args.min_l2_norm,
                 max_l2_norm=args.max_l2_norm,
-                require_local_origin=True,
+                require_local_origin=not args.allow_unauthenticated_self_check,
             )
             print(json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False))
         except (OSError, UnicodeError, ValueError, RuntimeError, RecursionError, KeyError) as error:

@@ -26,7 +26,7 @@ Pure-Python (stdlib-only, zero torch/numpy/requests dependencies):
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import hashlib
 import json
 import math
@@ -43,9 +43,11 @@ import urllib.request
 from .export import validate_wp07_confirmation_report
 from .records import (
     BatchLimits,
+    DatasetManifest,
     EvaluationRunIdentity,
     GenerationRecord,
     SampleKey,
+    audit_dataset_overlaps,
     pair_generation_records,
     record_to_json,
 )
@@ -530,7 +532,7 @@ def run_resumable_llama_server_generation(
                     "temperature": 0.0 if is_greedy else float(profile.temperature),
                     "top_p": 1.0 if is_greedy else float(profile.top_p),
                     "top_k": 1 if is_greedy else int(profile.top_k),
-                    "presence_penalty": 0.0 if is_greedy else float(profile.presence_penalty),
+                    "presence_penalty": float(profile.presence_penalty),
                     "seed": int(sample_seed),
                     "return_tokens": True,
                     "cache_prompt": False,
@@ -983,7 +985,11 @@ class QuantSurvivalGateG2Report:
     """Immutable hash-pinned WP13 Empirical Gate G2 report."""
 
     bf16_confirmation_report_sha256: str
+    bf16_confirmation_run_sha256: str
+    bf16_confirmation_dataset_sha256: str
     quant_confirmation_run_sha256: str
+    quant_confirmation_dataset_sha256: str
+    overlap_disjoint: bool
     quant_format_label: str
     baseline_candidate_id: str
     pinned_candidate_id: str
@@ -1026,7 +1032,11 @@ class QuantSurvivalGateG2Report:
             "record_type": self.record_type,
             "claim_scope": self.claim_scope,
             "bf16_confirmation_report_sha256": self.bf16_confirmation_report_sha256,
+            "bf16_confirmation_run_sha256": self.bf16_confirmation_run_sha256,
+            "bf16_confirmation_dataset_sha256": self.bf16_confirmation_dataset_sha256,
             "quant_confirmation_run_sha256": self.quant_confirmation_run_sha256,
+            "quant_confirmation_dataset_sha256": self.quant_confirmation_dataset_sha256,
+            "overlap_disjoint": self.overlap_disjoint,
             "quant_format_label": self.quant_format_label,
             "baseline_candidate_id": self.baseline_candidate_id,
             "pinned_candidate_id": self.pinned_candidate_id,
@@ -1062,6 +1072,7 @@ class QuantSurvivalGateG2Report:
 def evaluate_quant_survival_gate_g2(
     bf16_confirmation_report: Mapping[str, Any],
     *,
+    bf16_confirmation_run: EvaluationRunIdentity,
     quant_confirmation_run: EvaluationRunIdentity,
     quant_baseline_records: Sequence[GenerationRecord],
     quant_pinned_records: Sequence[GenerationRecord],
@@ -1080,18 +1091,33 @@ def evaluate_quant_survival_gate_g2(
 ) -> QuantSurvivalGateG2Report:
     """Evaluate Empirical Gate G2: Quantization Survival of Weight Surgery.
 
-    Requires a cryptographically verified, confirmed BF16 WP07 ConfirmationReport as the
-    rescue benchmark, then audits the quantized pinned candidate (and optional unpinned
-    ablation arm) on a frozen confirmation split.
+    Requires a cryptographically verified, confirmed BF16 WP07 ConfirmationReport and its
+    matching prior BF16 confirmation run manifest, enforces strict dataset/prompt
+    disjointness against that spent WP07 holdout, then audits the quantized pinned candidate
+    (and optional unpinned ablation arm) on a fresh frozen confirmation split.
     """
     validated_bf16 = validate_wp07_confirmation_report(
         bf16_confirmation_report,
         expected_report_sha256=expected_bf16_report_sha256,
     )
     bf16_report_sha = str(validated_bf16["report_sha256"])
+    bf16_conf_run_sha = _validate_sha256(
+        validated_bf16.get("confirmation_run_sha256"),
+        "bf16_confirmation_report.confirmation_run_sha256",
+    )
     bf16_mean_delta = float(validated_bf16["stats"]["mean_delta"])
     if not math.isfinite(bf16_mean_delta) or bf16_mean_delta <= 0.0:
         raise ValueError("Confirmed BF16 reference report must have strictly positive stats.mean_delta")
+
+    if type(bf16_confirmation_run) is not EvaluationRunIdentity:
+        raise ValueError("Gate G2 requires a frozen EvaluationRunIdentity for prior BF16 confirmation")
+    if bf16_confirmation_run.sha256 != bf16_conf_run_sha:
+        raise ValueError(
+            f"bf16_confirmation_run sha256 {bf16_confirmation_run.sha256} does not match "
+            f"BF16 confirmation_report.confirmation_run_sha256 {bf16_conf_run_sha}"
+        )
+    if any(item.role != "confirmation" for item in bf16_confirmation_run.dataset.items):
+        raise ValueError("Gate G2 bf16_confirmation_run must contain only confirmation-role items")
 
     if type(quant_confirmation_run) is not EvaluationRunIdentity:
         raise ValueError("Gate G2 requires a frozen EvaluationRunIdentity for quantized confirmation")
@@ -1131,6 +1157,70 @@ def evaluate_quant_survival_gate_g2(
         if not _is_plain_finite(candidate_clean_perplexity) or float(candidate_clean_perplexity) < 1.0:
             raise ValueError("candidate_clean_perplexity must be finite and >= 1.0")
         candidate_clean_perplexity = float(candidate_clean_perplexity)
+
+    def _build_overlap_failure(reason: str) -> QuantSurvivalGateG2Report:
+        return QuantSurvivalGateG2Report(
+            bf16_confirmation_report_sha256=bf16_report_sha,
+            bf16_confirmation_run_sha256=bf16_confirmation_run.sha256,
+            bf16_confirmation_dataset_sha256=bf16_confirmation_run.dataset.sha256,
+            quant_confirmation_run_sha256=quant_confirmation_run.sha256,
+            quant_confirmation_dataset_sha256=quant_confirmation_run.dataset.sha256,
+            overlap_disjoint=False,
+            quant_format_label=quant_format_label.strip(),
+            baseline_candidate_id=baseline_candidate_id,
+            pinned_candidate_id=pinned_candidate_id,
+            unpinned_candidate_id=unpinned_candidate_id,
+            policy=active_policy,
+            bf16_reference_net_accuracy_gain=bf16_mean_delta,
+            pinned_net_accuracy_gain=None,
+            bf16_rescue_retention_ratio=None,
+            pinned_stats=None,
+            pinned_summary=None,
+            pinned_backtrack_metrics=None,
+            clean_perplexity_baseline=baseline_clean_perplexity,
+            clean_perplexity_candidate=candidate_clean_perplexity,
+            clean_perplexity_ratio=None,
+            unpinned_ablation=None,
+            provenance=dict(provenance) if provenance is not None else {},
+            outcome="validation_failed",
+            empirical_quant_gate_g2_passed=False,
+            failure_reasons=(reason,),
+        )
+
+    # Strict disjointness audit: Gate G2 must use a fresh confirmation split disjoint from
+    # the already-spent BF16 WP07 confirmation split (dataset SHA, item IDs, exact & near-duplicate prompts).
+    if bf16_confirmation_run.dataset.sha256 == quant_confirmation_run.dataset.sha256:
+        return _build_overlap_failure("bf16_quant_confirmation_dataset_reused")
+    bf16_ids = {item.item_id for item in bf16_confirmation_run.dataset.items}
+    quant_ids = {item.item_id for item in quant_confirmation_run.dataset.items}
+    if bf16_ids & quant_ids:
+        return _build_overlap_failure("bf16_quant_confirmation_item_id_overlap")
+    bf16_contents = {(item.prompt, item.messages) for item in bf16_confirmation_run.dataset.items}
+    quant_contents = {(item.prompt, item.messages) for item in quant_confirmation_run.dataset.items}
+    if bf16_contents & quant_contents:
+        return _build_overlap_failure("bf16_quant_confirmation_prompt_overlap")
+
+    bf16_policy = validated_bf16.get("policy")
+    near_dup_threshold = 0.9
+    if isinstance(bf16_policy, Mapping) and _is_plain_finite(bf16_policy.get("near_duplicate_threshold")):
+        cand_thresh = float(bf16_policy["near_duplicate_threshold"])
+        if 0.0 < cand_thresh <= 1.0:
+            near_dup_threshold = cand_thresh
+    # audit_dataset_overlaps compares items across distinct roles; relabel the prior
+    # BF16 confirmation items strictly for cross-split near-duplicate checking.
+    relabeled_bf16_items = tuple(
+        replace(item, role="development") for item in bf16_confirmation_run.dataset.items
+    )
+    combined_manifest = DatasetManifest(relabeled_bf16_items + quant_confirmation_run.dataset.items)
+    n_combined = len(combined_manifest.items)
+    max_cmp = max(100000, n_combined * (n_combined - 1) // 2)
+    overlap_audit = audit_dataset_overlaps(
+        combined_manifest,
+        near_duplicate_threshold=near_dup_threshold,
+        max_comparisons=max_cmp,
+    )
+    if overlap_audit.review_required:
+        return _build_overlap_failure("bf16_quant_confirmation_prompt_overlap")
 
     effective_limits = BatchLimits.for_run(quant_confirmation_run) if limits is None else limits
     conf_contexts = quant_confirmation_run.snapshot_prompt_contexts(quant_prompt_contexts, limits=effective_limits)
@@ -1284,7 +1374,11 @@ def evaluate_quant_survival_gate_g2(
 
     return QuantSurvivalGateG2Report(
         bf16_confirmation_report_sha256=bf16_report_sha,
+        bf16_confirmation_run_sha256=bf16_confirmation_run.sha256,
+        bf16_confirmation_dataset_sha256=bf16_confirmation_run.dataset.sha256,
         quant_confirmation_run_sha256=quant_confirmation_run.sha256,
+        quant_confirmation_dataset_sha256=quant_confirmation_run.dataset.sha256,
+        overlap_disjoint=True,
         quant_format_label=quant_format_label.strip(),
         baseline_candidate_id=baseline_candidate_id,
         pinned_candidate_id=pinned_candidate_id,
@@ -1334,7 +1428,17 @@ def validate_quant_survival_gate_g2_report(
             raise ValueError("gate_g2.report_sha256 does not match expected pin")
 
     _validate_sha256(data.get("bf16_confirmation_report_sha256"), "gate_g2.bf16_confirmation_report_sha256")
+    _validate_sha256(data.get("bf16_confirmation_run_sha256"), "gate_g2.bf16_confirmation_run_sha256")
+    bf16_ds_sha = _validate_sha256(
+        data.get("bf16_confirmation_dataset_sha256"), "gate_g2.bf16_confirmation_dataset_sha256"
+    )
     _validate_sha256(data.get("quant_confirmation_run_sha256"), "gate_g2.quant_confirmation_run_sha256")
+    quant_ds_sha = _validate_sha256(
+        data.get("quant_confirmation_dataset_sha256"), "gate_g2.quant_confirmation_dataset_sha256"
+    )
+    overlap_disjoint = data.get("overlap_disjoint")
+    if type(overlap_disjoint) is not bool:
+        raise ValueError("Gate G2 report missing boolean overlap_disjoint")
 
     raw_policy = data.get("policy")
     if not isinstance(raw_policy, dict):
@@ -1352,6 +1456,10 @@ def validate_quant_survival_gate_g2_report(
     if require_confirmed:
         if outcome != "confirmed_quant_survival":
             raise ValueError(f"Gate G2 not confirmed: outcome={outcome!r}")
+        if overlap_disjoint is not True:
+            raise ValueError("Confirmed Gate G2 report must have overlap_disjoint=True")
+        if bf16_ds_sha == quant_ds_sha:
+            raise ValueError("Confirmed Gate G2 report cannot reuse BF16 confirmation dataset")
         failure_reasons = data.get("failure_reasons")
         if not isinstance(failure_reasons, list) or len(failure_reasons) != 0:
             raise ValueError(f"Confirmed Gate G2 report has non-empty failure_reasons={failure_reasons!r}")

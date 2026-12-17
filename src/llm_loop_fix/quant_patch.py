@@ -1482,6 +1482,8 @@ def apply_functional_patch_to_safetensors(
             tensor_to_shard[t_name] = s_name
 
     targets_by_shard: dict[str, list[dict[str, Any]]] = {}
+    scale_info_for_target: dict[str, tuple[str, str]] = {}
+    claimed_scales: dict[str, str] = {}
     for t in spec["targets"]:
         ckpt_name = t["checkpoint_name"]
         if ckpt_name not in tensor_to_shard:
@@ -1493,6 +1495,18 @@ def apply_functional_patch_to_safetensors(
             raise ValueError(f"Shape mismatch for {ckpt_name}: file has {t_meta['shape']}, spec has {t['shape']}")
         if t_meta["dtype"] not in (_EDITABLE_DTYPES | frozenset(("F8_E4M3",))):
             raise ValueError(f"Unsupported safetensors dtype {t_meta['dtype']!r} for {ckpt_name}")
+        if t_meta["dtype"] == "F8_E4M3":
+            for cand_suffix in ("_scale_inv", "_scale"):
+                cand_key = ckpt_name + cand_suffix
+                if cand_key in tensor_to_shard:
+                    if cand_key in claimed_scales:
+                        raise ValueError(
+                            f"FP8 scale tensor {cand_key} claimed by multiple targets: "
+                            f"{claimed_scales[cand_key]} and {ckpt_name}"
+                        )
+                    claimed_scales[cand_key] = ckpt_name
+                    scale_info_for_target[ckpt_name] = (cand_key, tensor_to_shard[cand_key])
+                    break
         targets_by_shard.setdefault(s_name, []).append(t)
 
     out_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -1508,65 +1522,37 @@ def apply_functional_patch_to_safetensors(
         untouched_tensors_verified = 0
         total_tensors_verified = 0
 
-        for s_name in sorted(shards):
+        # Phase 1: Compute all edited weights and cross-shard FP8 scale updates/removals up front
+        # so companion scale tensors stored in a different shard (earlier or later alphabetically)
+        # are decoded accurately and rewritten/removed cleanly.
+        edited_tensors_by_shard: dict[str, dict[str, tuple[str, list[int], bytes, str]]] = {}
+        updated_scales_by_shard: dict[str, dict[str, tuple[str, list[int], bytes, str]]] = {}
+        scales_to_remove_by_shard: dict[str, set[str]] = {}
+
+        for s_name in sorted(targets_by_shard):
             s_path = shards[s_name]
-            hdr, data_start, src_audit = shard_layouts[s_name]
-            staged_shard = staging / s_name
-            shard_targets = targets_by_shard.get(s_name, [])
-            if not shard_targets:
-                shutil.copyfile(s_path, staged_shard)
-                fresh = audit_safetensors_pure(staged_shard)
-                if fresh != src_audit:
-                    raise ValueError(f"Fresh-load verification failed for untouched shard {s_name}")
-                untouched_tensors_verified += len(src_audit["tensors"])
-                total_tensors_verified += len(src_audit["tensors"])
-                continue
-
-            target_map = {t["checkpoint_name"]: t for t in shard_targets}
-            # Identify scale tensors paired with edited FP8 tensors
-            scale_for_target: dict[str, str] = {}
-            for ckpt_name in target_map:
-                if hdr[ckpt_name]["dtype"] == "F8_E4M3":
-                    for cand_suffix in ("_scale_inv", "_scale"):
-                        cand_key = ckpt_name + cand_suffix
-                        if cand_key in hdr:
-                            scale_for_target[ckpt_name] = cand_key
-                            break
-
-            new_tensors: dict[str, tuple[str, list[int], bytes]] = {}
-            expected_untouched: dict[str, dict[str, Any]] = {}
-            expected_edited_shas: dict[str, tuple[str, str]] = {}
-            handled_scales: set[str] = set()
-
-            for t_name, t_meta in hdr.items():
-                if t_name == "__metadata__":
-                    continue
-                if t_name in handled_scales:
-                    continue
-                if t_name not in target_map:
-                    if t_name in scale_for_target.values():
-                        continue
-                    raw = _read_tensor_bytes(s_path, hdr, data_start, t_name)
-                    new_tensors[t_name] = (t_meta["dtype"], list(t_meta["shape"]), raw)
-                    expected_untouched[t_name] = src_audit["tensors"][t_name]
-                    continue
-
-                target = target_map[t_name]
+            hdr, data_start, _src_audit = shard_layouts[s_name]
+            for target in targets_by_shard[s_name]:
+                t_name = target["checkpoint_name"]
+                t_meta = hdr[t_name]
                 rows, cols = target["shape"]
                 src_dtype = t_meta["dtype"]
                 src_raw = _read_tensor_bytes(s_path, hdr, data_start, t_name)
                 src_sha = hashlib.sha256(src_raw).hexdigest()
 
                 if src_dtype == "F8_E4M3":
-                    scale_key = scale_for_target.get(t_name)
-                    if scale_key is not None:
-                        handled_scales.add(scale_key)
-                        s_meta = hdr[scale_key]
-                        s_raw = _read_tensor_bytes(s_path, hdr, data_start, scale_key)
+                    scale_entry = scale_info_for_target.get(t_name)
+                    if scale_entry is not None:
+                        scale_key, scale_shard = scale_entry
+                        scale_hdr, scale_data_start, _scale_audit = shard_layouts[scale_shard]
+                        s_meta = scale_hdr[scale_key]
+                        s_raw = _read_tensor_bytes(shards[scale_shard], scale_hdr, scale_data_start, scale_key)
                         mat = _decode_fp8_tensor_with_scale(
                             src_raw, rows, cols, s_raw, s_meta["dtype"], s_meta["shape"]
                         )
                     else:
+                        scale_key = None
+                        scale_shard = None
                         s_meta = None
                         mat = _decode_fp8_tensor_with_scale(src_raw, rows, cols, None, None, None)
 
@@ -1576,8 +1562,9 @@ def apply_functional_patch_to_safetensors(
                     if promote_fp8_to_bf16:
                         dst_dtype = "BF16"
                         dst_raw = quantize_ggml_2d(mat, "BF16")
-                        if scale_key is not None:
+                        if scale_key is not None and scale_shard is not None:
                             removed_scale_keys.add(scale_key)
+                            scales_to_remove_by_shard.setdefault(scale_shard, set()).add(scale_key)
                         promoted_hf_modules.append(target["hf_module_name"])
                     else:
                         dst_dtype = "F8_E4M3"
@@ -1586,8 +1573,18 @@ def apply_functional_patch_to_safetensors(
                             s_meta["dtype"] if s_meta is not None else None,
                             s_meta["shape"] if s_meta is not None else None,
                         )
-                        if scale_key is not None and new_s_raw is not None and s_meta is not None:
-                            new_tensors[scale_key] = (s_meta["dtype"], list(s_meta["shape"]), new_s_raw)
+                        if (
+                            scale_key is not None
+                            and scale_shard is not None
+                            and new_s_raw is not None
+                            and s_meta is not None
+                        ):
+                            updated_scales_by_shard.setdefault(scale_shard, {})[scale_key] = (
+                                s_meta["dtype"],
+                                list(s_meta["shape"]),
+                                new_s_raw,
+                                hashlib.sha256(new_s_raw).hexdigest(),
+                            )
                 else:
                     mat = _decode_raw_tensor_f32_py(src_raw, src_dtype, rows, cols)
                     delta_frob = _apply_rank1_edit_inplace(
@@ -1599,8 +1596,12 @@ def apply_functional_patch_to_safetensors(
                 dst_sha = hashlib.sha256(dst_raw).hexdigest()
                 if dst_dtype == src_dtype and dst_sha == src_sha:
                     raise ValueError(f"Patched safetensors tensor {t_name} resulted in a no-op")
-                new_tensors[t_name] = (dst_dtype, [rows, cols], dst_raw)
-                expected_edited_shas[t_name] = (dst_dtype, dst_sha)
+                edited_tensors_by_shard.setdefault(s_name, {})[t_name] = (
+                    dst_dtype,
+                    [rows, cols],
+                    dst_raw,
+                    dst_sha,
+                )
                 edited_records.append(
                     {
                         "shard": s_name,
@@ -1618,9 +1619,51 @@ def apply_functional_patch_to_safetensors(
                     }
                 )
 
+        # Phase 2: Copy untouched shards verbatim and rewrite only shards with edited weights or scales.
+        for s_name in sorted(shards):
+            s_path = shards[s_name]
+            hdr, data_start, src_audit = shard_layouts[s_name]
+            staged_shard = staging / s_name
+            shard_edits = edited_tensors_by_shard.get(s_name, {})
+            shard_scale_updates = updated_scales_by_shard.get(s_name, {})
+            shard_scale_removals = scales_to_remove_by_shard.get(s_name, set())
+            if not shard_edits and not shard_scale_updates and not shard_scale_removals:
+                shutil.copyfile(s_path, staged_shard)
+                fresh = audit_safetensors_pure(staged_shard)
+                if fresh != src_audit:
+                    raise ValueError(f"Fresh-load verification failed for untouched shard {s_name}")
+                untouched_tensors_verified += len(src_audit["tensors"])
+                total_tensors_verified += len(src_audit["tensors"])
+                continue
+
+            new_tensors: dict[str, tuple[str, list[int], bytes]] = {}
+            expected_untouched: dict[str, dict[str, Any]] = {}
+            expected_edited_shas: dict[str, tuple[str, str]] = {}
+
+            for t_name, t_meta in hdr.items():
+                if t_name == "__metadata__":
+                    continue
+                if t_name in shard_scale_removals:
+                    continue
+                if t_name in shard_edits:
+                    e_dt, e_shape, e_raw, e_sha = shard_edits[t_name]
+                    new_tensors[t_name] = (e_dt, e_shape, e_raw)
+                    expected_edited_shas[t_name] = (e_dt, e_sha)
+                elif t_name in shard_scale_updates:
+                    s_dt, s_shape, s_raw, s_sha = shard_scale_updates[t_name]
+                    new_tensors[t_name] = (s_dt, s_shape, s_raw)
+                    expected_edited_shas[t_name] = (s_dt, s_sha)
+                else:
+                    raw = _read_tensor_bytes(s_path, hdr, data_start, t_name)
+                    new_tensors[t_name] = (t_meta["dtype"], list(t_meta["shape"]), raw)
+                    expected_untouched[t_name] = src_audit["tensors"][t_name]
+
             raw_meta = hdr.get("__metadata__")
             meta_dict = {str(k): str(v) for k, v in raw_meta.items()} if isinstance(raw_meta, Mapping) else None
             fresh = write_safetensors_pure(staged_shard, new_tensors, metadata=meta_dict)
+            for r_name in shard_scale_removals:
+                if r_name in fresh["tensors"]:
+                    raise ValueError(f"Removed FP8 scale tensor {r_name} still present in {s_name}")
             for u_name, u_info in expected_untouched.items():
                 if fresh["tensors"].get(u_name) != u_info:
                     raise ValueError(f"Fresh-load untouched tensor drifted in {s_name}:{u_name}")
