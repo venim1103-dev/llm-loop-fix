@@ -38,9 +38,9 @@ For hash-locked Linux x86-64 CPU installs and the opt-in digest-pinned NVIDIA NG
 
 [CI](.github/workflows/ci.yml) defines pytest, Ruff (covering `src`, `tests`, container smoke scripts, and repository hooks), shellcheck (`.devcontainer/prepare-build.sh` and `.devcontainer/gpu-ngc/check.sh`), offline tiny-model wiring for both CPU profiles, and a `packaging` job that builds the wheel/sdist and verifies isolated wheel installation and CLI entry points. Fresh CUDA-image construction is not hosted GPU-runtime validation. Exact inputs, checks, and limits are recorded in [docs/PLAN.md](docs/PLAN.md). Tests and CLI help do not establish real-model repair. Pretrained downloads and large inference jobs are not required for the ordinary unit baseline.
 
-The five items in [examples/sample_prompts.jsonl](examples/sample_prompts.jsonl) are illustrative prompts, not a benchmark or a labeled development/confirmation dataset. `diagnose` remains a legacy experimental path (FP32 greedy decoding without chat templates or recorded-contract guarantees) and now emits a `DeprecationWarning` recommending `generate-records` + `diagnose-records`. `run` is disabled before model loading or output creation because utility confirmation and validated export are not implemented. Internal health-only sweeps return candidate evidence and restore trial weights; selecting a candidate does not accept or export it.
+The five items in [examples/sample_prompts.jsonl](examples/sample_prompts.jsonl) are illustrative prompts, not a benchmark or a labeled development/confirmation dataset. `diagnose` remains a legacy experimental path (FP32 greedy decoding without chat templates or recorded-contract guarantees) and emits a `DeprecationWarning` recommending `generate-records` + `diagnose-records`. Monolithic CLI `run` remains disabled before model loading or output creation in favor of the staged, auditable discovery and confirmation workflow (`prepare-*` -> `generate-records` -> `localize-candidates` -> `select-development` -> `confirm-repair` -> `export-validated`). Internal health-only sweeps return candidate evidence and restore trial weights; selecting a candidate does not accept or export it.
 
-The [manifest module](src/llm_loop_fix/manifest.py) exposes recorded-byte checkpoint and exact-slice transactions for controlled fixtures. `export_recorded_checkpoint` explicitly declares unvalidated repair acceptance; `export_validated_checkpoint` refuses until independent confirmation exists. Byte preservation does not establish native model reload, utility, rights clearance or accepted repair. See the [2026-11-13 code review](docs/REVIEW.md#9-post-wip-code-review-2026-11-13) and [2026-12-04 deep review](docs/REVIEW.md#10-deep-project-and-architecture-review-2026-12-04).
+The [manifest module](src/llm_loop_fix/manifest.py) and [export module](src/llm_loop_fix/export.py) expose recorded-byte checkpoint transactions and strict confirmation-bound validated exports. `export_recorded_checkpoint` explicitly declares unvalidated repair acceptance; `export_validated_checkpoint` (`export-validated` / `apply-validated-patch`) refuses unless given a cryptographically self-consistent WP07 `confirmed` report (`failure_reasons == []`, `overlap_disjoint == True`, `eligible_for_validated_export == True`) and verifies bit-exact untouched/MTP preservation on fresh reload. See the [2026-11-13 code review](docs/REVIEW.md#9-post-wip-code-review-2026-11-13) and [2026-12-04 deep review](docs/REVIEW.md#10-deep-project-and-architecture-review-2026-12-04).
 
 ## Recorded Diagnosis
 
@@ -143,8 +143,10 @@ untouched/MTP safetensors byte-for-byte. On the locked CPU leg, `grade-records`
 attaches health observations (`RepetitionSpec` + optional `TokenTailSpec`) and
 pinned `math-verify@0.9.0` grading to raw NGC JSONLs before `compare-records`,
 `select-development`, and `confirm-repair`; `measure-perplexity` measures
-stored-dtype clean-reference perplexity for preservation gating
-(`export_validated_checkpoint` and `run` remain disabled).
+stored-dtype clean-reference perplexity for preservation gating, and
+`export-validated` / `apply-validated-patch` export and reconstruct verified
+compact BF16 exact patches once a WP07 confirmation report passes (`CLI run`
+remains disabled).
 
 For a turnkey 16×2 RTX A3000 pilot with automatic receipt chaining (zero manual
 SHA-256 copy-paste) and a prospective budget contract, run the read-only WSL2
@@ -202,31 +204,32 @@ MODE=strict-bf16 \
 bash scripts/run_native_gpu.sh pilot       # stages: doctor | hydrate | stage | pilot | discovery | mirror | status
 ```
 
-Live GPU admission, pilot, and discovery execution remain pending; validated
-export and CLI `run` remain disabled.
+Live GPU admission, WP02a pilot, WP05–WP07 confirmation (`Qwen/Qwen3.5-0.8B` GSM8K and `Qwen/Qwen3.5-2B` DeepMath-103K), and WP08/WP09 compact exact-patch exports are verified on Colab L4/A100 GPUs (see [docs/PLAN.md](docs/PLAN.md) for committed evidence receipts); monolithic CLI `run` remains disabled.
 
 ## Implementation Owners
 
-The separate [replay utility](src/llm_loop_fix/replay.py) reconstructs the pinned sparse BF16 artifact without inference; [its report](docs/wp01-replay-report.json) establishes tensor parity only. The remaining automatic-pipeline owners below are still subject to their implementation and empirical gates.
+The separate [replay utility](src/llm_loop_fix/replay.py) reconstructs the pinned sparse BF16 artifact without inference; [its report](docs/wp01-replay-report.json) establishes tensor parity only. Core pipeline modules and their ownership:
 
-| Skeleton | Intended ownership, subject to implementation gates |
+| Module | Ownership |
 | --- | --- |
 | [records.py](src/llm_loop_fix/records.py) | Frozen run manifests, `BatchLimits`, and streaming JSONL record contracts |
-| [prepare.py](src/llm_loop_fix/prepare.py) | Deterministic MIT GSM8K pilot, disjoint train-split, and clean-reference corpus builder |
-| [pilot.py](src/llm_loop_fix/pilot.py) | Lock-safe MIT GSM8K exporter, prospective WP02a budget contract, and feasibility summarizer |
+| [prepare.py](src/llm_loop_fix/prepare.py) | Deterministic MIT GSM8K, MIT DeepMath-103K, Apache-2.0 Polaris-53K, Apache-2.0 BigCodeBench (including agentic long-context), and clean-reference split builders |
+| [pilot.py](src/llm_loop_fix/pilot.py) | Lock-safe open-licensed benchmark exporters, prospective WP02a budget contract, and feasibility summarizer |
 | [discovery.py](src/llm_loop_fix/discovery.py) | Prospective WP05–WP07 discovery budget, candidate assembly, causal-control comparator, fail-closed trial pruner, and run summarizer |
-| [cloud.py](src/llm_loop_fix/cloud.py) | Container-free Colab/native CUDA/CPU environment doctor (`doctor-env`) and metadata-only Google Drive checkpoint mirror/hydrate (`sync-checkpoints`, including `.html` dashboards) |
-| [staging.py](src/llm_loop_fix/staging.py) | Hash-pinned `Qwen/Qwen3.5-0.8B` acquisition and idempotent bit-exact WP01 sparse BF16 replay staging (`stage-wp01`) |
+| [cloud.py](src/llm_loop_fix/cloud.py) | Container-free Colab/native CUDA/CPU environment doctor (`doctor-env`) and metadata-only Google Drive checkpoint mirror/hydrate (`sync-checkpoints`, including `.html` dashboards and compact validated patches) |
+| [staging.py](src/llm_loop_fix/staging.py) | Hash-pinned model acquisition and idempotent bit-exact WP01 sparse BF16 replay staging (`stage-wp01`) |
 | [report.py](src/llm_loop_fix/report.py) | Self-contained offline HTML + Markdown paired comparison dashboard with inline SVG charts (`render-report`) |
-| [runner.py](src/llm_loop_fix/runner.py) | NGC runtime admission checks and resumable `vllm` / `transformers` generation runner |
+| [runner.py](src/llm_loop_fix/runner.py) | Runtime admission checks, early-stop loop termination, FP8/BF16 vLLM, and resumable `vllm` / `transformers` generation runner |
 | [detector.py](src/llm_loop_fix/detector.py) | Independent generation-health observations and calibrated spans |
-| [evaluation.py](src/llm_loop_fix/evaluation.py) | Pinned math grading and `grade-records` health+grading bridge |
-| [probe.py](src/llm_loop_fix/probe.py) | Explicit model adapters and bounded matched-context statistics |
+| [evaluation.py](src/llm_loop_fix/evaluation.py) | Pinned math grading (`math-verify`), isolated Python unittest grading (`BigCodeBench`), and `grade-records` health+grading bridge |
+| [moe.py](src/llm_loop_fix/moe.py) | Pure-Python Sparse MoE & residual-writer taxonomy (`dense_mlp`, `shared_mlp`, `attn`, `routed_expert`), model presets, and dynamic probe budget scaling |
+| [probe.py](src/llm_loop_fix/probe.py) | Explicit dense/MoE model adapters, CPU-offload resolution, chunked-prefill probing, and bounded matched-context statistics |
 | [localize.py](src/llm_loop_fix/localize.py) | Candidate directions, signed attribution, post-cast norm-matched controls, and abstention |
 | [patch.py](src/llm_loop_fix/patch.py) | Validated numerical edits, actual-dtype auditing, and exact rollback |
 | [selection.py](src/llm_loop_fix/selection.py) | Pure-Python WP07 development selection, calibrated problem-clustered confirmation, and preservation gating |
 | [verify.py](src/llm_loop_fix/verify.py) | Complete paired utility evaluation, norm-certified control auditing, clean perplexity receipts, and transactional trials |
-| [manifest.py](src/llm_loop_fix/manifest.py) | Strict provenance bound to the actual accepted artifact |
+| [export.py](src/llm_loop_fix/export.py) | Pure-Python WP08/WP09 confirmation-bound atomic validated checkpoint & compact BF16 exact-patch export/apply |
+| [manifest.py](src/llm_loop_fix/manifest.py) | Strict provenance bound to the actual accepted artifact and hardlinked multi-shard trial materialization |
 | [cli.py](src/llm_loop_fix/cli.py) | Structured profiles/records, explicit outcomes, and atomic orchestration |
 | [test_pipeline.py](tests/test_pipeline.py) | Synthetic numerical/lifecycle checks, distinct from empirical repair evidence |
 

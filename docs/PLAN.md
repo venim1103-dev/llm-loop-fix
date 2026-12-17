@@ -1,59 +1,35 @@
 # Roadmap and Step-by-Step Execution Guide
 
-Revision: 2026-12-12 (WP02a strict-BF16 pilot, Step-2 `p50c` clean calibration,
-and WP05–WP07 Rounds 1–9 live GPU discovery locally reproduced — **Round 9
-PASSED END-TO-END WP07 CONFIRMATION (`confirmation_outcome: confirmed`,
-`failure_reasons: []`, `eligible_for_validated_export: true`,
-`repair_acceptance_validated: true`)** on a fresh disjoint `N=32` holdout
-(`25bc7003...`, `208` prior items excluded): **`+25.00 pp` (`12.50% -> 37.50%`,
-`+19/-3`, `15/16/1` problems, `CI=[+0.1289, +0.3711]`, `p=0.000244`, `+23/-3`
-usable, `19/19` `length -> stop`, `0` wrong-answer regressions, `0` format breaks)**
-and **`clean_preservation_passed: true` (`0.9957×` PPL, `71.88% -> 78.12%`
-`+6.25 pp` `+4/-2`, `30 -> 29` only `1` raw regression — passing even under strict
-`p50c`/R6 caps)**; **WP08/WP09 strict confirmation-bound validated checkpoint &
-compact exact-patch export implemented and offline-verified (`export-validated`,
-`apply-validated-patch`, `manifest.export_validated_checkpoint`, Drive-safe
-auto-export hook in `run_native_gpu.sh`)**; historical receipts keep their original
-dates).
+Revision: 2026-12-16 (`locally_reproduced` through WP07 + live WP08/WP09 exact-patch
+exports on **2 models & 2 open-licensed benchmarks** — **`Qwen/Qwen3.5-0.8B` MIT GSM8K
+R9 (`+25.00 pp`, `p=0.000244`) & R10 (`+18.75 pp`, `p=0.0051`, `257.7 KiB` WP09 patch)**
+and **`Qwen/Qwen3.5-2B` MIT DeepMath-103K R3 (`+18.75 pp`, `p=0.0100`, clean acc `+6.25 pp`,
+PPL `0.9818×`, `513.7 KiB` WP09 patch)** — plus live WP10 speedups/FP8/Sparse MoE
+(`Qwen/Qwen3.6-35B-A3B`, `Qwen/Qwen3.8-27B`), WP11 hard-math (`DeepMath-103K`, `Polaris-53K`,
+`Qwen/Qwen3.5-9B` split MLP+Attn circuit), WP12 custom HF model (`DavidAU/Qwen3.5-9B`) &
+`BigCodeBench v0.1.4`, and offline `implemented_unvalidated` agentic long-context coding +
+chunked-prefill probing (`231efed`); historical receipts keep their original dates).
 
-**Execution state: WP02a pilot, Step-2 `p50c` clean calibration, WP05–WP07
-empirical confirmation (`outcome: confirmed` in Round 9), and WP08/WP09
-confirmation-bound validated checkpoint & compact patch export COMPLETE offline
-(`locally_reproduced` through WP07; WP08/WP09 verified against real Round 9
-provenance chain + multi-shard pure-Python unit tests; CLI legacy `run` remains
-disabled).**
-Follow [section 4][live-queue] for the active queue and next unlocked milestone
-**WP10/WP11 (speedups, quantization screening & MoE model generalization)**.
+**Execution state: WP02a pilot, Step-2 `p50c` clean calibration, WP05–WP07 empirical
+confirmation (`3` `confirmed` passes across `Qwen3.5-0.8B` GSM8K & `Qwen3.5-2B` DeepMath-103K),
+WP08/WP09 live compact BF16 exact-patch exports (`257.7 KiB` & `513.7 KiB`), WP10 speedups +
+Sparse MoE localization, WP11 hard-math benchmarks, and WP12 custom-model + BigCodeBench
+pipelines are live-verified on Colab L4/A100 GPUs (monolithic CLI `run` remains disabled;
+agentic long-context BigCodeBench + chunked-prefill probing in `231efed` is `implemented_unvalidated`).**
+Follow [section 4][live-queue] for the active queue and multi-size scaling ladder.
 Closed hard budgets and historical constraints remain unchanged.
 
-**Current milestone (WP10/WP11 Optimization & MoE Generalization active): Round 9
-(`DIAG_COUNT=32`, `TOP_K_COLUMNS=64`, `ALPHAS=3.0,4.0`, `CONTROLS_SCOPE=skip` after
-7/7 WP06 passes, `CHUNK_SIZE=32`, `GPU_MEM_UTIL=0.88`, `2.68 h` on NVIDIA L4) achieved
-`outcome: confirmed` on fresh disjoint `N=32` holdout `25bc7003...` (quarantining `240`
-total spent items across R1 + R4 + R4b + R5 + R6 + R7 + R8 + R9).**
-WP00, WP01 (exact published-artifact replay), WP02a 16×2 MIT GSM8K strict-BF16 pilot
-(`+40.6 pp`), WP05 live 32K probing/localization, WP06 post-cast Frobenius norm-matched
-causal controls (`7/7` consecutive live passes: R1 `+34.4/+25.0 pp`, R4 `+28.1/+12.5 pp`,
-R4b `+34.4/+25.0 pp`, R5 `+25.0/+21.9 pp`, R6 `+18.8/+31.2 pp`, R7 `+34.4/+34.4 pp`,
-R8 `+40.6/+37.5 pp`), **WP07 end-to-end held-out confirmation + clean preservation**
-(R9: **`+25.00 pp`, `CI=[+0.129, +0.371]`, `p=0.000244`, `+23/-3` usable, `0.9957×` clean
-PPL, `+6.25 pp` clean accuracy `+4/-2`, `1` clean usability regression**), and
-**WP08/WP09 strict confirmation-bound validated checkpoint + compact ~256 KiB exact
-patch export/apply** (`export.py`, `manifest.export_validated_checkpoint`,
-`export-validated`, `apply-validated-patch`, `run_native_gpu.sh` auto-export) are
-complete. Machine-readable provenance is recorded in
-[wp02a-wp07-live-l4-evidence-20261206.json](wp02a-wp07-live-l4-evidence-20261206.json),
-[wp07-round2-live-l4-evidence-20261208.json](wp07-round2-live-l4-evidence-20261208.json),
-[wp07-round2b-live-l4-evidence-20261208.json](wp07-round2b-live-l4-evidence-20261208.json),
-[wp07-round3-live-a100-evidence-20261210.json](wp07-round3-live-a100-evidence-20261210.json),
-[wp07-round4-live-a100-evidence-20261211.json](wp07-round4-live-a100-evidence-20261211.json),
-[wp07-round4b-live-l4-evidence-20261211.json](wp07-round4b-live-l4-evidence-20261211.json),
-[wp07-round5-live-l4-evidence-20261211.json](wp07-round5-live-l4-evidence-20261211.json),
-[wp07-clean-calibration-p50c-20261211.json](wp07-clean-calibration-p50c-20261211.json),
-[wp07-round6-live-l4-evidence-20261212.json](wp07-round6-live-l4-evidence-20261212.json),
-[wp07-round7-live-l4-evidence-20261212.json](wp07-round7-live-l4-evidence-20261212.json),
-[wp07-round8-live-l4-evidence-20261212.json](wp07-round8-live-l4-evidence-20261212.json),
-and [wp07-round9-live-l4-evidence-20261212.json](wp07-round9-live-l4-evidence-20261212.json).
+**Current milestone (WP10/WP11/WP12 Multi-Size Scaling Ladder & Domain Generalization active):
+`3` end-to-end WP07 `outcome: confirmed` passes (`0.8B` GSM8K R9/R10 & `2B` DeepMath R3) and
+`2` live WP09 compact BF16 exact patches (`257.7 KiB` & `513.7 KiB`) are locally reproduced.**
+WP00, WP01 (exact published-artifact replay), WP02a 16×2 MIT GSM8K strict-BF16 pilot (`+40.6 pp`),
+WP05 live 32K probing/localization (dense + Sparse MoE + CPU-offloaded 9B), WP06 post-cast
+Frobenius norm-matched causal controls (`7/7` consecutive live passes up to `+40.6/+37.5 pp`),
+WP07 held-out confirmation + clean preservation, and WP08/WP09 confirmation-bound validated
+checkpoint + compact exact-patch export/apply are complete and live-verified. Machine-readable
+provenance is recorded across all 17 live GPU receipts in `docs/wp02a-*.json`,
+`docs/wp07-*.json`, `docs/wp10-*.json`, `docs/wp11-*.json`, and `docs/wp12-*.json` (see
+[AGENTS.md](../AGENTS.md#current-state-2026-12-16) and [section 4][live-queue]).
 
 Start with the [live queue][live-queue], [2026-12-04 deep review][deep-review],
 and [AGENTS.md][agent-workflow]. Technical contracts remain in
@@ -82,7 +58,7 @@ the historical receipt needed for a concrete current question.
 - [x] Validate the automatic method on `Qwen/Qwen3.5-0.8B` MIT GSM8K before enabling validated export (WP06 passed 7/7 live runs; WP07 Round 9 achieved `outcome: confirmed`, `+25.00 pp`, `p=0.000244`, `0.9957×` clean PPL, `+6.25 pp` clean acc).
 - [x] Implement WP08/WP09 strict confirmation-bound atomic validated checkpoint & compact exact-patch export (`export.py`, `manifest.export_validated_checkpoint`, `export-validated`, `apply-validated-patch`, `run_native_gpu.sh` auto-export hook, `tests/test_wp08_export.py`).
 
-Checkboxes above describe actual document/delivery work. WP00's local/hosted/image gates, WP01's exact-artifact gate, WP02a's bounded pilot gate, WP06's live causal-control specificity gate (7/7), WP07's held-out confirmation + clean-preservation gate (Round 9 `outcome: confirmed`), and WP08/WP09's offline strict-provenance export/apply gates have passed. Legacy CLI `run` remains disabled; optimization and generalization to larger/MoE models are WP10/WP11.
+Checkboxes above describe actual document/delivery work. WP00's local/hosted/image gates, WP01's exact-artifact gate, WP02a's bounded pilot gate, WP06's live causal-control specificity gate (7/7), WP07's held-out confirmation + clean-preservation gate (`0.8B` GSM8K R9/R10 & `2B` DeepMath R3 `outcome: confirmed`), and WP08/WP09's live confirmation-bound exact-patch export/apply gates (`257.7 KiB` & `513.7 KiB`) have passed. Legacy CLI `run` remains disabled; multi-size scaling and coding/long-context generalization continue in WP10–WP12.
 
 For ordinary code/bug-fix work, state the intended behavior, owning code/tests,
 and focused check in the existing task entry or session. Make the smallest
@@ -116,11 +92,12 @@ Store local experiment products under the already ignored `.runs/<experiment_id>
 | WP04 | In progress: frozen numerical lifecycle offline-tested; live BF16 trial materialization + pruning verified across Rounds 1–9 (immutable base untouched) | WP00, WP01's artifact contract | Validated proposal/materialization and exception-safe patch lifecycle |
 | WP05 | **Complete on `Qwen3.5-0.8B` (`locally_reproduced` Rounds 1–9):** 32K probing (`logits_to_keep=1`), `pooled + all_pos_sum + loop_excess`, `DIAG_COUNT=32`, `TOP_K_COLUMNS=64` reliably localizes loop-driving writers | WP02a, WP03 | Extend to MoE / larger models in WP10/WP11 |
 | WP06 | **Passed live specificity gate 7/7 consecutive runs (Rounds 1, 4, 4b, 5, 6, 7, 8):** `overall_verdict=targeted_outperforms_controls` across post-cast Frobenius norm-matched controls (`rel_err <= 1e-5`, up to `+40.6 pp` over random-direction and `+37.5 pp` over random-column) | WP02a, WP05; WP04 before persistent edits | Re-verify on new model families in WP10 |
-| WP07 | **Complete on `Qwen3.5-0.8B` MIT GSM8K (`locally_reproduced` Round 9, 2026-12-12):** `outcome=confirmed`, `failure_reasons=[]`, `+25.00 pp` (`12.50% -> 37.50%`, `CI=[+0.129, +0.371]`, `p=0.000244`, `+23/-3` usable) and `clean_preservation_passed=true` (`0.9957×` PPL, `71.88% -> 78.12%`, `1` usable reg) on fresh disjoint `N=32` holdout (`208` excluded -> `240` total spent) | WP02a, WP03, WP04, WP06 | Unlocks WP08 validated export and WP10/WP11 optimization & generalization |
-| WP08 | **Complete offline (`export.py`, `manifest.export_validated_checkpoint`, `export-validated`):** strict confirmation-report provenance & policy re-verification, multi-shard atomic export, untouched/MTP bit-identity, fresh-load SHA-256 verification; real Round 9 provenance chain validated | WP04, WP07 (met!) | Live Round 9 artifact export optional (via `discovery` resume or `export-validated`) |
-| WP09 | **Complete offline (`export.py`, `apply-validated-patch`, `cloud.py`, `run_native_gpu.sh`):** compact (~256 KiB BF16) column-slice exact patch export, Drive-safe sync allowlist, and bit-exact zero-PyTorch reconstruction | WP08 (met!) | Live patch export on next confirmed run or Round 9 rematerialization |
-| WP10 | **Active next milestone:** speedup/quantization screening & second-model / MoE generalization (e.g., Qwen 35B-A3B / Qwen 4) | WP07, WP08/WP09 (met!) | Fast screening (early-stop, `causal_conv1d`/`flash-linear-attention`, FP8/W4A16 screening) and MoE-aware localization |
-| WP11 | Deferred research | WP10 and a new scope decision | Separately validated editor/attention/quantization hypotheses |
+| WP07 | **Complete on 2 models & 2 benchmarks (`locally_reproduced`):** `Qwen3.5-0.8B` GSM8K R9 (`+25.00 pp`, `p=0.000244`) & R10 (`+18.75 pp`, `p=0.0051`) + `Qwen3.5-2B` DeepMath-103K R3 (`+18.75 pp`, `p=0.0100`, clean acc `+6.25 pp`, PPL `0.9818×`) all passed strict-BF16 held-out confirmation + clean preservation | WP02a, WP03, WP04, WP06 | Unlocks WP08/WP09 live exports and WP10–WP12 scaling |
+| WP08 | **Live-verified (`export.py`, `manifest.export_validated_checkpoint`, `export-validated`):** strict confirmation-report provenance & policy re-verification, multi-shard atomic export, untouched/MTP bit-identity, fresh-load SHA-256 verification | WP04, WP07 (met!) | Verified on live `0.8B` & `2B` confirmed runs |
+| WP09 | **Live-verified (`export.py`, `apply-validated-patch`, `cloud.py`, `run_native_gpu.sh`):** 2 live compact BF16 exact patches auto-exported & Drive-synced (`0.8B`: `257.7 KiB` `0.016%`; `2B`: `513.7 KiB` `0.013%`) with bit-exact zero-PyTorch reconstruction | WP08 (met!) | Auto-exports on every future confirmed run |
+| WP10 | **Live-verified (`EARLY_STOP_LOOP`, `auto_fp8` screening + strict-BF16 confirmation, `moe.py`, `device_map=auto`):** verified on `0.8B` R10 (`35.5 min`), `2B`, `Qwen3.8-27B`, and `Qwen3.6-35B-A3B` Sparse MoE (`shared_expert.down_proj` localization) | WP07, WP08/WP09 (met!) | Continue multi-size scaling ladder (`4B`, `9B`, MoE) |
+| WP11 | **Active (`MIT DeepMath-103K` & `Apache-2.0 Polaris-Dataset-53K`):** `Qwen3.5-2B` DeepMath R3 `confirmed` (`+18.75 pp`, `513.7 KiB` patch); `Qwen3.5-9B` Polaris `0/8` mapped split MLP+Attn circuit (`L31.mlp + L31.self_attn.o_proj`) | WP10 | Next: `Qwen3.5-4B` DeepMath `6.5..9.0` to bridge 2B→9B |
+| WP12 | **Active (custom HF models & `Apache-2.0 BigCodeBench v0.1.4`):** `DavidAU/Qwen3.5-9B` verified on BigCodeBench (`0/64` loops -> abstained) and Polaris `0/8` (identical 9B circuit survived merge; `confirmation_no_patch` at `α=2.0`); agentic long-context BigCodeBench (`1K–220K`) + chunked-prefill probing implemented offline (`231efed`, `implemented_unvalidated`) | WP10, WP11 | Live GPU validation of agentic long-context coding & chunked-prefill probing |
 
 Record definitions from WP02a can be established before full benchmarks finish, allowing WP03/WP04 groundwork without claiming empirical success. Decoupling WP02a (MIT GSM8K via NGC vLLM + locked CPU grading) from WP02b (MATH-500) and WP02c (IFEval) prevents unrelated third-party licensing questions from stalling real-model behavioral evidence. The practical sequence is WP00 -> WP01 -> WP02a (scale caps + NGC runner/admission + MIT GSM8K pilot/reproduction) -> WP05/WP06/WP07 (unification, norm-matched controls, causal discovery, confirmation on MIT train splits + clean corpus) -> WP08, with WP02b/c proceeding independently if rights are cleared.
 
@@ -640,6 +617,12 @@ relaxing frozen acceptance thresholds without explicit user direction):
 | **P2** | **Legacy manifest invariants & maintenance (R07, R08)** — *merged & CI-verified* | Hardened `validate_edit_manifest` and `docs/PLAN_HISTORY.md` archive merged to `main`. | Done offline (green GitHub Actions `pytest`). |
 
 **Recent completed offline increments (retained):**
+- **2026-12-16 (`231efed` — WP12 agentic long-context BigCodeBench & chunked-prefill probing, `implemented_unvalidated`):**
+  added deterministic multi-file/multi-turn agentic wrapper (`coding_agentic_long_<N>tok_v1`,
+  `1K–220K` target tokens), `--temperature` (incl. greedy `0.0`), auto-scaled `max_model_len`,
+  and KV-cached chunked-prefill activation probing (`prefill_chunk_size` / `--probe-chunk-size`,
+  auto-enabled at `4096` above `36864` tokens) across `evaluation.py`, `prepare.py`, `probe.py`,
+  `verify.py`, `moe.py`, `records.py`, `scripts/run_native_gpu.sh`, and Colab.
 - **2026-12-06 (Live-hardware hardening through `e4cb760`):** Colab subprocess
   output streaming, `--no-deps` editable install preserving CUDA `torch`/`vllm`
   ABI, widened 32K JSONL `BatchLimits.for_run`, frozen pilot manifest reuse,
