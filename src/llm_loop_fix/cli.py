@@ -67,6 +67,7 @@ from .prepare import (
     prepare_gsm8k_train_splits,
     prepare_polaris_train_splits,
 )
+from .quant_audit import DEFAULT_QUANT_FORMATS, audit_checkpoint_quantization_survival
 from .report import build_paired_comparison_report
 from .runner import (
     EarlyStopLoopConfig,
@@ -1047,6 +1048,11 @@ def main() -> None:
     exp_val.add_argument("--base-model-license", default="Apache-2.0")
     exp_val.add_argument("--patch-license", default="MIT")
     exp_val.add_argument("--attribution", default="llm-loop-fix validated weight-space repair")
+    exp_val.add_argument(
+        "--no-quantization-recipe",
+        action="store_true",
+        help="Skip emitting companion WP13 quantization_recipe.json inside exported directories",
+    )
 
     app_pat = subparsers.add_parser(
         "apply-validated-patch",
@@ -1056,6 +1062,21 @@ def main() -> None:
     app_pat.add_argument("--patch-dir", required=True, help="WP09 validated patch directory containing validated_patch_manifest.json")
     app_pat.add_argument("--output-dir", required=True, help="Destination directory for reconstructed checkpoint (must not exist)")
     app_pat.add_argument("--expected-patch-manifest-file-sha256", help="Optional SHA-256 of validated_patch_manifest.json file")
+
+    q_aud = subparsers.add_parser(
+        "audit-quant-survival",
+        help="WP13 offline quantization-survival audit and Q8_0/BF16 pinning recipe generator for edited checkpoints or WP09 patches",
+    )
+    q_aud.add_argument("--base-model-dir", required=True, help="Immutable base safetensors checkpoint directory")
+    q_aud.add_argument("--edited-model-dir", help="Edited trial or validated checkpoint directory (mutually exclusive with --patch-dir)")
+    q_aud.add_argument("--patch-dir", help="WP09 validated patch directory (mutually exclusive with --edited-model-dir)")
+    q_aud.add_argument("--manifest-path", help="Optional explicit manifest JSON path override")
+    q_aud.add_argument(
+        "--formats",
+        default=",".join(DEFAULT_QUANT_FORMATS),
+        help="Comma-separated quantization formats to audit (default: Q8_0,FP8_E4M3,Q6_K,Q4_K_M,INT4_G128,IQ3_XXS,PTQ1_0)",
+    )
+    q_aud.add_argument("--output-json", help="Optional atomic output path for quantization_recipe.json")
 
     for cmd in ("diagnose", "run"):
         sub = subparsers.add_parser(cmd)
@@ -2023,6 +2044,7 @@ def main() -> None:
                 base_model_license=args.base_model_license,
                 patch_license=args.patch_license,
                 attribution=args.attribution,
+                emit_quantization_recipe=not args.no_quantization_recipe,
             )
             print(json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False))
         except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
@@ -2038,6 +2060,22 @@ def main() -> None:
                 expected_patch_manifest_file_sha256=args.expected_patch_manifest_file_sha256,
             )
             print(json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "audit-quant-survival":
+        try:
+            formats = [item.strip() for item in args.formats.split(",") if item.strip()]
+            recipe = audit_checkpoint_quantization_survival(
+                base_model_dir=args.base_model_dir,
+                edited_model_dir=args.edited_model_dir,
+                patch_dir=args.patch_dir,
+                manifest_path=args.manifest_path,
+                formats=formats,
+                output_json=args.output_json,
+            )
+            print(json.dumps(recipe, sort_keys=True, separators=(",", ":"), allow_nan=False))
         except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
             parser.error(str(error))
         return

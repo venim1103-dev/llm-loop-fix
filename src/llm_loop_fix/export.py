@@ -699,6 +699,8 @@ def export_validated_repair(
     manifest_filename: str = "validated_export_manifest.json",
     patch_slices_filename: str = "patch_slices.safetensors",
     patch_manifest_filename: str = "validated_patch_manifest.json",
+    emit_quantization_recipe: bool = True,
+    quantization_recipe_filename: str = "quantization_recipe.json",
 ) -> dict[str, Any]:
     """Atomically export a WP08 validated checkpoint dir and/or WP09 compact exact patch."""
     if output_dir is None and patch_output_dir is None:
@@ -706,8 +708,15 @@ def export_validated_repair(
     _validate_plain_filename(manifest_filename, "manifest_filename")
     _validate_plain_filename(patch_slices_filename, "patch_slices_filename")
     _validate_plain_filename(patch_manifest_filename, "patch_manifest_filename")
+    _validate_plain_filename(quantization_recipe_filename, "quantization_recipe_filename")
     if patch_slices_filename == patch_manifest_filename:
         raise ValueError("patch_slices_filename and patch_manifest_filename must differ")
+    if emit_quantization_recipe and quantization_recipe_filename in (
+        manifest_filename,
+        patch_slices_filename,
+        patch_manifest_filename,
+    ):
+        raise ValueError("quantization_recipe_filename must be distinct from manifest and slice filenames")
 
     base_dir = Path(base_model_dir)
     t_dir = Path(trial_dir)
@@ -770,9 +779,18 @@ def export_validated_repair(
     patch_shard_digests: dict[str, dict[str, str]] = {}
     patch_slice_tensors: dict[str, tuple[str, list[int], bytes]] = {}
     patch_tensor_entries: list[dict[str, Any]] = []
+    quant_tensor_audits: list[dict[str, Any]] = []
     total_patch_payload_bytes = 0
     total_tensors_verified = 0
     untouched_tensors_verified = 0
+
+    if emit_quantization_recipe:
+        from .quant_audit import (
+            DEFAULT_QUANT_FORMATS,
+            _audit_raw_pair,
+            build_quantization_recipe_from_tensor_audits,
+            validate_quantization_recipe,
+        )
 
     for shard_name in sorted(base_shards):
         b_shard = base_shards[shard_name]
@@ -857,6 +875,21 @@ def export_validated_repair(
                     "edited_sha256": t_info["sha256"],
                 }
             )
+            if emit_quantization_recipe:
+                quant_tensor_audits.append(
+                    _audit_raw_pair(
+                        checkpoint_name=ckpt_name,
+                        shard=shard_name,
+                        dtype=dtype,
+                        rows=rows,
+                        cols=cols,
+                        selected_columns=sorted_cols,
+                        base_raw=base_raw,
+                        edit_raw=trial_raw,
+                        formats=DEFAULT_QUANT_FORMATS,
+                        use_numpy=None,
+                    )
+                )
 
             if patch_out_path is not None:
                 slice_raw = _extract_columns_raw(
@@ -922,11 +955,26 @@ def export_validated_repair(
     export_manifest["manifest_sha256"] = _digest_object(export_manifest)
     validate_validated_export_manifest(export_manifest)
 
+    quant_recipe: dict[str, Any] | None = None
+    if emit_quantization_recipe:
+        quant_recipe = build_quantization_recipe_from_tensor_audits(
+            quant_tensor_audits,
+            formats=DEFAULT_QUANT_FORMATS,
+            candidate_id=conf["selected_candidate_id"],
+            alpha=float(conf["selected_alpha"]),
+            source_schema=VALIDATED_EXPORT_SCHEMA,
+            source_manifest_sha256=export_manifest["manifest_sha256"],
+            base_model_repo=base_model_repo,
+            base_model_revision=base_model_revision,
+        )
+        validate_quantization_recipe(quant_recipe)
+
     result: dict[str, Any] = {
         "export_manifest": export_manifest,
         "output_dir": None,
         "patch_manifest": None,
         "patch_output_dir": None,
+        "quantization_recipe": quant_recipe,
     }
 
     # 3. Atomically stage & fresh-load verify full validated checkpoint directory (if requested).
@@ -934,8 +982,11 @@ def export_validated_repair(
         out_path.parent.mkdir(parents=True, exist_ok=True)
         staging = Path(tempfile.mkdtemp(prefix=f".{out_path.name}.", suffix=".wp08", dir=out_path.parent))
         try:
+            skip_base_names = {"trial_manifest.json", manifest_filename}
+            if emit_quantization_recipe:
+                skip_base_names.add(quantization_recipe_filename)
             for entry in base_entries:
-                if entry.is_file() and entry.suffix != ".safetensors" and entry.name not in ("trial_manifest.json", manifest_filename):
+                if entry.is_file() and entry.suffix != ".safetensors" and entry.name not in skip_base_names:
                     shutil.copyfile(entry, staging / entry.name)
             for shard_name in sorted(base_shards):
                 staged_shard = staging / shard_name
@@ -953,6 +1004,13 @@ def export_validated_repair(
                 encoding="utf-8",
             )
             validate_validated_export_manifest(_load_json_strict(staged_manifest_path))
+            if quant_recipe is not None:
+                staged_recipe_path = staging / quantization_recipe_filename
+                staged_recipe_path.write_text(
+                    json.dumps(quant_recipe, indent=2, sort_keys=True, allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+                validate_quantization_recipe(_load_json_strict(staged_recipe_path))
             _promote_directory(staging, out_path)
             result["output_dir"] = str(out_path)
         finally:
@@ -1004,6 +1062,13 @@ def export_validated_repair(
                 encoding="utf-8",
             )
             validate_validated_patch_manifest(_load_json_strict(staged_p_manifest))
+            if quant_recipe is not None:
+                staged_p_recipe = p_staging / quantization_recipe_filename
+                staged_p_recipe.write_text(
+                    json.dumps(quant_recipe, indent=2, sort_keys=True, allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+                validate_quantization_recipe(_load_json_strict(staged_p_recipe))
             _promote_directory(p_staging, patch_out_path)
             result["patch_manifest"] = patch_manifest
             result["patch_output_dir"] = str(patch_out_path)
@@ -1166,6 +1231,15 @@ def apply_validated_patch(
             json.dumps(apply_receipt, indent=2, sort_keys=True, allow_nan=False) + "\n",
             encoding="utf-8",
         )
+        companion_recipe = p_dir / "quantization_recipe.json"
+        if companion_recipe.is_file() and not companion_recipe.is_symlink():
+            from .quant_audit import validate_quantization_recipe as _validate_qr
+
+            parsed_recipe = _validate_qr(_load_json_strict(companion_recipe))
+            (staging / "quantization_recipe.json").write_text(
+                json.dumps(parsed_recipe, indent=2, sort_keys=True, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
         _promote_directory(staging, out_dir)
         return apply_receipt
     finally:

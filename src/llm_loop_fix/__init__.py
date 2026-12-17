@@ -4,7 +4,7 @@ from importlib import import_module as _import_module
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from . import cloud as cloud, detector as detector, discovery as discovery, evaluation as evaluation, export as export, localize as localize, manifest as manifest, patch as patch, pilot as pilot, prepare as prepare, probe as probe, records as records, report as report, runner as runner, selection as selection, staging as staging, verify as verify
+    from . import cloud as cloud, detector as detector, discovery as discovery, evaluation as evaluation, export as export, localize as localize, manifest as manifest, patch as patch, pilot as pilot, prepare as prepare, probe as probe, quant_audit as quant_audit, records as records, report as report, runner as runner, selection as selection, staging as staging, verify as verify
     from .cloud import (
         DOCTOR_MODES,
         READINESS_TIERS,
@@ -69,6 +69,21 @@ if TYPE_CHECKING:
         restore_weights,
     )
     from .probe import TrajectoryActivations, collect_contrastive_activations
+    from .quant_audit import (
+        DEFAULT_QUANT_FORMATS,
+        QUANT_FORMAT_SPECS,
+        QUANTIZATION_AUDIT_CLAIM_SCOPE,
+        QUANTIZATION_RECIPE_FILENAME,
+        QUANTIZATION_RECIPE_SCHEMA,
+        SUPPORTED_VERDICTS,
+        QuantFormatSpec,
+        audit_checkpoint_quantization_survival,
+        audit_tensor_quantization_survival,
+        build_quantization_recipe_from_tensor_audits,
+        hf_tensor_to_gguf_name,
+        simulate_quantize_matrix,
+        validate_quantization_recipe,
+    )
     from .records import BatchLimits, iter_generation_records_jsonl, load_generation_records_jsonl, record_transformers_generations
     from .prepare import (
         BUILTIN_MIT_CLEAN_ITEMS,
@@ -289,6 +304,19 @@ __all__ = [
     "validate_validated_patch_manifest",
     "export_validated_repair",
     "apply_validated_patch",
+    "QUANTIZATION_RECIPE_SCHEMA",
+    "QUANTIZATION_AUDIT_CLAIM_SCOPE",
+    "QUANTIZATION_RECIPE_FILENAME",
+    "QuantFormatSpec",
+    "QUANT_FORMAT_SPECS",
+    "DEFAULT_QUANT_FORMATS",
+    "SUPPORTED_VERDICTS",
+    "hf_tensor_to_gguf_name",
+    "simulate_quantize_matrix",
+    "audit_tensor_quantization_survival",
+    "build_quantization_recipe_from_tensor_audits",
+    "validate_quantization_recipe",
+    "audit_checkpoint_quantization_survival",
 ]
 
 _EXPORT_MODULES = {
@@ -445,6 +473,19 @@ _EXPORT_MODULES = {
     "validate_validated_patch_manifest": "export",
     "export_validated_repair": "export",
     "apply_validated_patch": "export",
+    "QUANTIZATION_RECIPE_SCHEMA": "quant_audit",
+    "QUANTIZATION_AUDIT_CLAIM_SCOPE": "quant_audit",
+    "QUANTIZATION_RECIPE_FILENAME": "quant_audit",
+    "QuantFormatSpec": "quant_audit",
+    "QUANT_FORMAT_SPECS": "quant_audit",
+    "DEFAULT_QUANT_FORMATS": "quant_audit",
+    "SUPPORTED_VERDICTS": "quant_audit",
+    "hf_tensor_to_gguf_name": "quant_audit",
+    "simulate_quantize_matrix": "quant_audit",
+    "audit_tensor_quantization_survival": "quant_audit",
+    "build_quantization_recipe_from_tensor_audits": "quant_audit",
+    "validate_quantization_recipe": "quant_audit",
+    "audit_checkpoint_quantization_survival": "quant_audit",
 }
 _SUBMODULES = frozenset(_EXPORT_MODULES.values())
 
