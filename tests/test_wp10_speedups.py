@@ -222,7 +222,7 @@ def test_run_resumable_generation_records_early_stop_telemetry_on_diagnostic(tmp
     cfg = EarlyStopLoopConfig(max_period=32, min_repeats=6, min_loop_tokens=192, tail_window=512, check_interval=64)
 
     def _fake_batch(requests, sampling_kwargs):
-        item, req_id, prompt_ids = requests[0]
+        _item, req_id, prompt_ids = requests[0]
         comp = SimpleNamespace(
             index=0,
             token_ids=tuple([42] * 256),

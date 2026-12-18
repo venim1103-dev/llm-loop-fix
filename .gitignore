@@ -9,3 +9,4 @@ dist/
 .runs/
 patched_model/
 diagnostic_report.json
+public/

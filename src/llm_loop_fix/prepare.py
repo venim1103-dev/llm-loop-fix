@@ -456,8 +456,27 @@ def prepare_gsm8k_pilot(
     )
     out = Path(output_dir)
     artifact = _render_and_write_run_bundle(identity, out, renderer, require_thinking_open=True)
-    commands = {
-        "ngc_generate_base": (
+    if backend == "llama_server":
+        gen_base_cmd = (
+            f"llm-loop-fix generate-gguf-records --run-manifest {artifact.run_path} "
+            f"--expected-run-sha256 {artifact.run_sha256} "
+            f"--expected-prompt-contexts {artifact.prompts_path} "
+            f"--expected-prompt-contexts-sha256 {artifact.prompts_sha256} "
+            f"--candidate-id base --server-url http://127.0.0.1:8080 "
+            f"--backend-version {backend_version} "
+            f"--output-jsonl {out / 'base.jsonl'} --telemetry-out {out / 'base.telemetry.json'}"
+        )
+        gen_edit_cmd = (
+            f"llm-loop-fix generate-gguf-records --run-manifest {artifact.run_path} "
+            f"--expected-run-sha256 {artifact.run_sha256} "
+            f"--expected-prompt-contexts {artifact.prompts_path} "
+            f"--expected-prompt-contexts-sha256 {artifact.prompts_sha256} "
+            f"--candidate-id wp13_gguf_pinned --server-url http://127.0.0.1:8080 "
+            f"--backend-version {backend_version} "
+            f"--output-jsonl {out / 'edit.jsonl'} --telemetry-out {out / 'edit.telemetry.json'}"
+        )
+    else:
+        gen_base_cmd = (
             f"llm-loop-fix generate-records --run-manifest {artifact.run_path} "
             f"--expected-run-sha256 {artifact.run_sha256} "
             f"--expected-prompt-contexts {artifact.prompts_path} "
@@ -465,8 +484,8 @@ def prepare_gsm8k_pilot(
             f"--candidate-id base --model /path/to/qwen35-base "
             f"--backend-version {backend_version} "
             f"--output-jsonl {out / 'base.jsonl'} --telemetry-out {out / 'base.telemetry.json'}"
-        ),
-        "ngc_generate_edit": (
+        )
+        gen_edit_cmd = (
             f"llm-loop-fix generate-records --run-manifest {artifact.run_path} "
             f"--expected-run-sha256 {artifact.run_sha256} "
             f"--expected-prompt-contexts {artifact.prompts_path} "
@@ -474,7 +493,10 @@ def prepare_gsm8k_pilot(
             f"--candidate-id wp01_replay --model /path/to/qwen35-wp01-replay "
             f"--backend-version {backend_version} "
             f"--output-jsonl {out / 'edit.jsonl'} --telemetry-out {out / 'edit.telemetry.json'}"
-        ),
+        )
+    commands = {
+        "ngc_generate_base": gen_base_cmd,
+        "ngc_generate_edit": gen_edit_cmd,
         "cpu_compare": (
             f"llm-loop-fix compare-records --run-manifest {artifact.run_path} "
             f"--expected-run-sha256 {artifact.run_sha256} "

@@ -18,9 +18,14 @@ from .cloud import (
     format_doctor_report,
     sync_run_checkpoints,
 )
+from .cvec_export import (
+    SUPPORTED_CVEC_COMBINE_MODES,
+    export_control_vectors,
+    validate_control_vector_export,
+)
 from .detector import TokenTailSpec, diagnose_generation_batch
 from .evaluation import grade_and_observe_batch
-from .export import apply_validated_patch, export_validated_repair
+from .export import apply_validated_patch, export_validated_repair, validate_wp07_confirmation_report
 from .moe import detect_local_checkpoint_eos_token_ids
 from .records import (
     BatchLimits,
@@ -66,6 +71,20 @@ from .prepare import (
     prepare_gsm8k_pilot,
     prepare_gsm8k_train_splits,
     prepare_polaris_train_splits,
+)
+from .quant_audit import DEFAULT_QUANT_FORMATS, audit_checkpoint_quantization_survival
+from .quant_eval import (
+    QuantSurvivalGateG2Policy,
+    admit_llama_server_runtime,
+    evaluate_quant_survival_gate_g2,
+    measure_llama_server_clean_perplexity,
+    run_resumable_llama_server_generation,
+)
+from .quant_patch import (
+    SUPPORTED_GGUF_PROMOTE_MODES,
+    apply_functional_patch_to_gguf,
+    apply_functional_patch_to_safetensors,
+    extract_functional_patch_spec,
 )
 from .report import build_paired_comparison_report
 from .runner import (
@@ -323,7 +342,7 @@ def main() -> None:
     prep.add_argument("--diagnostic-count", type=int, default=64)
     prep.add_argument("--development-count", type=int, default=128)
     prep.add_argument("--confirmation-count", type=int, default=128)
-    prep.add_argument("--backend", choices=("vllm", "transformers"), default="vllm")
+    prep.add_argument("--backend", choices=("vllm", "transformers", "llama_server"), default="vllm")
     prep.add_argument("--backend-version", default="0.20.1+7124b12a.nv26.5.50625635")
     prep.add_argument("--dtype", default="bfloat16")
     prep.add_argument("--max-new-tokens", type=int, default=32768)
@@ -403,7 +422,7 @@ def main() -> None:
     prep_dm.add_argument("--seed", type=int, default=0)
     prep_dm.add_argument("--min-difficulty", type=float, help="Optional minimum difficulty filter")
     prep_dm.add_argument("--max-difficulty", type=float, help="Optional maximum difficulty filter")
-    prep_dm.add_argument("--backend", choices=("vllm", "transformers"), default="vllm")
+    prep_dm.add_argument("--backend", choices=("vllm", "transformers", "llama_server"), default="vllm")
     prep_dm.add_argument("--backend-version", default="0.20.1+7124b12a.nv26.5.50625635")
     prep_dm.add_argument("--dtype", default="bfloat16")
     prep_dm.add_argument("--max-new-tokens", type=int, default=32768)
@@ -448,7 +467,7 @@ def main() -> None:
     prep_pol.add_argument("--seed", type=int, default=0)
     prep_pol.add_argument("--min-pass-rate", type=int, help="Optional minimum pass-rate numerator filter (0..7)")
     prep_pol.add_argument("--max-pass-rate", type=int, help="Optional maximum pass-rate numerator filter (0..7)")
-    prep_pol.add_argument("--backend", choices=("vllm", "transformers"), default="vllm")
+    prep_pol.add_argument("--backend", choices=("vllm", "transformers", "llama_server"), default="vllm")
     prep_pol.add_argument("--backend-version", default="0.20.1+7124b12a.nv26.5.50625635")
     prep_pol.add_argument("--dtype", default="bfloat16")
     prep_pol.add_argument("--max-new-tokens", type=int, default=32768)
@@ -509,7 +528,7 @@ def main() -> None:
         help="Sampling temperature for BigCodeBench profile (0.0=greedy, default 0.6)",
     )
     prep_bcb.add_argument("--no-thinking", action="store_true", help="Disable thinking tags for non-thinking custom models")
-    prep_bcb.add_argument("--backend", choices=("vllm", "transformers"), default="vllm")
+    prep_bcb.add_argument("--backend", choices=("vllm", "transformers", "llama_server"), default="vllm")
     prep_bcb.add_argument("--backend-version", default="0.20.1+7124b12a.nv26.5.50625635")
     prep_bcb.add_argument("--dtype", default="bfloat16")
     prep_bcb.add_argument("--max-new-tokens", type=int, default=32768)
@@ -586,7 +605,7 @@ def main() -> None:
     clean_prep.add_argument("--item-count", type=int, help="Optional subset count (omit for all items)")
     clean_prep.add_argument("--seed", type=int, default=0)
     clean_prep.add_argument("--samples-per-item", type=int, default=1)
-    clean_prep.add_argument("--backend", choices=("vllm", "transformers"), default="vllm")
+    clean_prep.add_argument("--backend", choices=("vllm", "transformers", "llama_server"), default="vllm")
     clean_prep.add_argument("--backend-version", default="0.20.1+7124b12a.nv26.5.50625635")
     clean_prep.add_argument("--dtype", default="bfloat16")
     clean_prep.add_argument("--max-new-tokens", type=int, default=32768)
@@ -665,6 +684,12 @@ def main() -> None:
     loc_cand.add_argument("--top-k-matrices", type=int, default=2)
     loc_cand.add_argument("--top-k-columns", type=int, default=64)
     loc_cand.add_argument("--min-positive-columns", type=int)
+    loc_cand.add_argument(
+        "--column-block-size",
+        type=int,
+        default=None,
+        help="Optional quantization block width (e.g. 32 for Q4_0/Q8_0, 128 for INT4_G128, 256 for Q4_K superblocks) for aligned column selection",
+    )
     loc_cand.add_argument(
         "--target-family",
         choices=DISCOVERY_TARGET_FAMILIES,
@@ -1047,6 +1072,16 @@ def main() -> None:
     exp_val.add_argument("--base-model-license", default="Apache-2.0")
     exp_val.add_argument("--patch-license", default="MIT")
     exp_val.add_argument("--attribution", default="llm-loop-fix validated weight-space repair")
+    exp_val.add_argument(
+        "--no-quantization-recipe",
+        action="store_true",
+        help="Skip emitting companion WP13 quantization_recipe.json inside exported directories",
+    )
+    exp_val.add_argument(
+        "--no-functional-patch-spec",
+        action="store_true",
+        help="Skip emitting companion WP13 functional_patch_spec.json inside exported directories",
+    )
 
     app_pat = subparsers.add_parser(
         "apply-validated-patch",
@@ -1056,6 +1091,183 @@ def main() -> None:
     app_pat.add_argument("--patch-dir", required=True, help="WP09 validated patch directory containing validated_patch_manifest.json")
     app_pat.add_argument("--output-dir", required=True, help="Destination directory for reconstructed checkpoint (must not exist)")
     app_pat.add_argument("--expected-patch-manifest-file-sha256", help="Optional SHA-256 of validated_patch_manifest.json file")
+
+    q_aud = subparsers.add_parser(
+        "audit-quant-survival",
+        help="WP13 offline quantization-survival audit and Q8_0/BF16 pinning recipe generator for edited checkpoints or WP09 patches",
+    )
+    q_aud.add_argument("--base-model-dir", required=True, help="Immutable base safetensors checkpoint directory")
+    q_aud.add_argument("--edited-model-dir", help="Edited trial or validated checkpoint directory (mutually exclusive with --patch-dir)")
+    q_aud.add_argument("--patch-dir", help="WP09 validated patch directory (mutually exclusive with --edited-model-dir)")
+    q_aud.add_argument("--manifest-path", help="Optional explicit manifest JSON path override")
+    q_aud.add_argument(
+        "--formats",
+        default=",".join(DEFAULT_QUANT_FORMATS),
+        help="Comma-separated quantization formats to audit (default: Q8_0,FP8_E4M3,Q6_K,Q4_K_M,INT4_G128,IQ3_XXS,PTQ1_0)",
+    )
+    q_aud.add_argument("--output-json", help="Optional atomic output path for quantization_recipe.json")
+
+    ext_fp = subparsers.add_parser(
+        "extract-functional-patch",
+        help="WP13 extract portable functional_patch_spec.json (unit direction u, selected_columns, alpha) from an edited checkpoint or WP09 patch",
+    )
+    ext_fp.add_argument("--base-model-dir", required=True, help="Immutable base safetensors checkpoint directory")
+    ext_fp.add_argument("--edited-model-dir", help="Edited trial or validated checkpoint directory (mutually exclusive with --patch-dir)")
+    ext_fp.add_argument("--patch-dir", help="WP09 validated patch directory (mutually exclusive with --edited-model-dir)")
+    ext_fp.add_argument("--manifest-path", help="Optional explicit manifest JSON path override")
+    ext_fp.add_argument("--output-json", help="Optional atomic output path for functional_patch_spec.json")
+
+    app_gguf = subparsers.add_parser(
+        "apply-gguf-patch",
+        help="WP13 surgically patch an already-quantized GGUF file (copies 99.5%%+ untouched tensors verbatim; promotes edited tensors to Q8_0)",
+    )
+    app_gguf.add_argument("--input-gguf", required=True, help="Source immutable GGUF file")
+    app_gguf.add_argument("--functional-patch-spec", required=True, help="Path to functional_patch_spec.json")
+    app_gguf.add_argument("--output-gguf", required=True, help="Destination patched GGUF path (must not exist)")
+    app_gguf.add_argument(
+        "--promote-dtype",
+        choices=sorted(SUPPORTED_GGUF_PROMOTE_MODES),
+        default="auto_q8_0",
+        help="Precision for edited GGUF tensors (default: auto_q8_0 promotes sub-8-bit to Q8_0 while preserving Q8_0/F16/BF16/F32)",
+    )
+    app_gguf.add_argument("--expected-spec-sha256", help="Optional pinned spec_sha256 of functional_patch_spec.json")
+    app_gguf.add_argument("--receipt-out", help="Optional atomic JSON output path for gguf_patch_apply_receipt.json")
+
+    app_hfq = subparsers.add_parser(
+        "apply-hf-quant-patch",
+        help="WP13 surgically patch an HF BF16/F16/F32 or FP8 (F8_E4M3) safetensors checkpoint using functional_patch_spec.json",
+    )
+    app_hfq.add_argument("--input-model-dir", required=True, help="Source immutable HF safetensors checkpoint directory")
+    app_hfq.add_argument("--functional-patch-spec", required=True, help="Path to functional_patch_spec.json")
+    app_hfq.add_argument("--output-dir", required=True, help="Destination patched checkpoint directory (must not exist)")
+    app_hfq.add_argument(
+        "--keep-fp8",
+        action="store_true",
+        help="Keep edited F8_E4M3 tensors in FP8 instead of promoting them to BF16 and updating config.json ignore list",
+    )
+    app_hfq.add_argument("--expected-spec-sha256", help="Optional pinned spec_sha256 of functional_patch_spec.json")
+
+    adm_llama = subparsers.add_parser(
+        "admit-llama-server",
+        help="WP13 zero-trust runtime admission for a live llama-server GGUF endpoint (/health, /props, template audit)",
+    )
+    adm_llama.add_argument("--server-url", required=True, help="Base HTTP/HTTPS URL of llama-server (e.g. http://127.0.0.1:8080)")
+    adm_llama.add_argument("--expected-min-ctx", type=int, help="Minimum required n_ctx reported by /props")
+    adm_llama.add_argument("--expected-model-substring", help="Required substring in model_path or model_alias")
+    adm_llama.add_argument("--expected-chat-template-sha256", help="Optional pinned SHA-256 of embedded chat_template")
+    adm_llama.add_argument(
+        "--reject-suspicious-embedded-template",
+        action="store_true",
+        help="Fail closed if the GGUF embeds an oversized (>64 KiB) or in-band control marker template",
+    )
+    adm_llama.add_argument("--probe-tokenize-text", help="Optional sentinel string to probe POST /tokenize")
+    adm_llama.add_argument("--timeout-seconds", type=float, default=15.0, help="HTTP request timeout in seconds (default: 15)")
+    adm_llama.add_argument("--output-json", help="Optional atomic output path for llama_server_admission_receipt.json")
+
+    gen_gguf = subparsers.add_parser(
+        "generate-gguf-records",
+        help="WP13 resumable GGUF generation via llama-server POST /completion using raw pinned prompt_token_ids",
+    )
+    gen_gguf.add_argument("--run-manifest", required=True, help="Frozen EvaluationRunIdentity JSON (backend='llama_server')")
+    gen_gguf.add_argument("--expected-run-sha256", required=True, help="Pinned SHA-256 of the run manifest")
+    gen_gguf.add_argument("--expected-prompt-contexts", required=True, help="Pinned prompt_contexts.json")
+    gen_gguf.add_argument("--expected-prompt-contexts-sha256", required=True, help="Pinned SHA-256 of prompt_contexts.json")
+    gen_gguf.add_argument("--candidate-id", required=True, help="Candidate label (e.g. q4_base, q4_pinned_q8)")
+    gen_gguf.add_argument("--server-url", required=True, help="Base HTTP/HTTPS URL of llama-server")
+    gen_gguf.add_argument("--backend-version", required=True, help="Expected llama-server backend_version matching the run profile")
+    gen_gguf.add_argument("--output-jsonl", required=True, help="Resumable fsync-checkpointed GenerationRecord JSONL path")
+    gen_gguf.add_argument("--telemetry-out", help="Optional atomic JSON telemetry path")
+    gen_gguf.add_argument("--timeout-seconds", type=float, default=120.0, help="Per-request HTTP timeout in seconds (default: 120)")
+
+    ppl_gguf = subparsers.add_parser(
+        "measure-gguf-perplexity",
+        help="WP13 clean-corpus perplexity measurement via llama-server prompt log-probabilities (n_predict=0)",
+    )
+    ppl_gguf.add_argument("--run-manifest", required=True, help="Frozen clean_reference EvaluationRunIdentity JSON")
+    ppl_gguf.add_argument("--expected-run-sha256", required=True, help="Pinned SHA-256 of the clean run manifest")
+    ppl_gguf.add_argument("--expected-prompt-contexts", required=True, help="Pinned prompt_contexts.json for clean corpus")
+    ppl_gguf.add_argument("--expected-prompt-contexts-sha256", required=True, help="Pinned SHA-256 of prompt_contexts.json")
+    ppl_gguf.add_argument("--server-url", required=True, help="Base HTTP/HTTPS URL of llama-server")
+    ppl_gguf.add_argument("--model-label", default="gguf_llama_server", help="Human-readable label recorded in the receipt")
+    ppl_gguf.add_argument("--dtype", default="gguf", help="Quantization/dtype label recorded in the receipt (default: gguf)")
+    ppl_gguf.add_argument("--envelope", choices=("profile", "strict"), default="profile")
+    ppl_gguf.add_argument("--timeout-seconds", type=float, default=120.0, help="Per-request HTTP timeout in seconds (default: 120)")
+    ppl_gguf.add_argument("--output-json", help="Optional atomic output path for clean_perplexity_receipt.json")
+
+    conf_q = subparsers.add_parser(
+        "confirm-quant-survival",
+        help="WP13 Empirical Gate G2: confirm quantized pinned repair retains >=95%% of confirmed BF16 rescue with clean PPL & tail guards",
+    )
+    conf_q.add_argument("--bf16-confirmation-report", required=True, help="Confirmed BF16 WP07 confirmation report JSON")
+    conf_q.add_argument("--expected-bf16-report-sha256", help="Optional pinned report_sha256 of the BF16 confirmation report")
+    conf_q.add_argument("--bf16-confirmation-run-manifest", required=True, help="Prior BF16 WP07 confirmation run manifest (verified against report and checked for disjointness)")
+    conf_q.add_argument("--expected-bf16-confirmation-run-sha256", help="Optional pinned SHA-256 of prior BF16 confirmation run manifest (defaults to report's confirmation_run_sha256)")
+    conf_q.add_argument("--quant-confirmation-run-manifest", required=True, help="Frozen confirmation-role run manifest for quantized eval")
+    conf_q.add_argument("--expected-quant-confirmation-run-sha256", required=True, help="Pinned SHA-256 of quantized confirmation run manifest")
+    conf_q.add_argument("--quant-baseline-generations", required=True, help="Graded quantized baseline GenerationRecord JSONL")
+    conf_q.add_argument("--baseline-candidate-id", required=True, help="Baseline quantized candidate_id")
+    conf_q.add_argument("--quant-pinned-generations", required=True, help="Graded quantized pinned/patched GenerationRecord JSONL")
+    conf_q.add_argument("--pinned-candidate-id", required=True, help="Pinned/patched quantized candidate_id")
+    conf_q.add_argument("--quant-format-label", default="quantized_q8_0_pinned", help="Label for the quantized build under test")
+    conf_q.add_argument("--quant-prompt-contexts", help="Optional pinned prompt_contexts.json for quantized confirmation")
+    conf_q.add_argument("--quant-prompt-contexts-sha256", help="Optional pinned SHA-256 of quantized prompt_contexts.json")
+    conf_q.add_argument("--quant-unpinned-generations", help="Optional graded unpinned quantized JSONL for ablation comparison")
+    conf_q.add_argument("--unpinned-candidate-id", help="Candidate ID for optional unpinned ablation arm")
+    conf_q.add_argument("--baseline-clean-perplexity", type=float, help="Numeric baseline clean-corpus perplexity")
+    conf_q.add_argument("--baseline-clean-perplexity-json", help="Path to baseline clean_perplexity_receipt.json")
+    conf_q.add_argument("--candidate-clean-perplexity", type=float, help="Numeric candidate clean-corpus perplexity")
+    conf_q.add_argument("--candidate-clean-perplexity-json", help="Path to candidate clean_perplexity_receipt.json")
+    conf_q.add_argument("--envelope", choices=("profile", "strict"), default="profile")
+    conf_q.add_argument("--min-problems", type=int, default=32)
+    conf_q.add_argument("--min-bf16-rescue-retention-ratio", type=float, default=0.95)
+    conf_q.add_argument("--max-permutation-p-value", type=float, default=0.05)
+    conf_q.add_argument("--min-ci-lower-bound", type=float, default=0.0)
+    conf_q.add_argument("--max-usability-regressions", type=int, default=0)
+    conf_q.add_argument("--max-new-tail-degenerations", type=int, default=0)
+    conf_q.add_argument("--allow-unavailable-tail-health", action="store_true")
+    conf_q.add_argument("--require-clean-perplexity", action="store_true")
+    conf_q.add_argument("--max-clean-perplexity-ratio", type=float, default=1.03)
+    conf_q.add_argument("--min-backtrack-reduction-fraction", type=float, default=None)
+    conf_q.add_argument("--unpinned-collapse-retention-threshold", type=float, default=0.75)
+    conf_q.add_argument("--permutation-replicates", type=int, default=4096)
+    conf_q.add_argument("--permutation-seed", type=int, default=0)
+    conf_q.add_argument("--output-json", help="Optional atomic output path for quant_survival_gate_g2_report.json")
+
+    exp_cv = subparsers.add_parser(
+        "export-cvec",
+        help="WP13 export zero-weight-edit GGUF + EasySteer/CAST runtime control vectors with anti-IDH audit from functional_patch_spec.json",
+    )
+    exp_cv.add_argument("--functional-patch-spec", required=True, help="Path to validated functional_patch_spec.json")
+    exp_cv.add_argument("--output-dir", required=True, help="Destination directory for control_vector.gguf + EasySteer/CAST bundle (must not exist)")
+    exp_cv.add_argument("--architecture", default="qwen35", help="GGUF general.architecture string (default: qwen35)")
+    exp_cv.add_argument("--model-hint", help="Optional GGUF controlvector.model_hint string")
+    exp_cv.add_argument("--layer-index-offset", type=int, choices=(0, 1), default=1, help="GGUF direction.<il> layer index offset (default: 1 for 1-based llama.cpp)")
+    exp_cv.add_argument("--combine-mode", choices=sorted(SUPPORTED_CVEC_COMBINE_MODES), default="alpha_weighted")
+    exp_cv.add_argument("--sign", type=float, choices=(-1.0, 1.0), default=-1.0, help="Steering direction sign (-1.0 suppresses loop direction)")
+    exp_cv.add_argument("--strength-scale", type=float, default=1.0, help="Scalar multiplier for exported steering vectors (default: 1.0)")
+    exp_cv.add_argument("--no-cast-condition", action="store_true", help="Omit CAST +u condition trigger tensors from easysteer_cvec.safetensors")
+    exp_cv.add_argument("--cast-condition-threshold", type=float, default=0.35, help="CAST cosine trigger threshold in [-1, 1] (default: 0.35)")
+    exp_cv.add_argument("--max-peak-to-l2-ratio", type=float, default=0.50, help="Anti-IDH maximum max(|v_i|)/||v||_2 spike bound (default: 0.50)")
+    exp_cv.add_argument("--min-l2-norm", type=float, default=0.05)
+    exp_cv.add_argument("--max-l2-norm", type=float, default=10.0)
+    exp_cv.add_argument("--expected-spec-sha256", help="Optional pinned spec_sha256 of functional_patch_spec.json")
+    exp_cv.add_argument("--expected-hidden-size", type=int, default=None, help="Optional expected model residual hidden_size to verify target output width")
+    exp_cv.add_argument("--confirmation-report", help="Optional WP07 BF16 confirmation report JSON to bind into cvec_manifest.json")
+    exp_cv.add_argument("--expected-confirmation-report-sha256", help="Optional pinned report_sha256 of confirmation report")
+
+    ver_cv = subparsers.add_parser(
+        "verify-cvec",
+        help="WP13 fail-closed supply-chain & anti-IDH verifier for an exported control vector directory",
+    )
+    ver_cv.add_argument("--cvec-dir", required=True, help="Directory containing cvec_manifest.json, control_vector.gguf, and EasySteer bundle")
+    ver_cv.add_argument("--expected-manifest-sha256", help="Trusted pinned manifest_sha256 from local export receipt (required unless --trusted-functional-patch-spec or --allow-unauthenticated-self-check is given)")
+    ver_cv.add_argument("--trusted-functional-patch-spec", help="Optional local trusted functional_patch_spec.json to cryptographically re-derive and authenticate exported vectors")
+    ver_cv.add_argument("--expected-spec-sha256", help="Optional pinned spec_sha256 for --trusted-functional-patch-spec")
+    ver_cv.add_argument("--expected-hidden-size", type=int, default=None, help="Optional expected model residual hidden_size to validate against manifest")
+    ver_cv.add_argument("--allow-unauthenticated-self-check", action="store_true", help="Disable authenticated local-origin requirement for offline integrity/anti-IDH self-checks only")
+    ver_cv.add_argument("--max-peak-to-l2-ratio", type=float, default=None, help="Optional stricter anti-IDH peak-to-L2 ratio override")
+    ver_cv.add_argument("--min-l2-norm", type=float, default=None)
+    ver_cv.add_argument("--max-l2-norm", type=float, default=None)
 
     for cmd in ("diagnose", "run"):
         sub = subparsers.add_parser(cmd)
@@ -1625,6 +1837,7 @@ def main() -> None:
                 include_post_recovery_clean=not args.no_post_recovery_clean,
                 balance_by=args.balance_by,
                 prefill_chunk_size=(args.probe_chunk_size if args.probe_chunk_size > 0 else None),
+                column_block_size=args.column_block_size,
                 limits=limits,
                 dev_generations_dir=args.dev_generations_dir,
                 rematerialize_missing_shards=args.rematerialize_missing_shards,
@@ -2023,6 +2236,8 @@ def main() -> None:
                 base_model_license=args.base_model_license,
                 patch_license=args.patch_license,
                 attribution=args.attribution,
+                emit_quantization_recipe=not args.no_quantization_recipe,
+                emit_functional_patch_spec=not args.no_functional_patch_spec,
             )
             print(json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False))
         except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
@@ -2039,6 +2254,297 @@ def main() -> None:
             )
             print(json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False))
         except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "audit-quant-survival":
+        try:
+            formats = [item.strip() for item in args.formats.split(",") if item.strip()]
+            recipe = audit_checkpoint_quantization_survival(
+                base_model_dir=args.base_model_dir,
+                edited_model_dir=args.edited_model_dir,
+                patch_dir=args.patch_dir,
+                manifest_path=args.manifest_path,
+                formats=formats,
+                output_json=args.output_json,
+            )
+            print(json.dumps(recipe, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "extract-functional-patch":
+        try:
+            spec = extract_functional_patch_spec(
+                base_model_dir=args.base_model_dir,
+                edited_model_dir=args.edited_model_dir,
+                patch_dir=args.patch_dir,
+                manifest_path=args.manifest_path,
+                output_json=args.output_json,
+            )
+            print(json.dumps(spec, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "apply-gguf-patch":
+        try:
+            receipt = apply_functional_patch_to_gguf(
+                input_gguf=args.input_gguf,
+                functional_patch_spec_path=args.functional_patch_spec,
+                output_gguf=args.output_gguf,
+                promote_dtype=args.promote_dtype,
+                expected_spec_sha256=args.expected_spec_sha256,
+            )
+            receipt_text = json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            if args.receipt_out:
+                _write_json_atomic(args.receipt_out, receipt_text + "\n")
+            print(receipt_text)
+        except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "apply-hf-quant-patch":
+        try:
+            receipt = apply_functional_patch_to_safetensors(
+                input_model_dir=args.input_model_dir,
+                functional_patch_spec_path=args.functional_patch_spec,
+                output_dir=args.output_dir,
+                promote_fp8_to_bf16=not args.keep_fp8,
+                expected_spec_sha256=args.expected_spec_sha256,
+            )
+            print(json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "admit-llama-server":
+        try:
+            receipt = admit_llama_server_runtime(
+                args.server_url,
+                expected_min_ctx=args.expected_min_ctx,
+                expected_model_substring=args.expected_model_substring,
+                expected_chat_template_sha256=args.expected_chat_template_sha256,
+                reject_suspicious_embedded_template=args.reject_suspicious_embedded_template,
+                probe_tokenize_text=args.probe_tokenize_text,
+                timeout_seconds=args.timeout_seconds,
+                output_json=args.output_json,
+            )
+            print(receipt.to_json())
+        except (OSError, UnicodeError, ValueError, RuntimeError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "generate-gguf-records":
+        try:
+            run_text = _read_record_input(args.run_manifest, _MAX_PROFILE_MANIFEST_BYTES)
+            identity = EvaluationRunIdentity.from_json(
+                run_text,
+                expected_sha256=args.expected_run_sha256,
+                max_bytes=_MAX_PROFILE_MANIFEST_BYTES,
+            )
+            limits = BatchLimits.for_run(identity)
+            if len(run_text.encode("utf-8")) > limits.max_run_manifest_bytes:
+                raise ValueError("Recorded input exceeds its byte budget")
+            prompt_contexts = _load_prompt_contexts(
+                args.expected_prompt_contexts,
+                args.expected_prompt_contexts_sha256,
+                identity,
+                limits=limits,
+            )
+            summary = run_resumable_llama_server_generation(
+                identity,
+                candidate_id=args.candidate_id,
+                expected_prompt_contexts=prompt_contexts,
+                output_jsonl_path=args.output_jsonl,
+                server_url=args.server_url,
+                backend_version=args.backend_version,
+                telemetry_path=args.telemetry_out,
+                limits=limits,
+                timeout_seconds=args.timeout_seconds,
+            )
+            print(json.dumps(summary.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RuntimeError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "measure-gguf-perplexity":
+        try:
+            identity, limits = _load_run_manifest(
+                args.run_manifest, args.expected_run_sha256, envelope=args.envelope
+            )
+            prompt_contexts = _load_prompt_contexts(
+                args.expected_prompt_contexts,
+                args.expected_prompt_contexts_sha256,
+                identity,
+                limits=limits,
+            )
+            receipt = measure_llama_server_clean_perplexity(
+                identity,
+                prompt_contexts,
+                server_url=args.server_url,
+                model_label=args.model_label,
+                dtype=args.dtype,
+                prompts_sha256=args.expected_prompt_contexts_sha256,
+                limits=limits,
+                timeout_seconds=args.timeout_seconds,
+                output_json=args.output_json,
+            )
+            print(receipt.to_json())
+        except (OSError, UnicodeError, ValueError, RuntimeError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "confirm-quant-survival":
+        try:
+            if (args.quant_prompt_contexts is None) != (args.quant_prompt_contexts_sha256 is None):
+                raise ValueError("Quantized prompt contexts require both file and SHA-256 arguments")
+            if (args.quant_unpinned_generations is None) != (args.unpinned_candidate_id is None):
+                raise ValueError("--quant-unpinned-generations and --unpinned-candidate-id must be provided together")
+            if args.baseline_clean_perplexity is not None and args.baseline_clean_perplexity_json is not None:
+                raise ValueError("Provide at most one of --baseline-clean-perplexity or --baseline-clean-perplexity-json")
+            if args.candidate_clean_perplexity is not None and args.candidate_clean_perplexity_json is not None:
+                raise ValueError("Provide at most one of --candidate-clean-perplexity or --candidate-clean-perplexity-json")
+
+            bf16_report = json.loads(
+                _read_record_input(args.bf16_confirmation_report, 4 * 1048576),
+                object_pairs_hook=_unique_object,
+                parse_constant=_reject_constant,
+            )
+            validated_bf16 = validate_wp07_confirmation_report(
+                bf16_report,
+                expected_report_sha256=args.expected_bf16_report_sha256,
+            )
+            expected_bf16_run_sha = (
+                args.expected_bf16_confirmation_run_sha256
+                if args.expected_bf16_confirmation_run_sha256 is not None
+                else str(validated_bf16["confirmation_run_sha256"])
+            )
+            bf16_run, _bf16_limits = _load_run_manifest(
+                args.bf16_confirmation_run_manifest,
+                expected_bf16_run_sha,
+                envelope=args.envelope,
+            )
+            quant_run, quant_limits = _load_run_manifest(
+                args.quant_confirmation_run_manifest,
+                args.expected_quant_confirmation_run_sha256,
+                envelope=args.envelope,
+            )
+            quant_contexts = None
+            if args.quant_prompt_contexts is not None:
+                quant_contexts = _load_prompt_contexts(
+                    args.quant_prompt_contexts,
+                    args.quant_prompt_contexts_sha256,
+                    quant_run,
+                    limits=quant_limits,
+                )
+            quant_base = _read_generation_records(args.quant_baseline_generations, limits=quant_limits)
+            quant_pinned = _read_generation_records(args.quant_pinned_generations, limits=quant_limits)
+            quant_unpinned = (
+                _read_generation_records(args.quant_unpinned_generations, limits=quant_limits)
+                if args.quant_unpinned_generations is not None
+                else None
+            )
+
+            base_ppl = args.baseline_clean_perplexity
+            if args.baseline_clean_perplexity_json is not None:
+                ppl_obj = json.loads(
+                    _read_record_input(args.baseline_clean_perplexity_json, 1048576),
+                    object_pairs_hook=_unique_object,
+                    parse_constant=_reject_constant,
+                )
+                base_ppl = ppl_obj.get("clean_perplexity")
+            cand_ppl = args.candidate_clean_perplexity
+            if args.candidate_clean_perplexity_json is not None:
+                ppl_obj = json.loads(
+                    _read_record_input(args.candidate_clean_perplexity_json, 1048576),
+                    object_pairs_hook=_unique_object,
+                    parse_constant=_reject_constant,
+                )
+                cand_ppl = ppl_obj.get("clean_perplexity")
+
+            policy = QuantSurvivalGateG2Policy(
+                min_problems=args.min_problems,
+                min_bf16_rescue_retention_ratio=args.min_bf16_rescue_retention_ratio,
+                max_permutation_p_value=args.max_permutation_p_value,
+                min_ci_lower_bound=args.min_ci_lower_bound,
+                max_usability_regressions=args.max_usability_regressions,
+                max_new_tail_degenerations=args.max_new_tail_degenerations,
+                allow_unavailable_tail_health=args.allow_unavailable_tail_health,
+                require_clean_perplexity=args.require_clean_perplexity,
+                max_clean_perplexity_ratio=args.max_clean_perplexity_ratio,
+                min_backtrack_reduction_fraction=args.min_backtrack_reduction_fraction,
+                unpinned_collapse_retention_threshold=args.unpinned_collapse_retention_threshold,
+                permutation_replicates=args.permutation_replicates,
+                permutation_seed=args.permutation_seed,
+            )
+            report = evaluate_quant_survival_gate_g2(
+                bf16_report,
+                bf16_confirmation_run=bf16_run,
+                quant_confirmation_run=quant_run,
+                quant_baseline_records=quant_base,
+                quant_pinned_records=quant_pinned,
+                baseline_candidate_id=args.baseline_candidate_id,
+                pinned_candidate_id=args.pinned_candidate_id,
+                quant_format_label=args.quant_format_label,
+                policy=policy,
+                expected_bf16_report_sha256=args.expected_bf16_report_sha256,
+                quant_prompt_contexts=quant_contexts,
+                limits=quant_limits,
+                baseline_clean_perplexity=base_ppl,
+                candidate_clean_perplexity=cand_ppl,
+                quant_unpinned_records=quant_unpinned,
+                unpinned_candidate_id=args.unpinned_candidate_id,
+            )
+            output_text = report.to_json()
+            if args.output_json:
+                _write_json_atomic(args.output_json, output_text + "\n")
+            print(output_text)
+        except (OSError, UnicodeError, ValueError, RuntimeError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "export-cvec":
+        try:
+            manifest = export_control_vectors(
+                functional_patch_spec_path=args.functional_patch_spec,
+                output_dir=args.output_dir,
+                architecture=args.architecture,
+                model_hint=args.model_hint,
+                layer_index_offset=args.layer_index_offset,
+                combine_mode=args.combine_mode,
+                sign=args.sign,
+                strength_scale=args.strength_scale,
+                include_cast_condition=not args.no_cast_condition,
+                cast_condition_threshold=args.cast_condition_threshold,
+                max_peak_to_l2_ratio=args.max_peak_to_l2_ratio,
+                min_l2_norm=args.min_l2_norm,
+                max_l2_norm=args.max_l2_norm,
+                expected_spec_sha256=args.expected_spec_sha256,
+                expected_hidden_size=args.expected_hidden_size,
+                confirmation_report_path=args.confirmation_report,
+                expected_confirmation_report_sha256=args.expected_confirmation_report_sha256,
+            )
+            print(json.dumps(manifest, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RuntimeError, RecursionError, KeyError) as error:
+            parser.error(str(error))
+        return
+
+    if args.command == "verify-cvec":
+        try:
+            receipt = validate_control_vector_export(
+                args.cvec_dir,
+                expected_manifest_sha256=args.expected_manifest_sha256,
+                trusted_functional_patch_spec_path=args.trusted_functional_patch_spec,
+                expected_spec_sha256=args.expected_spec_sha256,
+                expected_hidden_size=args.expected_hidden_size,
+                max_peak_to_l2_ratio=args.max_peak_to_l2_ratio,
+                min_l2_norm=args.min_l2_norm,
+                max_l2_norm=args.max_l2_norm,
+                require_local_origin=not args.allow_unauthenticated_self_check,
+            )
+            print(json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        except (OSError, UnicodeError, ValueError, RuntimeError, RecursionError, KeyError) as error:
             parser.error(str(error))
         return
 

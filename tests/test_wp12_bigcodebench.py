@@ -757,9 +757,10 @@ def test_prepare_bigcodebench_agentic_long_context_greedy_and_200k_envelope(tmp_
 def test_torch_chunked_prefill_matches_single_pass_exact() -> None:
     torch = pytest.importorskip("torch")
     nn = torch.nn
+    from dataclasses import replace
     from types import SimpleNamespace
 
-    from llm_loop_fix.detector import observe_generation_health
+    from llm_loop_fix.detector import RepetitionSpec, observe_generation_health
     from llm_loop_fix.probe import collect_recorded_contrastive_activations
 
     class _CausalPrefixLayer(nn.Module):
@@ -781,7 +782,7 @@ def test_torch_chunked_prefill_matches_single_pass_exact() -> None:
     class _CausalChunkableModel(nn.Module):
         def __init__(self, vocab: int = 32, hidden: int = 8):
             super().__init__()
-            self.config = SimpleNamespace(model_type="qwen3_5")
+            self.config = SimpleNamespace(model_type="qwen3_5_text")
             self.model = nn.Module()
             self.model.embed_tokens = nn.Embedding(vocab, hidden)
             self.model.layers = nn.ModuleList([_CausalPrefixLayer(hidden), _CausalPrefixLayer(hidden)])
@@ -799,12 +800,13 @@ def test_torch_chunked_prefill_matches_single_pass_exact() -> None:
 
     torch.manual_seed(7)
     model = _CausalChunkableModel().eval()
-    profile = _make_coding_profile(thinking=True)
+    profile = replace(_make_coding_profile(thinking=True), eos_token_ids=(30, 31))
     item = _make_coding_item("bigcodebench-chunk-0")
     run_id = EvaluationRunIdentity(DatasetManifest((item,)), profile, "f" * 40)
+    rep_spec = RepetitionSpec()
 
     prompt_ids = tuple((i % 15) + 1 for i in range(18))
-    clean_gen = (16, 17, 18, 19, 20, 21, QWEN35_EXPECTED_EOS_TOKEN_IDS[0])
+    clean_gen = (16, 17, 18, 19, 20, 21, 30)
     loop_gen = (16, 17, 18, 19) + (22, 23, 24) * 5
 
     def _mk_rec(s_idx: int, gen_ids: tuple[int, ...], finish: str) -> GenerationRecord:
@@ -820,7 +822,12 @@ def test_torch_chunked_prefill_matches_single_pass_exact() -> None:
             thinking_open_from_prompt=True,
             prompt_token_ids=prompt_ids,
         )
-        health = observe_generation_health(base, thinking_required=True, profile=profile)
+        health = observe_generation_health(
+            base,
+            thinking_required=True,
+            profile=profile,
+            repetition_spec=rep_spec,
+        )
         return GenerationRecord(
             **{**base.__dict__, "health": health}
         )
@@ -830,9 +837,21 @@ def test_torch_chunked_prefill_matches_single_pass_exact() -> None:
         _mk_rec(1, loop_gen, "length"),
     )
 
-    ref = collect_recorded_contrastive_activations(model, records, prefill_chunk_size=None)
-    chunked = collect_recorded_contrastive_activations(model, records, prefill_chunk_size=5)
+    ref = collect_recorded_contrastive_activations(
+        model,
+        records,
+        convention="observed_token",
+        prefill_chunk_size=None,
+    )
+    chunked = collect_recorded_contrastive_activations(
+        model,
+        records,
+        convention="observed_token",
+        prefill_chunk_size=5,
+    )
 
+    assert ref.module_input_loop_sum and ref.module_input_clean_sum
+    assert ref.residual_loop_sum and ref.residual_clean_sum
     assert chunked.module_input_clean_count == ref.module_input_clean_count
     assert chunked.module_input_loop_count == ref.module_input_loop_count
     assert chunked.residual_clean_count == ref.residual_clean_count

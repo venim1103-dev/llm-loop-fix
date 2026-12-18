@@ -1414,6 +1414,7 @@ def build_trial_candidate_grid(
     dev_generations_dir: str = ".runs/wp07/dev",
     rematerialize_missing_shards: bool = False,
     prefill_chunk_size: int | None = None,
+    column_block_size: int | None = None,
 ) -> Dict[str, object]:
     """Localize on diagnostic records and materialize unvalidated trial checkpoints for NGC evaluation."""
     if type(diagnostic_run) is not EvaluationRunIdentity or diagnostic_run.profile.track != "validated_repair":
@@ -1434,6 +1435,8 @@ def build_trial_candidate_grid(
         raise ValueError("onset_window must be a positive integer")
     if prefill_chunk_size is not None and (type(prefill_chunk_size) is not int or prefill_chunk_size < 1):
         raise ValueError("prefill_chunk_size must be a positive integer or None")
+    if column_block_size is not None and (type(column_block_size) is not int or column_block_size < 1):
+        raise ValueError("column_block_size must be a positive integer or None")
     if (
         type(include_norm_matched_controls) is not bool
         or type(include_post_recovery_clean) is not bool
@@ -1620,12 +1623,14 @@ def build_trial_candidate_grid(
         target_family=target_family,
         matrix_score_mode=matrix_score_mode,
         column_score_mode=column_score_mode,
+        column_block_size=column_block_size,
     )
     if localization.abstained:
         return _emit_abstained(localization.abstention_reason or "localization_abstained")
 
     baseline = capture_model_baseline(model)
     max_entry_scale = max(16384, hidden_size)
+    effective_cols_per_matrix = max(top_k_columns, column_block_size or 0)
     effective_patch_budget = (
         patch_budget
         if patch_budget is not None
@@ -1633,14 +1638,16 @@ def build_trial_candidate_grid(
             max_alpha=6.0,
             max_matrices=max(top_k_matrices, 4),
             max_distinct_layers=max(top_k_matrices, 4),
-            max_touched_entries=max(1024 * 1024, top_k_matrices * top_k_columns * max_entry_scale),
-            max_bitwise_changed_entries=max(1024 * 1024, top_k_matrices * top_k_columns * max_entry_scale),
+            max_touched_entries=max(1024 * 1024, top_k_matrices * effective_cols_per_matrix * max_entry_scale),
+            max_bitwise_changed_entries=max(1024 * 1024, top_k_matrices * effective_cols_per_matrix * max_entry_scale),
             max_matrix_relative_frobenius_change=1.0,
             max_model_relative_frobenius_change=1.0,
         )
     )
     freeze_mode: Literal["top_k_columns", "declared_columns"] = (
-        "declared_columns" if min_positive_columns is not None else "top_k_columns"
+        "declared_columns"
+        if (min_positive_columns is not None or column_block_size is not None)
+        else "top_k_columns"
     )
 
     from .manifest import materialize_trial_checkpoint
@@ -1746,6 +1753,8 @@ def build_trial_candidate_grid(
         "development_candidates_template_path": str(out_root / "development_candidates.template.json"),
         "candidates": materialized,
     }
+    if column_block_size is not None:
+        receipt["column_block_size"] = column_block_size
     (out_root / "development_candidates.template.json").write_text(
         json.dumps(dev_template, indent=2, sort_keys=True, allow_nan=False) + "\n",
         encoding="utf-8",

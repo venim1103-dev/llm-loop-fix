@@ -54,6 +54,10 @@ _HEAVY_EXCLUDED_SUFFIXES: frozenset[str] = frozenset(
 )
 _COMPACT_PATCH_SLICES_FILENAME = "patch_slices.safetensors"
 _COMPACT_PATCH_MANIFEST_FILENAME = "validated_patch_manifest.json"
+_COMPACT_CVEC_FILENAMES: frozenset[str] = frozenset(
+    {"control_vector.gguf", "easysteer_cvec.safetensors"}
+)
+_COMPACT_CVEC_MANIFEST_FILENAME = "cvec_manifest.json"
 _MAX_COMPACT_PATCH_BYTES = 16 * 1048576
 _MAX_SYNC_FILE_BYTES = 256 * 1048576
 _MAX_SYNC_FILES = 4096
@@ -674,14 +678,21 @@ def sync_run_checkpoints(
                     and not (current / _COMPACT_PATCH_MANIFEST_FILENAME).is_symlink()
                     and src_file.lstat().st_size <= _MAX_COMPACT_PATCH_BYTES
                 )
-                if suffix in _HEAVY_EXCLUDED_SUFFIXES and not is_compact_wp09_patch:
+                is_compact_wp13_cvec = (
+                    fname in _COMPACT_CVEC_FILENAMES
+                    and (current / _COMPACT_CVEC_MANIFEST_FILENAME).is_file()
+                    and not (current / _COMPACT_CVEC_MANIFEST_FILENAME).is_symlink()
+                    and src_file.lstat().st_size <= _MAX_COMPACT_PATCH_BYTES
+                )
+                is_compact_exempt = is_compact_wp09_patch or is_compact_wp13_cvec
+                if suffix in _HEAVY_EXCLUDED_SUFFIXES and not is_compact_exempt:
                     skipped_heavy.append(rel)
                     continue
-                if suffix not in _ALLOWED_SYNC_SUFFIXES and not is_compact_wp09_patch:
+                if suffix not in _ALLOWED_SYNC_SUFFIXES and not is_compact_exempt:
                     skipped_other.append(rel)
                     continue
 
-                effective_max_bytes = min(max_file_bytes, _MAX_COMPACT_PATCH_BYTES) if is_compact_wp09_patch else max_file_bytes
+                effective_max_bytes = min(max_file_bytes, _MAX_COMPACT_PATCH_BYTES) if is_compact_exempt else max_file_bytes
                 src_sha, src_size, src_data = _sha256_regular_file(src_file, effective_max_bytes)
                 dst_file = dst_root / rel
                 # Refuse symlinks along any intermediate destination directory component
