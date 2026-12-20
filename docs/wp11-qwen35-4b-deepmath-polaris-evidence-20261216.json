@@ -1,0 +1,117 @@
+{
+  "schema_version": 1,
+  "record_type": "wp11_qwen35_4b_deepmath_polaris_live_a100_evidence",
+  "recorded_date": "2026-12-16",
+  "claim_label": "locally_reproduced",
+  "contains_benchmark_text": false,
+  "contains_weights": false,
+  "model": {
+    "repo": "Qwen/Qwen3.5-4B",
+    "resolved_revision": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+    "architecture": "dense_hybrid_gdn_32L",
+    "tensor_count": 738,
+    "mtp_tensor_count": 15
+  },
+  "hardware_and_runtime": {
+    "gpu": "NVIDIA A100-SXM4-40GB",
+    "cuda_capability": [8, 0],
+    "runtime_label": "native:strict-bf16:vllm:0.35.0",
+    "vllm_quantization": "fp8",
+    "vllm_kv_cache_dtype": "auto",
+    "early_stop_loop": true,
+    "baseline_clean_perplexity": 7.572839,
+    "clean_profile": "v2_greedy_nothink"
+  },
+  "qwen35_4b_deepmath_r1": {
+    "drive_dir": "llm-loop-fix/qwen35_4b_deepmath_r1",
+    "dataset": "zwhe99/DeepMath-103K",
+    "license_id": "MIT",
+    "difficulty_band": [6.5, 9.0],
+    "overall_outcome": "development_no_patch",
+    "repair_acceptance_validated": false,
+    "summary_sha256": "89fc40e240ee073c0f90b66492053ff7447c37d95ffb833f13e0a539e1059b3a",
+    "selection_artifact_sha256": "754011d9b2ed2459e000392afe860e713e7921f4289c6f71312bd8c07020450f",
+    "selection_reason": "no_candidate_passed_development_gates",
+    "total_gpu_wall_seconds": 2925.2,
+    "pruned_trial_gib": 26.04,
+    "confirmation_split": "untouched",
+    "config": {
+      "target_family": "all",
+      "column_score": "loop_excess",
+      "matrix_score": "all_pos_sum",
+      "alphas": [2.0, 3.0, 4.0],
+      "max_dev_correctness_regression_rate": 0.05,
+      "max_dev_usability_regressions": 1
+    },
+    "diag_base": {
+      "run_sha256": "f3a19dd72cabaf199980a44c5fa24b0335129ff2c723439d8509e799db8538df",
+      "accuracy": 0.7344, "correct": 47, "total": 64, "usable": 54,
+      "cap_hits": 11, "repetition_detected": 9,
+      "elapsed_seconds": 987, "tokens_per_second": 1074.3, "early_stop_loop_aborts": 2
+    },
+    "localization_top3": [
+      {"rank": 1, "module": "model.layers.31.mlp.down_proj", "combined_score": 4.43977, "top8_columns": [42, 713, 1830, 74, 4319, 98, 13, 287]},
+      {"rank": 2, "module": "model.layers.31.self_attn.o_proj", "combined_score": 3.53574, "top8_columns": [644, 1688, 1653, 2083, 2648, 2305, 2302, 2267]},
+      {"rank": 3, "module": "model.layers.29.mlp.down_proj", "combined_score": 2.34975, "top8_columns": [121, 3, 0, 2116, 49, 165, 633, 351]}
+    ],
+    "dev_run_sha256": "c6efa7433a6624b022d92fe434be699be2ba10473312edec644826166c743d9c",
+    "dev_arms": [
+      {"candidate_id": "base", "accuracy": 0.84375, "correct": 27, "total": 32, "usable": 28, "cap_hits": 4, "loops": 6, "ppl_ratio": 1.0, "elapsed_seconds": 507},
+      {"candidate_id": "targeted_a2", "alpha": 2.0, "accuracy": 0.8125, "correct": 26, "rescued": 1, "regressed": 2, "usable_regressions": 2, "cap_hits": 5, "loops": 5, "ppl_ratio": 1.0596, "stored_delta_frobenius_norm": 1.17385, "eligible": false},
+      {"candidate_id": "targeted_a3", "alpha": 3.0, "accuracy": 0.65625, "correct": 21, "rescued": 2, "regressed": 8, "usable_regressions": 9, "cap_hits": 10, "loops": 12, "ppl_ratio": 1.0983, "stored_delta_frobenius_norm": 1.76094, "eligible": false},
+      {"candidate_id": "targeted_a4", "alpha": 4.0, "accuracy": 0.09375, "correct": 3, "rescued": 0, "regressed": 24, "usable_regressions": 25, "cap_hits": 28, "loops": 24, "ppl_ratio": 1.1417, "stored_delta_frobenius_norm": 2.34796, "eligible": false}
+    ],
+    "interpretation": "DeepMath 6.5..9.0 is near ceiling for 4B (84.4% dev, 6 loops); editing the hybrid L31.mlp + L31.self_attn.o_proj pair degraded accuracy and clean PPL monotonically with alpha."
+  },
+  "qwen35_4b_polaris0_r1_mlp": {
+    "drive_dir": "llm-loop-fix/qwen35_4b_polaris0_r1_mlp",
+    "dataset": "POLARIS-Project/Polaris-Dataset-53K",
+    "license_id": "Apache-2.0",
+    "difficulty_tier": "0/8",
+    "overall_outcome": "development_no_patch",
+    "repair_acceptance_validated": false,
+    "summary_sha256": "57cda1ab50a5bcd876b6db1e3dca00071138c18439b4cfffe27524ef292ff635",
+    "selection_artifact_sha256": "97aaba22e1b8cb0929e1bdcfd4b679a8d605642980cbd42e5cf46cc8607d5be4",
+    "selection_reason": "no_candidate_passed_development_gates",
+    "total_gpu_wall_seconds": 5230.7,
+    "peak_vram_mib": 37098.75,
+    "pruned_trial_gib": 26.04,
+    "confirmation_split": "untouched",
+    "config": {
+      "target_family": "mlp_only",
+      "column_score": "loop_excess",
+      "matrix_score": "all_pos_sum",
+      "alphas": [1.0, 1.5, 2.0],
+      "controls_scope": "skip",
+      "max_dev_correctness_regression_rate": 0.05,
+      "max_dev_usability_regressions": 1
+    },
+    "diag_base": {
+      "run_sha256": "e35d3b09de54b481043acd3ac6d1e499f91ec80ec2a9b565b20ca077bc546e28",
+      "accuracy": 0.4844, "correct": 31, "total": 64, "usable": 36,
+      "cap_hits": 28, "repetition_detected": 15,
+      "elapsed_seconds": 1911, "tokens_per_second": 812.3, "early_stop_loop_aborts": 3
+    },
+    "localization_top5": [
+      {"rank": 1, "module": "model.layers.31.mlp.down_proj", "combined_score": 4.93915, "top8_columns": [42, 98, 27, 1830, 1221, 13, 1667, 186]},
+      {"rank": 2, "module": "model.layers.30.mlp.down_proj", "combined_score": 1.75335, "top8_columns": [198, 112, 8, 117, 6, 78, 39, 3638]},
+      {"rank": 3, "module": "model.layers.29.mlp.down_proj", "combined_score": 1.30226, "top8_columns": [2116, 23, 7, 0, 25, 11, 3, 41]},
+      {"rank": 4, "module": "model.layers.28.mlp.down_proj", "combined_score": 0.98135, "top8_columns": [173, 3, 4, 66, 0, 3362, 1220, 11]},
+      {"rank": 5, "module": "model.layers.27.mlp.down_proj", "combined_score": 0.97771, "top8_columns": [3, 41, 0, 203, 1, 163, 65, 384]}
+    ],
+    "cross_dataset_l31_mlp_shared_columns_with_deepmath_r1_top8": [42, 98, 1830, 13],
+    "dev_run_sha256": "86f57b38827c24b693d5346cb7cb3f355dd1f03bccc016c0eb79b1b9d036932e",
+    "dev_arms": [
+      {"candidate_id": "base", "accuracy": 0.46875, "correct": 15, "total": 32, "usable": 19, "cap_hits": 13, "loops": 11, "ppl_ratio": 1.0, "elapsed_seconds": 853, "tokens_per_second": 839.2},
+      {"candidate_id": "targeted_a1", "alpha": 1.0, "accuracy": 0.40625, "correct": 13, "rescued": 2, "regressed": 4, "usable_regressions": 2, "cap_hits": 12, "loops": 6, "loops_resolved": 7, "new_loops": 2, "ppl_ratio": 0.9937, "stored_delta_frobenius_norm": 0.49272, "eligible": false},
+      {"candidate_id": "targeted_a1p5", "alpha": 1.5, "accuracy": 0.375, "correct": 12, "rescued": 1, "regressed": 4, "usable_regressions": 2, "cap_hits": 15, "loops": 10, "ppl_ratio": 0.9916, "stored_delta_frobenius_norm": 0.73899, "eligible": false},
+      {"candidate_id": "targeted_a2", "alpha": 2.0, "accuracy": 0.40625, "correct": 13, "rescued": 1, "regressed": 3, "usable_regressions": 2, "cap_hits": 13, "loops": 10, "ppl_ratio": 0.9889, "stored_delta_frobenius_norm": 0.98516, "eligible": false}
+    ],
+    "interpretation": "The 4B L31.mlp.down_proj circuit and its top columns are stable across DeepMath and Polaris, and mlp_only editing preserves clean PPL (<1.0x) and can halve literal loops at alpha=1.0 (11 -> 6), but it does not convert loop resolution into correct answers (net -2..-3). Together with the 9B R2 mlp_only ablation, this indicates that 4B and 9B need the L31.self_attn.o_proj writer, which the pure-MLP 0.8B/2B recipe does not use."
+  },
+  "limits": [
+    "Both runs ended at development_no_patch; confirmation holdouts remain unspent and no WP09 patch was exported.",
+    "Dev splits are N=16 problems x 2 samples; per-arm deltas of 1-3 samples are within noise.",
+    "Norm-matched causal controls were skipped (controls_scope=skip), so causal specificity is not established."
+  ]
+}
